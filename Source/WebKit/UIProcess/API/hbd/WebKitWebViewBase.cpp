@@ -91,7 +91,7 @@
 #include <WebCore/Region.h>
 //#include <gdk/gdk.h>
 //#include <gdk/gdkkeysyms.h>
-#include <glib/gi18n-lib.h>
+#include <wtf/glib/HbdGettext.h>
 #include <memory>
 #include <pal/system/SleepDisabler.h>
 #include <wtf/Compiler.h>

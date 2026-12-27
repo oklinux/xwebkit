@@ -305,7 +305,7 @@ const uint8_t* SharedBuffer::DataSegment::data() const
 #if USE(CF)
         [](const RetainPtr<CFDataRef>& data) { return CFDataGetBytePtr(data.get()); },
 #endif
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
         [](const GRefPtr<GBytes>& data) { return static_cast<const uint8_t*>(g_bytes_get_data(data.get(), nullptr)); },
 #endif
 #if USE(GSTREAMER)
@@ -388,7 +388,7 @@ size_t SharedBuffer::DataSegment::size() const
 #if USE(CF)
         [](const RetainPtr<CFDataRef>& data) { return CFDataGetLength(data.get()); },
 #endif
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
         [](const GRefPtr<GBytes>& data) { return g_bytes_get_size(data.get()); },
 #endif
 #if USE(GSTREAMER)

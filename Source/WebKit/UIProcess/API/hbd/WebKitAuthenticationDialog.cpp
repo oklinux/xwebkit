@@ -53,7 +53,7 @@
 #include "WebKitAuthenticationRequestPrivate.h"
 #include "WebKitCredentialPrivate.h"
 #include "WebKitWebView.h"
-#include <glib/gi18n-lib.h>
+#include <wtf/glib/HbdGettext.h>
 #include <wtf/glib/GRefPtr.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/glib/WTFGType.h>

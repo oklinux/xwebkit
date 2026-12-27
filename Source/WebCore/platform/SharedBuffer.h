@@ -40,7 +40,7 @@
 #include <wtf/RetainPtr.h>
 #endif
 
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
 #include <wtf/glib/GRefPtr.h>
 typedef struct _GBytes GBytes;
 #endif
@@ -88,7 +88,7 @@ public:
     void append(CFDataRef);
 #endif
 
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
     static Ref<SharedBuffer> create(GBytes*);
     GRefPtr<GBytes> createGBytes() const;
 #endif
@@ -140,7 +140,7 @@ public:
 #if USE(CF)
         static Ref<DataSegment> create(RetainPtr<CFDataRef>&& data) { return adoptRef(*new DataSegment(WTFMove(data))); }
 #endif
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
         static Ref<DataSegment> create(GRefPtr<GBytes>&& data) { return adoptRef(*new DataSegment(WTFMove(data))); }
 #endif
 #if USE(GSTREAMER)
@@ -161,7 +161,7 @@ public:
         DataSegment(RetainPtr<CFDataRef>&& data)
             : m_immutableData(WTFMove(data)) { }
 #endif
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
         DataSegment(GRefPtr<GBytes>&& data)
             : m_immutableData(WTFMove(data)) { }
 #endif
@@ -176,7 +176,7 @@ public:
 #if USE(CF)
             RetainPtr<CFDataRef>,
 #endif
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
             GRefPtr<GBytes>,
 #endif
 #if USE(GSTREAMER)
@@ -219,7 +219,7 @@ private:
 #if USE(CF)
     explicit SharedBuffer(CFDataRef);
 #endif
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
     explicit SharedBuffer(GBytes*);
 #endif
 #if USE(GSTREAMER)

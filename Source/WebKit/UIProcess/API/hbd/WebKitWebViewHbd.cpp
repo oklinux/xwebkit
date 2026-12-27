@@ -55,7 +55,7 @@
 #include <WebCore/Color.h>
 #include <WebCore/PlatformDisplay.h>
 #include <WebCore/PlatformScreen.h>
-#include <glib/gi18n-lib.h>
+#include <wtf/glib/HbdGettext.h>
 #include <gio/gio.h>
 
 #include <WebCore/NotImplemented.h>

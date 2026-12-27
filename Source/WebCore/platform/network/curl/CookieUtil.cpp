@@ -24,6 +24,7 @@
 
 #include "config.h"
 #include "CookieUtil.h"
+#include <cmath>
 
 #if USE(CURL)
 
@@ -83,7 +84,7 @@ bool domainMatch(const String& cookieDomain, const String& host)
 static std::optional<double> parseExpiresMS(const char* expires)
 {
     double tmp = WTF::parseDateFromNullTerminatedCharacters(expires);
-    if (isnan(tmp))
+    if (std::isnan(tmp))
         return { };
 
     return std::optional<double> {tmp};

@@ -50,7 +50,7 @@
 #include "WebErrors.h"
 
 #include "APIError.h"
-#include <glib/gi18n-lib.h>
+#include <wtf/glib/HbdGettext.h>
 #include <wtf/URL.h>
 
 namespace WebKit {

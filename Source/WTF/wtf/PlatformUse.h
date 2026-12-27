@@ -79,7 +79,7 @@
 #define USE_HARFBUZZ 1
 #endif
 
-#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(HBD)
+#if PLATFORM(GTK) || PLATFORM(WPE)
 #define USE_SOUP 1
 #endif
 

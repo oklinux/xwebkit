@@ -27,11 +27,13 @@
 
 #include "SleepDisabler.h"
 
+#if !PLATFORM(HBD)
 #include <wtf/glib/GRefPtr.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/text/CString.h>
 
 typedef struct _GDBusProxy GDBusProxy;
+#endif
 
 namespace PAL {
 
@@ -40,6 +42,7 @@ public:
     SleepDisablerGLib(const char*, Type);
     virtual ~SleepDisablerGLib();
 
+#if !PLATFORM(HBD)
 private:
     void acquireInhibitor();
     void acquireInhibitorViaScreenSaverProxy();
@@ -57,6 +60,7 @@ private:
 
     GRefPtr<GCancellable> m_cancellable;
     CString m_reason;
+#endif
 };
 
 } // namespace PAL

@@ -52,7 +52,7 @@
 #if ENABLE(INPUT_TYPE_COLOR)
 
 #include "WebPageProxy.h"
-#include <glib/gi18n-lib.h>
+#include <wtf/glib/HbdGettext.h>
 
 namespace WebKit {
 using namespace WebCore;

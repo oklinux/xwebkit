@@ -55,7 +55,7 @@ GPUProcess/media/RemoteAudioDestinationManager.cpp
 
 NetworkProcess/Classifier/WebResourceLoadStatisticsStore.cpp
 
-NetworkProcess/Cookies/soup/WebCookieManagerSoup.cpp
+NetworkProcess/Cookies/curl/WebCookieManagerCurl.cpp
 
 NetworkProcess/cache/NetworkCacheDataHBD.cpp
 NetworkProcess/cache/NetworkCacheIOChannelHBD.cpp
@@ -63,13 +63,13 @@ NetworkProcess/cache/NetworkCacheIOChannelHBD.cpp
 // HBD_NOGOBJ_DISABLED NetworkProcess/glib/DNSCache.cpp
 // HBD_NOGOBJ_DISABLED NetworkProcess/glib/WebKitCachedResolver.cpp
 
-NetworkProcess/soup/NetworkDataTaskSoup.cpp
-NetworkProcess/soup/NetworkProcessMainSoup.cpp
-NetworkProcess/soup/NetworkProcessSoup.cpp
-NetworkProcess/soup/NetworkSessionSoup.cpp
-NetworkProcess/soup/RemoteNetworkingContextSoup.cpp
-NetworkProcess/soup/WebKitDirectoryInputStream.cpp
-NetworkProcess/soup/WebSocketTaskSoup.cpp
+NetworkProcess/curl/NetworkDataTaskCurl.cpp
+NetworkProcess/curl/NetworkProcessMainCurl.cpp
+NetworkProcess/curl/NetworkProcessCurl.cpp
+NetworkProcess/curl/NetworkSessionCurl.cpp
+NetworkProcess/curl/RemoteNetworkingContextCurl.cpp
+// HBD_CURL_DISABLED NetworkProcess/soup/WebKitDirectoryInputStream.cpp
+// HBD_CURL_DISABLED NetworkProcess/soup/WebSocketTaskSoup.cpp
 
 NetworkProcess/hbd/NetworkDataTaskHybirdos.cpp
 NetworkProcess/hbd/NetworkDataTaskLsql.cpp
@@ -137,7 +137,7 @@ Shared/CoordinatedGraphics/threadedcompositor/ThreadedCompositor.cpp
 
 Shared/cairo/ShareableBitmapCairo.cpp
 
-Shared/glib/ArgumentCodersGLib.cpp
+// HBD_CURL_DISABLED Shared/glib/ArgumentCodersGLib.cpp
 Shared/glib/InputMethodState.cpp
 Shared/glib/ProcessExecutablePathGLib.cpp
 Shared/glib/UserMessage.cpp
@@ -155,8 +155,8 @@ Shared/hbd/WebEventFactory.cpp
 
 Shared/linux/WebMemorySamplerLinux.cpp
 
-Shared/soup/WebCoreArgumentCodersSoup.cpp
-Shared/soup/WebErrorsSoup.cpp
+Shared/curl/WebCoreArgumentCodersCurl.cpp
+// HBD_CURL_DISABLED Shared/soup/WebErrorsSoup.cpp
 
 Shared/unix/AuxiliaryProcessMain.cpp
 
@@ -293,7 +293,7 @@ UIProcess/Launcher/glib/ProcessLauncherGLib.cpp @no-unify
 
 UIProcess/linux/MemoryPressureMonitor.cpp
 
-UIProcess/WebsiteData/soup/WebsiteDataStoreSoup.cpp
+UIProcess/WebsiteData/curl/WebsiteDataStoreCurl.cpp
 UIProcess/WebsiteData/unix/WebsiteDataStoreUnix.cpp
 
 UIProcess/cairo/BackingStoreCairo.cpp @no-unify
@@ -330,7 +330,7 @@ UIProcess/hbd/WebColorPickerHbd.cpp
 
 UIProcess/hbd/WebViewHbd.cpp
 
-UIProcess/soup/WebCookieManagerProxySoup.cpp
+// HBD_CURL_DISABLED UIProcess/soup/WebCookieManagerProxySoup.cpp
 UIProcess/soup/WebProcessPoolSoup.cpp
 
 //WebProcess/GPU/media/gstreamer/VideoLayerRemoteGStreamer.cpp
@@ -471,7 +471,7 @@ WebProcess/WebCoreSupport/hbd/WebContextMenuClientHbd.cpp
 WebProcess/WebCoreSupport/hbd/WebDragClientHbd.cpp
 WebProcess/WebCoreSupport/hbd/WebEditorClientHbd.cpp
 
-WebProcess/WebCoreSupport/soup/WebFrameNetworkingContext.cpp
+WebProcess/WebCoreSupport/curl/WebFrameNetworkingContext.cpp
 
 WebProcess/WebPage/AcceleratedSurface.cpp
 WebProcess/WebPage/ViewGestureGeometryCollector.cpp

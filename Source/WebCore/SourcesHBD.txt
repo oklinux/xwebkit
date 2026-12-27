@@ -69,7 +69,7 @@
 editing/hbd/EditorHbd.cpp
 editing/hbd/WebContentReaderHbd.cpp
 
-loader/soup/ResourceLoaderSoup.cpp
+// HBD_CURL_DISABLED loader/soup/ResourceLoaderSoup.cpp
 
 page/hbd/DragControllerHbd.cpp
 

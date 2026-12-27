@@ -30,7 +30,9 @@
 
 #include <wtf/Forward.h>
 
-#if USE(GLIB) && defined(GETTEXT_PACKAGE)
+#if PLATFORM(HBD)
+#include <wtf/glib/HbdGettext.h>
+#elif USE(GLIB) && defined(GETTEXT_PACKAGE)
 #include <glib/gi18n-lib.h>
 #endif
 

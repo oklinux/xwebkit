@@ -50,7 +50,7 @@
 #include "WebKitPrintCustomWidget.h"
 
 #include "WebKitPrintCustomWidgetPrivate.h"
-#include <glib/gi18n-lib.h>
+#include <wtf/glib/HbdGettext.h>
 #include <gio/gio.h>
 #include <wtf/glib/GRefPtr.h>
 #include <wtf/glib/WTFGType.h>

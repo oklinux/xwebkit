@@ -1,7 +1,7 @@
 include(platform/CairoHBD.cmake)
 include(platform/FreeType.cmake)
 include(platform/ImageDecoders.cmake)
-include(platform/Soup.cmake)
+include(platform/Curl.cmake)
 include(platform/TextureMapper.cmake)
 
 set(WebCore_OUTPUT_NAME WebCoreHBD)
@@ -16,7 +16,7 @@ endif ()
 list(APPEND WebCore_UNIFIED_SOURCE_LIST_FILES
     "SourcesHBD.txt"
 
-    "platform/SourcesGLib.txt"
+    "platform/SourcesHBDGLib.txt"
 )
 
 list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
@@ -36,7 +36,6 @@ list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
     "${WEBCORE_DIR}/platform/mediacapabilities"
     "${WEBCORE_DIR}/platform/mediastream/hbd"
     "${WEBCORE_DIR}/platform/mock/mediasource"
-    "${WEBCORE_DIR}/platform/network/glib"
     "${WEBCORE_DIR}/platform/text/hbd"
 )
 
@@ -79,9 +78,6 @@ set(WebCore_USER_AGENT_SCRIPTS_DEPENDENCIES ${WEBCORE_DIR}/rendering/RenderTheme
 
 list(APPEND WebCore_LIBRARIES
     ${ENCHANT_LIBRARIES}
-    ${GLIB_GIO_LIBRARIES}
-    ${GLIB_GOBJECT_LIBRARIES}
-    ${GLIB_LIBRARIES}
     ${LIBSECRET_LIBRARIES}
     ${LIBTASN1_LIBRARIES}
     ${HYPHEN_LIBRARIES}

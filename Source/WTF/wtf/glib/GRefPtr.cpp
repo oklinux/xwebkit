@@ -24,6 +24,7 @@
 #include <glib-object.h>
 #include <glib.h>
 
+#if !PLATFORM(HBD)
 namespace WTF {
 
 template <> GHashTable* refGPtr(GHashTable* ptr)
@@ -120,5 +121,7 @@ template <> void derefGPtr(GUri* ptr)
 #endif
 
 } // namespace WTF
+#endif
+
 
 #endif // USE(GLIB)

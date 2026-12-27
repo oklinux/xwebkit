@@ -24,7 +24,6 @@
 
 #include "config.h"
 #include "CookieJarDB.h"
-#include "cookieJar.h"
 
 #include "CookieUtil.h"
 #include "Logging.h"

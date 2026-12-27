@@ -25,7 +25,10 @@
 #define WebKitURISchemeResponse_h
 
 #include <glib-object.h>
-#include <libsoup/soup.h>
+
+/* HBD: libsoup-free forward declarations for public API types. */
+typedef struct _SoupMessageHeaders SoupMessageHeaders;
+typedef struct _SoupCookie SoupCookie;
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitForwardDeclarations.h>
 

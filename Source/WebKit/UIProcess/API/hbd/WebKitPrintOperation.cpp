@@ -55,7 +55,7 @@
 #include "WebKitWebViewPrivate.h"
 #include "WebPageProxy.h"
 #include <WebCore/NotImplemented.h>
-#include <glib/gi18n-lib.h>
+#include <wtf/glib/HbdGettext.h>
 #include <wtf/glib/GRefPtr.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/glib/WTFGType.h>

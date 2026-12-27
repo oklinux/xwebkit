@@ -6,6 +6,7 @@ list(APPEND WTF_PUBLIC_HEADERS
     glib/GMutexLocker.h
     glib/GRefPtr.h
     glib/GSocketMonitor.h
+    glib/HbdGettext.h
     glib/GTypedefs.h
     glib/GUniquePtr.h
     glib/RunLoopSourcePriority.h
@@ -32,7 +33,7 @@ list(APPEND WTF_SOURCES
     hbd/FileSystemHBD.cpp
     glib/GLibUtilities.cpp
     glib/GRefPtr.cpp
-    glib/GRefPtrGMain.cpp
+# HBD_NO_GLIB glib/GRefPtrGMain.cpp
     glib/GSocketMonitor.cpp
     generic/RunLoopGeneric.cpp
     glib/URLGLib.cpp

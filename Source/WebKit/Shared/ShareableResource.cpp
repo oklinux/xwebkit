@@ -86,11 +86,15 @@ RefPtr<SharedBuffer> ShareableResource::wrapInSharedBuffer()
     auto deallocator = createShareableResourceDeallocator(this);
     auto cfData = adoptCF(CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, data(), static_cast<CFIndex>(size()), deallocator.get()));
     return SharedBuffer::create(cfData.get());
-#elif USE(GLIB)
+#elif USE(GLIB) && !PLATFORM(HBD)
     GRefPtr<GBytes> bytes = adoptGRef(g_bytes_new_with_free_func(data(), size(), [](void* data) {
         static_cast<ShareableResource*>(data)->deref();
     }, this));
     return SharedBuffer::create(bytes.get());
+#elif PLATFORM(HBD)
+    RefPtr<SharedBuffer> buffer = SharedBuffer::create(data(), size());
+    deref();
+    return buffer;
 #else
     ASSERT_NOT_REACHED();
     return nullptr;
