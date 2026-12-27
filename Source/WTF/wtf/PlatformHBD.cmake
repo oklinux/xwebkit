@@ -35,7 +35,6 @@ list(APPEND WTF_SOURCES
     glib/GRefPtrGMain.cpp
     glib/GSocketMonitor.cpp
     generic/RunLoopGeneric.cpp
-    glib/SocketConnection.cpp
     glib/URLGLib.cpp
 
     posix/CPUTimePOSIX.cpp

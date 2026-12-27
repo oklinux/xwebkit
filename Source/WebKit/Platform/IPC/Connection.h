@@ -456,7 +456,9 @@ private:
     int m_socketDescriptor;
     std::unique_ptr<UnixMessage> m_pendingOutputMessage;
 #if USE(GLIB)
+#if !PLATFORM(HBD)
     GRefPtr<GSocket> m_socket;
+#endif
     GSocketMonitor m_readSocketMonitor;
     GSocketMonitor m_writeSocketMonitor;
 #endif

@@ -26,12 +26,13 @@
 #include "config.h"
 #include "GSocketMonitor.h"
 
-#include <gio/gio.h>
-#include <wtf/glib/RunLoopSourcePriority.h>
 #if PLATFORM(HBD)
 #include <poll.h>
 #include <utility>
 #include <wtf/ThreadSafeRefCounted.h>
+#else
+#include <gio/gio.h>
+#include <wtf/glib/RunLoopSourcePriority.h>
 #endif
 
 namespace WTF {
@@ -54,19 +55,10 @@ GSocketMonitor::~GSocketMonitor()
     stop();
 }
 
-gboolean GSocketMonitor::socketSourceCallback(GSocket*, GIOCondition condition, GSocketMonitor* monitor)
-{
-    if (g_cancellable_is_cancelled(monitor->m_cancellable.get()))
-        return G_SOURCE_REMOVE;
-    return monitor->m_callback(condition);
-}
-
-void GSocketMonitor::start(GSocket* socket, GIOCondition condition, RunLoop& runLoop, Function<gboolean(GIOCondition)>&& callback)
+#if PLATFORM(HBD)
+void GSocketMonitor::start(int fd, GIOCondition condition, RunLoop& runLoop, Function<gboolean(GIOCondition)>&& callback)
 {
     stop();
-
-#if PLATFORM(HBD)
-    int fd = socket ? g_socket_get_fd(socket) : -1;
     if (fd < 0)
         return;
     int events = 0;
@@ -100,21 +92,10 @@ void GSocketMonitor::start(GSocket* socket, GIOCondition condition, RunLoop& run
             state->runLoop->removeFileDescriptorMonitor(id);
     });
     m_hbdState = WTFMove(state);
-    return;
-#else
-    m_cancellable = adoptGRef(g_cancellable_new());
-    m_source = adoptGRef(g_socket_create_source(socket, condition, m_cancellable.get()));
-    g_source_set_name(m_source.get(), "[WebKit] Socket monitor");
-    m_callback = WTFMove(callback);
-    g_source_set_callback(m_source.get(), reinterpret_cast<GSourceFunc>(reinterpret_cast<GCallback>(socketSourceCallback)), this, nullptr);
-    g_source_set_priority(m_source.get(), RunLoopSourcePriority::RunLoopDispatcher);
-    g_source_attach(m_source.get(), runLoop.mainContext());
-#endif
 }
 
 void GSocketMonitor::stop()
 {
-#if PLATFORM(HBD)
     if (m_hbdState) {
         auto state = WTFMove(m_hbdState);
         state->callback = nullptr;
@@ -122,15 +103,40 @@ void GSocketMonitor::stop()
         if (id && state->runLoop)
             state->runLoop->removeFileDescriptorMonitor(id);
     }
-#endif
+}
+
+#else
+
+gboolean GSocketMonitor::socketSourceCallback(GSocket*, GIOCondition condition, GSocketMonitor* monitor)
+{
+    if (g_cancellable_is_cancelled(monitor->m_cancellable.get()))
+        return G_SOURCE_REMOVE;
+    return monitor->m_callback(condition);
+}
+
+void GSocketMonitor::start(GSocket* socket, GIOCondition condition, RunLoop& runLoop, Function<gboolean(GIOCondition)>&& callback)
+{
+    stop();
+    m_cancellable = adoptGRef(g_cancellable_new());
+    m_source = adoptGRef(g_socket_create_source(socket, condition, m_cancellable.get()));
+    g_source_set_name(m_source.get(), "[WebKit] Socket monitor");
+    m_callback = WTFMove(callback);
+    g_source_set_callback(m_source.get(), reinterpret_cast<GSourceFunc>(reinterpret_cast<GCallback>(socketSourceCallback)), this, nullptr);
+    g_source_set_priority(m_source.get(), RunLoopSourcePriority::RunLoopDispatcher);
+    g_source_attach(m_source.get(), runLoop.mainContext());
+}
+
+void GSocketMonitor::stop()
+{
     if (!m_source)
         return;
-
     g_cancellable_cancel(m_cancellable.get());
     m_cancellable = nullptr;
     g_source_destroy(m_source.get());
     m_source = nullptr;
     m_callback = nullptr;
 }
+
+#endif // PLATFORM(HBD)
 
 } // namespace WTF

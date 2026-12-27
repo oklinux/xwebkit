@@ -45,7 +45,12 @@ public:
     GSocketMonitor();
     WTF_EXPORT_PRIVATE ~GSocketMonitor();
 
+#if PLATFORM(HBD)
+    WTF_EXPORT_PRIVATE void start(int fileDescriptor, GIOCondition, RunLoop&, Function<gboolean(GIOCondition)>&&);
+#else
     WTF_EXPORT_PRIVATE void start(GSocket*, GIOCondition, RunLoop&, Function<gboolean(GIOCondition)>&&);
+    static gboolean socketSourceCallback(GSocket*, GIOCondition, GSocketMonitor*);
+#endif
     WTF_EXPORT_PRIVATE void stop();
 #if PLATFORM(HBD)
     bool isActive() const { return !!m_hbdState; }
@@ -54,13 +59,12 @@ public:
 #endif
 
 private:
-    static gboolean socketSourceCallback(GSocket*, GIOCondition, GSocketMonitor*);
-
+#if PLATFORM(HBD)
+    RefPtr<HbdSocketMonitorState> m_hbdState;
+#else
     GRefPtr<GSource> m_source;
     GRefPtr<GCancellable> m_cancellable;
     Function<gboolean(GIOCondition)> m_callback;
-#if PLATFORM(HBD)
-    RefPtr<HbdSocketMonitorState> m_hbdState;
 #endif
 };
 

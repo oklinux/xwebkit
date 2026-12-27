@@ -99,7 +99,7 @@ void WorkerOrWorkletThread::workerOrWorkletThread()
     FloatingPointEnvironment::singleton().propagateMainThreadEnvironment();
 #endif
 
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
     GRefPtr<GMainContext> mainContext = adoptGRef(g_main_context_new());
     g_main_context_push_thread_default(mainContext.get());
 #endif
@@ -146,7 +146,7 @@ void WorkerOrWorkletThread::workerOrWorkletThread()
 
     runEventLoop();
 
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
     g_main_context_pop_thread_default(mainContext.get());
 #endif
 

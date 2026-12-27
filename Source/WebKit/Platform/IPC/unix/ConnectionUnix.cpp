@@ -109,7 +109,7 @@ static_assert(sizeof(MessageInfo) + sizeof(AttachmentInfo) * attachmentMaxAmount
 void Connection::platformInitialize(Identifier identifier)
 {
     m_socketDescriptor = identifier;
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
     m_socket = adoptGRef(g_socket_new_from_fd(m_socketDescriptor, nullptr));
 #endif
     m_readBuffer.reserveInitialCapacity(messageMaxSize);
@@ -118,20 +118,19 @@ void Connection::platformInitialize(Identifier identifier)
 
 void Connection::platformInvalidate()
 {
+    if (m_isConnected) {
 #if USE(GLIB)
+        m_readSocketMonitor.stop();
+        m_writeSocketMonitor.stop();
+#endif
+    }
+
+#if USE(GLIB) && !PLATFORM(HBD)
     // In the GLib platform the socket descriptor is owned by GSocket.
     m_socket = nullptr;
 #else
     if (m_socketDescriptor != -1)
         closeWithRetry(m_socketDescriptor);
-#endif
-
-    if (!m_isConnected)
-        return;
-
-#if USE(GLIB)
-    m_readSocketMonitor.stop();
-    m_writeSocketMonitor.stop();
 #endif
 
 #if PLATFORM(PLAYSTATION)
@@ -376,7 +375,21 @@ bool Connection::open()
 
     RefPtr<Connection> protectedThis(this);
     m_isConnected = true;
-#if USE(GLIB)
+#if PLATFORM(HBD)
+    m_readSocketMonitor.start(m_socketDescriptor, G_IO_IN, m_connectionQueue->runLoop(), [protectedThis] (GIOCondition condition) -> gboolean {
+        if (condition & G_IO_HUP || condition & G_IO_ERR || condition & G_IO_NVAL) {
+            protectedThis->connectionDidClose();
+            return false;
+        }
+
+        if (condition & G_IO_IN) {
+            protectedThis->readyReadHandler();
+            return true;
+        }
+
+        return false;
+    });
+#elif USE(GLIB)
     m_readSocketMonitor.start(m_socket.get(), G_IO_IN, m_connectionQueue->runLoop(), [protectedThis] (GIOCondition condition) -> gboolean {
         if (condition & G_IO_HUP || condition & G_IO_ERR || condition & G_IO_NVAL) {
             protectedThis->connectionDidClose();
@@ -546,7 +559,11 @@ bool Connection::sendOutputMessage(UnixMessage& outputMessage)
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
 #if USE(GLIB)
             m_pendingOutputMessage = makeUnique<UnixMessage>(WTFMove(outputMessage));
+#if PLATFORM(HBD)
+            m_writeSocketMonitor.start(m_socketDescriptor, G_IO_OUT, m_connectionQueue->runLoop(), [this, protectedThis = makeRef(*this)] (GIOCondition condition) -> gboolean {
+#else
             m_writeSocketMonitor.start(m_socket.get(), G_IO_OUT, m_connectionQueue->runLoop(), [this, protectedThis = makeRef(*this)] (GIOCondition condition) -> gboolean {
+#endif
                 if (condition & G_IO_OUT) {
                     ASSERT(m_pendingOutputMessage);
                     // We can't stop the monitor from this lambda, because stop destroys the lambda.

@@ -171,7 +171,7 @@ MessageQueueWaitResult WorkerRunLoop::runInMode(WorkerOrWorkletGlobalScope* cont
         this->postTask([](ScriptExecutionContext&) { });
     });
 
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
     GMainContext* mainContext = g_main_context_get_thread_default();
     if (g_main_context_pending(mainContext))
         g_main_context_iteration(mainContext, FALSE);
