@@ -37,6 +37,9 @@ extern "C" {
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace WebCore {
 
@@ -82,6 +85,11 @@ MediaPlayerPrivateFFmpeg::MediaPlayerPrivateFFmpeg(MediaPlayer* player)
 MediaPlayerPrivateFFmpeg::~MediaPlayerPrivateFFmpeg()
 {
     stopThread();
+#if defined(__GLIBC__)
+    // The decoder frees large per-playback buffers on its worker thread;
+    // return the freed glibc heap pages to the OS once it is gone.
+    malloc_trim(0);
+#endif
 }
 
 void MediaPlayerPrivateFFmpeg::stopThread()
@@ -120,6 +128,9 @@ MediaPlayer::SupportsType MediaPlayerPrivateFFmpeg::supportsType(const MediaEngi
 void MediaPlayerPrivateFFmpeg::load(const String& url)
 {
     stopThread();
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
 
     m_abort.store(false);
     m_paused.store(true);
