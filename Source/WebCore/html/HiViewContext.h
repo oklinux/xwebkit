@@ -81,7 +81,7 @@ private:
     String m_serializedFont;
     WeakPtr<HVMLHiViewElement> m_hiviewElement;
 
-    void* m_renderExtra;
+    void* m_renderExtra { nullptr };
 };
 
 } // namespace WebCore
