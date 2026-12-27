@@ -37,6 +37,8 @@ extern "C" {
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
+#include <mutex>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -44,6 +46,38 @@ extern "C" {
 namespace WebCore {
 
 using namespace std::chrono_literals;
+
+namespace {
+
+// FFmpeg and ALSA are only needed by the media playback engine.  Loading them
+// lazily keeps non-media processes (UIProcess, NetworkProcess and pages
+// without media) from mapping and relocating these libraries at startup.
+bool ensureFFmpegLoaded()
+{
+    static std::once_flag once;
+    static bool loaded = false;
+    std::call_once(once, [] {
+        static const char* const libraries[] = {
+            "libswresample.so.3",
+            "libswscale.so.5",
+            "libavutil.so.56",
+            "libavcodec.so.58",
+            "libavformat.so.58",
+            "libasound.so.2",
+        };
+        for (const char* library : libraries) {
+            if (!dlopen(library, RTLD_NOW | RTLD_GLOBAL)) {
+                fprintf(stderr, "xwebkit: failed to load %s: %s\n", library, dlerror());
+                return;
+            }
+        }
+        av_log_set_level(AV_LOG_ERROR);
+        loaded = true;
+    });
+    return loaded;
+}
+
+} // namespace
 
 int MediaPlayerPrivateFFmpeg::interruptCallback(void* opaque)
 {
@@ -79,7 +113,6 @@ void MediaPlayerPrivateFFmpeg::registerMediaEngine(MediaEngineRegistrar registra
 MediaPlayerPrivateFFmpeg::MediaPlayerPrivateFFmpeg(MediaPlayer* player)
     : m_player(player)
 {
-    av_log_set_level(AV_LOG_ERROR);
 }
 
 MediaPlayerPrivateFFmpeg::~MediaPlayerPrivateFFmpeg()
@@ -131,6 +164,16 @@ void MediaPlayerPrivateFFmpeg::load(const String& url)
 #if defined(__GLIBC__)
     malloc_trim(0);
 #endif
+
+    if (!ensureFFmpegLoaded()) {
+        m_networkState.store(MediaPlayer::NetworkState::NetworkError);
+        m_readyState.store(MediaPlayer::ReadyState::HaveNothing);
+        if (m_player) {
+            m_player->networkStateChanged();
+            m_player->readyStateChanged();
+        }
+        return;
+    }
 
     m_abort.store(false);
     m_paused.store(true);

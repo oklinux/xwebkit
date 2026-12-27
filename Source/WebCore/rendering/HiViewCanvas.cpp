@@ -68,6 +68,7 @@
 #include "CanvasPattern.h"
 #include "CanvasRenderingContext2D.h"
 #include "CanvasRenderingContext.h"
+#include <memory>
 #include "CanvasRenderingContext2D.h"
 #include "HTMLParserIdioms.h"
 #include "CachedImage.h"
@@ -106,13 +107,13 @@ HVMLHiViewElement* getHiView(HVIEW v)
     return (HVMLHiViewElement*)v;
 }
 
-void put_timer(HCONTEXT c, Timer* t)
+void put_timer(HCONTEXT c, std::unique_ptr<Timer> t)
 {
     if (!c)
         return;
 
     HiViewContext* hiViewContext = (HiViewContext*)c;
-    hiViewContext->putTimer(t);
+    hiViewContext->putTimer(WTFMove(t));
 }
 
 HCONTEXT hiview_canvas_get_context(HVIEW view)
@@ -1081,11 +1082,12 @@ HTIMER hiview_canvas_start_one_shot_timer(HCONTEXT c, long intervalMilliseconds,
     if (!context)
         return INVALID_HANDLE;
 
-    Timer* timer = new Timer(func);
+    auto timer = std::make_unique<Timer>(func);
     timer->startOneShot(Seconds::fromMilliseconds(intervalMilliseconds));
-    put_timer(c, timer);
+    HTIMER handle = reinterpret_cast<HTIMER>(timer.get());
+    put_timer(c, WTFMove(timer));
 
-    return (HTIMER)timer;
+    return handle;
 }
 
 HTIMER hiview_canvas_start_repeating_timer(HCONTEXT c, long intervalMilliseconds, void (*func)())
@@ -1094,11 +1096,12 @@ HTIMER hiview_canvas_start_repeating_timer(HCONTEXT c, long intervalMilliseconds
     if (!context)
         return INVALID_HANDLE;
 
-    Timer* timer = new Timer(func);
+    auto timer = std::make_unique<Timer>(func);
     timer->startRepeating(Seconds::fromMilliseconds(intervalMilliseconds));
-    put_timer(c, timer);
+    HTIMER handle = reinterpret_cast<HTIMER>(timer.get());
+    put_timer(c, WTFMove(timer));
 
-    return (HTIMER)timer;
+    return handle;
 }
 
 void hiview_canvas_stop_timer(HCONTEXT c, HTIMER t)

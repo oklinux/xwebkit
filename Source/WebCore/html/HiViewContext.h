@@ -52,6 +52,7 @@
 #if ENABLE(HIVIEW_ELEMENT)
 
 #include "CanvasRenderingContext2D.h"
+#include <memory>
 
 namespace WebCore {
 
@@ -68,7 +69,7 @@ public:
     void setContext(RefPtr<CanvasRenderingContext2D> context) { m_context = context; }
     RefPtr<CanvasRenderingContext2D> getContext() { return m_context; }
 
-    void putTimer(Timer* timer) { m_timerVector.append(timer); }
+    void putTimer(std::unique_ptr<Timer> timer) { m_timerVector.append(WTFMove(timer)); }
     HVMLHiViewElement* getHiViewElement() { return m_hiviewElement.get(); }
 
     void setRenderExtra(void* extra) { m_renderExtra = extra; }

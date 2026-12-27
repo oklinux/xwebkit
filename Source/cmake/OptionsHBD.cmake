@@ -1,5 +1,7 @@
 include(GNUInstallDirs)
-add_link_options(-Wl,-Bsymbolic-functions -Wl,--as-needed)
+# Allow the WebKit shared library to keep on-demand FFmpeg/ALSA references
+# unresolved until the media backend dlopen()s them.
+add_link_options(-Wl,-Bsymbolic-functions -Wl,--as-needed -Wl,--unresolved-symbols=ignore-all)
 include(VersioningUtils)
 
 WEBKIT_OPTION_BEGIN()
