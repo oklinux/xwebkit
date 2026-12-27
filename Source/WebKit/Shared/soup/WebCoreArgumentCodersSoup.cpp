@@ -130,7 +130,11 @@ void ArgumentCoder<SoupNetworkProxySettings>::encode(Encoder& encoder, const Sou
         return;
 
     encoder << settings.defaultProxyURL;
-    uint32_t ignoreHostsCount = settings.ignoreHosts ? g_strv_length(settings.ignoreHosts.get()) : 0;
+    uint32_t ignoreHostsCount = 0;
+    if (settings.ignoreHosts) {
+        while (settings.ignoreHosts.get()[ignoreHostsCount])
+            ++ignoreHostsCount;
+    }
     encoder << ignoreHostsCount;
     if (ignoreHostsCount) {
         for (uint32_t i = 0; settings.ignoreHosts.get()[i]; ++i)

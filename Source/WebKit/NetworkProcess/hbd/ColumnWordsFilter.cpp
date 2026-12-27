@@ -52,6 +52,7 @@
 
 #include <stdio.h>
 #include "ColumnWordsFilter.h"
+#include "HbdUnicode.h"
 
 namespace WebKit {
 using namespace WebCore;
@@ -96,28 +97,14 @@ Vector<String> ColumnWordsFilter::splitLine(String line, String param)
     while(p < sourceEnd)
     {
         char buf[6] = {0};
-        gunichar wc = g_utf8_get_char(p);
-        g_unichar_to_utf8(wc, buf);
+        gunichar wc = hbdUTF8GetChar(p);
+        hbdUnicharToUTF8(wc, buf);
         bool save = false;
         BreakType break_type = breaker.getBreakType(i);
-        switch(g_unichar_type(wc))
-        {
-            case G_UNICODE_LOWERCASE_LETTER:
-            case G_UNICODE_MODIFIER_LETTER:
-            case G_UNICODE_OTHER_LETTER:
-            case G_UNICODE_TITLECASE_LETTER:
-            case G_UNICODE_UPPERCASE_LETTER:
-            case G_UNICODE_DECIMAL_NUMBER:
-            case G_UNICODE_LETTER_NUMBER:
-            case G_UNICODE_OTHER_NUMBER:
-                save = true;
-                break;
-
-            default:
-                if (!(break_type.is_word_boundary))
-                    save = true;
-                break;
-        }
+        if (hbdIsLetterOrNumber(wc))
+            save = true;
+        else if (!(break_type.is_word_boundary))
+            save = true;
 
         if (save)
         {
@@ -132,7 +119,7 @@ Vector<String> ColumnWordsFilter::splitLine(String line, String param)
             sb.append(buf);
         }
 
-        p = g_utf8_next_char (p);
+        p = hbdUTF8NextChar(p);
         i++;
     }
 

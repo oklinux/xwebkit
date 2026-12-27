@@ -28,10 +28,13 @@
 
 #include <mutex>
 #include <optional>
+#if !PLATFORM(HBD)
 #include <wtf/glib/GUniquePtr.h>
+#endif
 
 namespace WTF {
 
+#if !PLATFORM(HBD)
 static std::optional<ChassisType> readMachineInfoChassisType()
 {
     GUniqueOutPtr<char> buffer;
@@ -124,8 +127,13 @@ static std::optional<ChassisType> readACPIChassisType()
     return std::nullopt;
 }
 
+#endif
+
 ChassisType chassisType()
 {
+#if PLATFORM(HBD)
+    return ChassisType::Mobile;
+#else
     static ChassisType chassisType;
     static std::once_flag initializeChassis;
     std::call_once(initializeChassis, [] {
@@ -137,10 +145,8 @@ ChassisType chassisType()
         chassisType = optionalChassisType.value_or(ChassisType::Desktop);
     });
 
-#if PLATFORM(HBD)
-    chassisType = ChassisType::Mobile;
-#endif
     return chassisType;
+#endif
 }
 
 } // namespace WTF

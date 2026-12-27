@@ -29,18 +29,24 @@
 #include "config.h"
 #include "ResourceLoader.h"
 
-#include "HTTPParsers.h"
 #include "ResourceError.h"
+#if !PLATFORM(HBD)
+#include "HTTPParsers.h"
 #include "SharedBuffer.h"
 #include <gio/gio.h>
 #include <wtf/glib/GRefPtr.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/glib/RunLoopSourcePriority.h>
+#endif
 
 namespace WebCore {
 
 void ResourceLoader::loadGResource()
 {
+#if PLATFORM(HBD)
+    // HBD: no GResource/GIO; resource:// URLs are not supported.
+    didFail(cannotShowURLError());
+#else
     RefPtr<ResourceLoader> protectedThis(this);
     GRefPtr<GTask> task = adoptGRef(g_task_new(nullptr, nullptr, [](GObject*, GAsyncResult* result, gpointer userData) {
         RefPtr<ResourceLoader> loader = adoptRef(static_cast<ResourceLoader*>(userData));
@@ -83,6 +89,7 @@ void ResourceLoader::loadGResource()
         else
             g_task_return_pointer(task, bytes, reinterpret_cast<GDestroyNotify>(g_bytes_unref));
     });
+#endif
 }
 
 } // namespace WebCore

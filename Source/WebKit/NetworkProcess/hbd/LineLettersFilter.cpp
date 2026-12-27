@@ -52,6 +52,7 @@
 
 #include <stdio.h>
 #include "LineLettersFilter.h"
+#include "HbdUnicode.h"
 
 namespace WebKit {
 using namespace WebCore;
@@ -86,22 +87,8 @@ Vector<String> LineLettersFilter::doFilterInner(Vector<String> lines, String par
     Vector<String> res;
     for (size_t i = 0; i < size; i++)
     {
-        switch(g_unichar_type(g_utf8_get_char((const char*)result[i].characters8())))
-        {
-            case G_UNICODE_LOWERCASE_LETTER:
-            case G_UNICODE_MODIFIER_LETTER:
-            case G_UNICODE_OTHER_LETTER:
-            case G_UNICODE_TITLECASE_LETTER:
-            case G_UNICODE_UPPERCASE_LETTER:
-            case G_UNICODE_DECIMAL_NUMBER:
-            case G_UNICODE_LETTER_NUMBER:
-            case G_UNICODE_OTHER_NUMBER:
-                res.append(result[i]);
-                break;
-
-            default:
-                break;
-        }
+        if (hbdIsLetterOrNumber(hbdUTF8GetChar((const char*)result[i].characters8())))
+            res.append(result[i]);
     }
 
     return res;

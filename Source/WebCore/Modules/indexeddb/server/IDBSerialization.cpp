@@ -108,7 +108,7 @@ static bool isLegacySerializedIDBKeyData(const uint8_t* data, size_t size)
     static const uint8_t legacySerializedKeyVersion = 'b';
     if (data[0] == legacySerializedKeyVersion)
         return true;
-#elif USE(GLIB)
+#elif USE(GLIB) && !PLATFORM(HBD)
     // KeyedEncoderGLib uses a GVariant dictionary, so check if the given data is a valid GVariant dictionary.
     GRefPtr<GBytes> bytes = adoptGRef(g_bytes_new(data, size));
     GRefPtr<GVariant> variant = g_variant_new_from_bytes(G_VARIANT_TYPE("a{sv}"), bytes.get(), FALSE);

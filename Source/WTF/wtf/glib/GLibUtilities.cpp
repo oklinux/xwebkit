@@ -21,7 +21,10 @@
 #include <wtf/glib/GLibUtilities.h>
 
 #include <glib.h>
+#if !PLATFORM(HBD)
 #include <wtf/glib/GUniquePtr.h>
+#endif
+#include <cstring>
 
 #if OS(WINDOWS)
 #include <windows.h>
@@ -69,6 +72,22 @@ CString getCurrentExecutablePath()
 
 CString getCurrentExecutableName()
 {
+#if PLATFORM(HBD)
+    auto executablePath = getCurrentExecutablePath();
+    if (!executablePath.isNull()) {
+        const char* slash = strrchr(executablePath.data(), '/');
+        return slash ? CString(slash + 1) : executablePath;
+    }
+    char buffer[256];
+    ssize_t length = readlink("/proc/self/comm", buffer, sizeof(buffer) - 1);
+    if (length > 0) {
+        buffer[length] = '\0';
+        if (char* newline = strchr(buffer, '\n'))
+            *newline = '\0';
+        return CString(buffer);
+    }
+    return CString("xwebkit");
+#else
     auto executablePath = getCurrentExecutablePath();
     if (!executablePath.isNull()) {
         GUniquePtr<char> basename(g_path_get_basename(executablePath.data()));
@@ -76,19 +95,26 @@ CString getCurrentExecutableName()
     }
 
     return g_get_prgname();
+#endif
 }
 
 CString enumToString(GType type, guint value)
 {
+#if PLATFORM(HBD)
+    UNUSED_PARAM(type);
+    UNUSED_PARAM(value);
+    return CString();
+#else
 #if GLIB_CHECK_VERSION(2, 54, 0)
     GUniquePtr<char> result(g_enum_to_string(type, value));
     return result.get();
 #else
     GEnumClass* enumClass = reinterpret_cast<GEnumClass*>(g_type_class_ref(type));
     GEnumValue* enumValue = g_enum_get_value(enumClass, value);
-    char* representation = enumValue ? g_strdup(enumValue->value_nick) : nullptr;
+    char* representation = enumValue ? g_strdup(enumValue.value_nick) : nullptr;
     g_type_class_unref(enumClass);
     GUniquePtr<char> result(representation);
     return result.get();
+#endif
 #endif
 }

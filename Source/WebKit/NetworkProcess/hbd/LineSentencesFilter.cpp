@@ -52,6 +52,7 @@
 
 #include <stdio.h>
 #include "LineSentencesFilter.h"
+#include "HbdUnicode.h"
 
 namespace WebKit {
 using namespace WebCore;
@@ -85,26 +86,10 @@ Vector<String> LineSentencesFilter::splitLine(String line)
     while(p < sourceEnd)
     {
         char buf[6] = {0};
-        gunichar wc = g_utf8_get_char(p);
-        g_unichar_to_utf8(wc, buf);
-        bool isLetterOrNumber = false;
+        gunichar wc = hbdUTF8GetChar(p);
+        hbdUnicharToUTF8(wc, buf);
+        bool isLetterOrNumber = hbdIsLetterOrNumber(wc);
         BreakType break_type = breaker.getBreakType(i);
-        switch(g_unichar_type(wc))
-        {
-            case G_UNICODE_LOWERCASE_LETTER:
-            case G_UNICODE_MODIFIER_LETTER:
-            case G_UNICODE_OTHER_LETTER:
-            case G_UNICODE_TITLECASE_LETTER:
-            case G_UNICODE_UPPERCASE_LETTER:
-            case G_UNICODE_DECIMAL_NUMBER:
-            case G_UNICODE_LETTER_NUMBER:
-            case G_UNICODE_OTHER_NUMBER:
-                isLetterOrNumber = true;
-                break;
-
-            default:
-                break;
-        }
 
         if (break_type.is_sentence_boundary)
         {
@@ -121,7 +106,7 @@ Vector<String> LineSentencesFilter::splitLine(String line)
             sb.append(buf);
         }
 
-        p = g_utf8_next_char (p);
+        p = hbdUTF8NextChar(p);
         i++;
     }
 

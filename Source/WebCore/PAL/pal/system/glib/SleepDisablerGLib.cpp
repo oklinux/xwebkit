@@ -26,6 +26,28 @@
 #include "config.h"
 #include "SleepDisablerGLib.h"
 
+#if PLATFORM(HBD)
+
+namespace PAL {
+
+std::unique_ptr<SleepDisabler> SleepDisabler::create(const char* reason, Type type)
+{
+    return std::unique_ptr<SleepDisabler>(new SleepDisablerGLib(reason, type));
+}
+
+SleepDisablerGLib::SleepDisablerGLib(const char* reason, Type type)
+    : SleepDisabler(reason, type)
+{
+}
+
+SleepDisablerGLib::~SleepDisablerGLib() = default;
+
+} // namespace PAL
+
+#else
+
+#include "SleepDisablerGLib.h"
+
 #include <gio/gio.h>
 #include <wtf/glib/GUniquePtr.h>
 
@@ -206,3 +228,5 @@ void SleepDisablerGLib::releaseInhibitorViaInhibitPortalProxy()
 }
 
 } // namespace PAL
+
+#endif // PLATFORM(HBD)

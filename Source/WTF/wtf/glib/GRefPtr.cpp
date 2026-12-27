@@ -65,19 +65,6 @@ template <> void derefGPtr(GVariant* ptr)
         g_variant_unref(ptr);
 }
 
-template <> GVariantBuilder* refGPtr(GVariantBuilder* ptr)
-{
-    if (ptr)
-        g_variant_builder_ref(ptr);
-    return ptr;
-}
-
-template <> void derefGPtr(GVariantBuilder* ptr)
-{
-    if (ptr)
-        g_variant_builder_unref(ptr);
-}
-
 template <> GPtrArray* refGPtr(GPtrArray* ptr)
 {
     if (ptr)
@@ -102,45 +89,6 @@ template <> void derefGPtr(GByteArray* ptr)
 {
     if (ptr)
         g_byte_array_unref(ptr);
-}
-
-template <> GClosure* refGPtr(GClosure* ptr)
-{
-    if (ptr)
-        g_closure_ref(ptr);
-    return ptr;
-}
-
-template <> void derefGPtr(GClosure* ptr)
-{
-    if (ptr)
-        g_closure_unref(ptr);
-}
-
-template <> GRegex* refGPtr(GRegex* ptr)
-{
-    if (ptr)
-        g_regex_ref(ptr);
-    return ptr;
-}
-
-template <> void derefGPtr(GRegex* ptr)
-{
-    if (ptr)
-        g_regex_unref(ptr);
-}
-
-template <> GMappedFile* refGPtr(GMappedFile* ptr)
-{
-    if (ptr)
-        g_mapped_file_ref(ptr);
-    return ptr;
-}
-
-template <> void derefGPtr(GMappedFile* ptr)
-{
-    if (ptr)
-        g_mapped_file_unref(ptr);
 }
 
 template <> GDateTime* refGPtr(GDateTime* ptr)

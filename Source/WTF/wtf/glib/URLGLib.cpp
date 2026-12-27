@@ -28,6 +28,7 @@
 
 #if USE(GLIB)
 
+#include <arpa/inet.h>
 #include <glib.h>
 #include <wtf/URLParser.h>
 #include <wtf/glib/GUniquePtr.h>
@@ -61,7 +62,14 @@ GRefPtr<GUri> URL::createGUri() const
 
 bool URL::hostIsIPAddress(StringView host)
 {
-    return !host.isEmpty() && g_hostname_is_ip_address(host.utf8().data());
+    if (host.isEmpty())
+        return false;
+    CString hostString = host.utf8();
+    struct in_addr address4;
+    if (inet_pton(AF_INET, hostString.data(), &address4) == 1)
+        return true;
+    struct in6_addr address6;
+    return inet_pton(AF_INET6, hostString.data(), &address6) == 1;
 }
 
 } // namespace WTF

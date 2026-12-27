@@ -279,7 +279,7 @@ UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
 //UIProcess/Gamepad/gtk/UIGamepadProviderGtk.cpp
 UIProcess/Gamepad/manette/UIGamepadProviderManette.cpp
 
-UIProcess/geoclue/GeoclueGeolocationProvider.cpp
+// HBD_NOGOBJ_DISABLED UIProcess/geoclue/GeoclueGeolocationProvider.cpp
 
 UIProcess/Inspector/glib/RemoteInspectorClient.cpp
 
@@ -288,8 +288,8 @@ UIProcess/Inspector/hbd/RemoteWebInspectorUIProxyHbd.cpp
 //UIProcess/Inspector/hbd/WebKitInspectorWindow.cpp
 
 UIProcess/Launcher/glib/ProcessLauncherGLib.cpp @no-unify
-UIProcess/Launcher/glib/BubblewrapLauncher.cpp @no-unify
-UIProcess/Launcher/glib/FlatpakLauncher.cpp @no-unify
+// HBD_NOGOBJ_DISABLED UIProcess/Launcher/glib/BubblewrapLauncher.cpp @no-unify
+// HBD_NOGOBJ_DISABLED UIProcess/Launcher/glib/FlatpakLauncher.cpp @no-unify
 
 UIProcess/linux/MemoryPressureMonitor.cpp
 

@@ -53,6 +53,9 @@
 
 #include "config.h"
 #include "FilterBase.h"
+#include "HbdUnicode.h"
+
+using namespace WebKit;
 
 
 #if PLATFORM(HBD)
@@ -79,7 +82,7 @@ enum {
 
 static bool hbd_is_word_char(gunichar c)
 {
-    return g_unichar_isalnum(c) || c == '_' || c >= 0x80;
+    return hbdIsLetterOrNumber(c) || c == '_' || c >= 0x80;
 }
 
 static glong UStrGetBreaks(int, int, int, int, const gunichar* text, glong len, guint16** out)
@@ -91,7 +94,7 @@ static glong UStrGetBreaks(int, int, int, int, const gunichar* text, glong len, 
         guint16 f = 0;
         if (i < len) {
             gunichar c = text[i];
-            bool space = g_unichar_isspace(c) != 0;
+            bool space = hbdIsSpace(c);
             bool word = hbd_is_word_char(c);
             bool prevWord = i > 0 && hbd_is_word_char(text[i - 1]);
             bool nextWord = i + 1 < len && hbd_is_word_char(text[i + 1]);
@@ -188,7 +191,7 @@ void UCharBreaker::doUStrGetBreaks()
 
 #if PLATFORM(HBD)
     glong ucsLen = 0;
-    gunichar* ucs = g_utf8_to_ucs4_fast(m_text, -1, &ucsLen);
+    gunichar* ucs = hbdUTF8ToUCS4Fast(m_text, -1, &ucsLen);
     if(!ucs || ucsLen <=0) {
         return;
     }
