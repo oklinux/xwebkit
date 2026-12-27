@@ -570,6 +570,8 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
     bool hasPresentedPausedFrame = false;
     bool eof = false;
     double lastPts = 0;
+    double seekTarget = -1;
+    bool awaitingSeekFrame = false;
 
     auto updateEpochClock = [&] {
         uint64_t epoch = m_playbackEpoch.load();
@@ -599,14 +601,18 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
             hasPresentedPausedFrame = false;
             eof = false;
             m_ended.store(false);
-            m_seeking.store(false);
+            seekTarget = target;
+            awaitingSeekFrame = hasVideo;
             epochSeen = 0;
-            callOnMainThread([weakThis] {
-                if (auto* self = weakThis.get()) {
-                    if (self->m_player)
-                        self->m_player->timeChanged();
-                }
-            });
+            if (!hasVideo) {
+                m_seeking.store(false);
+                callOnMainThread([weakThis] {
+                    if (auto* self = weakThis.get()) {
+                        if (self->m_player)
+                            self->m_player->timeChanged();
+                    }
+                });
+            }
             continue;
         }
 
@@ -629,6 +635,14 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
             eof = true;
             m_loadingProgress.store(false);
             bool naturallyEnded = !m_paused.load();
+            if (awaitingSeekFrame) {
+                awaitingSeekFrame = false;
+                if (seekTarget >= 0) {
+                    double finalTime = m_duration.load() > 0 ? std::min(seekTarget, m_duration.load()) : lastPts;
+                    m_currentTime.store(finalTime);
+                }
+                m_seeking.store(false);
+            }
             if (naturallyEnded) {
                 m_ended.store(true);
                 m_paused.store(true);
@@ -673,6 +687,11 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
                         pts = frame->best_effort_timestamp * av_q2d(videoStream->time_base) - videoStartTime;
                     pts = std::max(0.0, pts);
 
+                    if (awaitingSeekFrame && pts + 0.001 < seekTarget) {
+                        av_frame_unref(frame);
+                        continue;
+                    }
+
                     bool playing = !m_paused.load();
                     if (playing) {
                         if (!waitForPresentation(pts, epochSeen, playStart, playStartPts)) {
@@ -700,6 +719,11 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
                         m_currentTime.store(pts);
                         lastPts = pts;
                         hasPresentedPausedFrame = true;
+                        if (awaitingSeekFrame) {
+                            awaitingSeekFrame = false;
+                            seekTarget = -1;
+                            m_seeking.store(false);
+                        }
 
                         callOnMainThread([weakThis, firstFrame] {
                             if (auto* self = weakThis.get()) {
@@ -715,7 +739,7 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
                     av_frame_unref(frame);
                 }
             }
-        } else if (hasAudio && !m_paused.load() && packet->stream_index == audioStreamIndex && audioContext) {
+        } else if (hasAudio && !m_paused.load() && !awaitingSeekFrame && packet->stream_index == audioStreamIndex && audioContext) {
             if (!m_muted.load() && !audioOutputTried) {
                 audioOutputTried = true;
                 openAudioOutput();
