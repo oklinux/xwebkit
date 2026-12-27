@@ -175,7 +175,7 @@ UIProcess/API/C/WKViewportAttributes.cpp
 UIProcess/API/C/hbd/WKTextCheckerHbd.cpp
 UIProcess/API/C/hbd/WKView.cpp
 
-// HBD_NOGOBJ_DISABLED UIProcess/API/glib/APIContentRuleListStoreGLib.cpp @no-unify
+UIProcess/API/glib/APIContentRuleListStoreGLib.cpp @no-unify
 // HBD_NOGOBJ_DISABLED UIProcess/API/glib/IconDatabase.cpp @no-unify
 // HBD_NOGOBJ_DISABLED UIProcess/API/glib/InputMethodFilter.cpp @no-unify
 // HBD_NOGOBJ_DISABLED UIProcess/API/glib/WebKitApplicationInfo.cpp @no-unify
@@ -459,7 +459,7 @@ UIProcess/soup/WebProcessPoolSoup.cpp
 // HBD_NOGOBJ_DISABLED WebProcess/InjectedBundle/API/hbd/DOM/WebKitDOMXPathNSResolver.cpp
 // HBD_NOGOBJ_DISABLED WebProcess/InjectedBundle/API/hbd/DOM/WebKitDOMXPathResult.cpp
 
-// HBD_NOGOBJ_DISABLED WebProcess/InjectedBundle/glib/InjectedBundleGlib.cpp
+WebProcess/InjectedBundle/glib/InjectedBundleGlib.cpp
 
 WebProcess/Inspector/hbd/WebInspectorUIHbd.cpp
 

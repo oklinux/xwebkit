@@ -100,6 +100,7 @@ private:
 #endif
 #if PLATFORM(HBD)
     HDC m_memdc { nullptr };
+    bool m_hbdDirect { false };
 #endif
 };
 

@@ -2258,15 +2258,17 @@ void WKPageSetPageNavigationClient(WKPageRef pageRef, const WKPageNavigationClie
 
         void decidePolicyForNavigationResponse(WebPageProxy& page, Ref<API::NavigationResponse>&& navigationResponse, Ref<WebKit::WebFramePolicyListenerProxy>&& listener, API::Object* userData) override
         {
+#if PLATFORM(HBD)
+            // HBD C API port: the GObject policy-decision object is gone; use the default allow policy.
+            UNUSED_PARAM(page);
+            UNUSED_PARAM(navigationResponse);
+            UNUSED_PARAM(userData);
+            listener->use();
+#else
             if (!m_client.decidePolicyForNavigationResponse) {
                 listener->use();
                 return;
             }
-#if PLATFORM(HBD)
-            WebKitPolicyDecisionType decisionType = WEBKIT_POLICY_DECISION_TYPE_RESPONSE;
-            GRefPtr<WebKitPolicyDecision> decision = adoptGRef(webkitResponsePolicyDecisionCreate(WTFMove(navigationResponse), WTFMove(listener)));
-            m_client.decidePolicyForNavigationActionHBD(&decisionType, decision.get());
-#else
             m_client.decidePolicyForNavigationResponse(toAPI(&page), toAPI(navigationResponse.ptr()), toAPI(listener.ptr()), toAPI(userData), m_client.base.clientInfo);
 #endif
         }

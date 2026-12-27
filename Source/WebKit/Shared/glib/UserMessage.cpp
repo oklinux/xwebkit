@@ -26,6 +26,10 @@
 #include "config.h"
 #include "UserMessage.h"
 
+#include "ArgumentCoders.h"
+#include "Decoder.h"
+#include "Encoder.h"
+
 namespace WebKit {
 
 void UserMessage::encode(IPC::Encoder& encoder) const

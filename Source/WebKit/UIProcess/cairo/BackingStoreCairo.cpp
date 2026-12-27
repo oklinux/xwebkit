@@ -101,10 +101,13 @@ std::unique_ptr<BackingStoreBackendCairo> BackingStore::createBackend()
         if (uint32_t* pixels = HBDX11GetWindowBackBuffer(hwnd, &width, &height, &stride)) {
             IntSize scaledSize = m_size;
             scaledSize.scale(m_deviceScaleFactor);
-            if (width == scaledSize.width() && height == scaledSize.height() && stride == width)
+            if (width == scaledSize.width() && height == scaledSize.height() && stride == width) {
+                m_hbdDirect = true;
                 return makeUnique<BackingStoreBackendCairoHbd>(pixels, m_size, m_deviceScaleFactor);
+            }
         }
     }
+    m_hbdDirect = false;
 #endif
     return makeUnique<BackingStoreBackendCairoImpl>(m_size, m_deviceScaleFactor);
 }
@@ -113,10 +116,23 @@ std::unique_ptr<BackingStoreBackendCairo> BackingStore::createBackend()
 void BackingStore::paint(HDC hdc, const IntRect& rect)
 {
     ASSERT(m_backend);
-    UNUSED_PARAM(hdc);
-    UNUSED_PARAM(rect);
+    if (m_hbdDirect)
+        return; // Already painted directly into the window back buffer; EndPaint flushes it to X11.
 
-    // The HBD backend already paints into the window back buffer; EndPaint flushes it to X11.
+    cairo_surface_t* surface = m_backend->surface();
+    cairo_surface_flush(surface);
+    MYBITMAP bmp = { };
+    bmp.flags = MYBMP_TYPE_RGBA | MYBMP_FLOW_DOWN;
+    bmp.depth = 32;
+    bmp.w = cairo_image_surface_get_width(surface);
+    bmp.h = cairo_image_surface_get_height(surface);
+    bmp.pitch = cairo_image_surface_get_stride(surface);
+    bmp.bits = cairo_image_surface_get_data(surface);
+    bmp.size = static_cast<size_t>(bmp.pitch) * bmp.h;
+    if (HDC memdc = CreateMemDCFromMyBitmap(&bmp, nullptr)) {
+        BitBlt(memdc, rect.x(), rect.y(), rect.width(), rect.height(), hdc, rect.x(), rect.y(), 0);
+        DeleteMemDC(memdc);
+    }
 }
 
 #else

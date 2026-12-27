@@ -72,6 +72,7 @@ endif ()
 list(APPEND WTF_LIBRARIES
     Threads::Threads
     ZLIB::ZLIB
+    ${GLIB_LIBRARIES}
 )
 
 if (Systemd_FOUND)

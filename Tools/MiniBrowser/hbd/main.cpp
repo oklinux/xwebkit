@@ -46,7 +46,6 @@
  * <https://www.fmsoft.cn/exception-list>.
  */ 
 
-#define PLATFORM(HBD)   1
 #define USE_SOUP2 0
 
 #include <stdio.h>
@@ -66,6 +65,7 @@ extern "C" void DestroyAllControls(HWND);
 
 
 #include <unistd.h>
+#include <wtf/FastMalloc.h>
 #include <wtf/RunLoop.h>
 #include "WebKitBrowserWindow.h"
 

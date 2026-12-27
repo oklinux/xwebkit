@@ -32,6 +32,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
+#include <glib.h>
+#include <algorithm>
 #endif
 
 namespace WTF {
@@ -135,59 +137,101 @@ RunLoop::~RunLoop()
 inline bool RunLoop::populateTasks(RunMode runMode, Status& statusOfThisLoop, Deque<RefPtr<TimerBase::ScheduledTask>>& firedTimers, Vector<std::pair<RefPtr<FileDescriptorMonitor>, int>>& readyMonitors)
 {
     Locker locker { m_loopLock };
-    if (runMode == RunMode::Drain) {
-        MonotonicTime sleepUntil = MonotonicTime::infinity();
-        if (!m_schedules.isEmpty())
-            sleepUntil = m_schedules.first()->scheduledTimePoint();
+    bool isDrain = runMode == RunMode::Drain;
+    MonotonicTime sleepUntil = MonotonicTime::infinity();
+    if (isDrain && !m_schedules.isEmpty())
+        sleepUntil = m_schedules.first()->scheduledTimePoint();
 
-        bool waitedOnFileDescriptors = false;
+    bool waitedOnFileDescriptors = false;
 #if PLATFORM(HBD)
-        if (m_wakeUpPipe[0] != -1 && !m_fileDescriptorMonitors.isEmpty() && !m_shutdown && !m_pendingTasks && statusOfThisLoop != Status::Stopping) {
-            Vector<pollfd> fds;
-            Vector<RefPtr<FileDescriptorMonitor>> monitors;
-            fds.append({ m_wakeUpPipe[0], POLLIN, 0 });
-            for (auto& entry : m_fileDescriptorMonitors) {
-                RefPtr<FileDescriptorMonitor> monitor = entry.value;
-                if (monitor->fd < 0)
-                    continue;
-                monitors.append(WTFMove(monitor));
-                fds.append({ monitors.last()->fd, static_cast<short>(monitors.last()->events), 0 });
+    bool pumpGLib = true;
+    if (m_wakeUpPipe[0] != -1 && !m_shutdown && statusOfThisLoop != Status::Stopping) {
+        // HBD keeps the POSIX RunLoop for IPC fd monitors. Iterate() performs a non-blocking
+        // poll so embedders that drive WTF with iterate()+usleep() still service IPC sockets.
+        GMainContext* glibContext = nullptr;
+        gboolean glibAcquired = FALSE;
+        gint glibMaxPriority = 0;
+        gint glibTimeout = -1;
+        Vector<GPollFD> glibPollFDs;
+        if (pumpGLib) {
+            glibContext = g_main_context_default();
+            glibAcquired = g_main_context_acquire(glibContext);
+            if (glibAcquired) {
+                g_main_context_prepare(glibContext, &glibMaxPriority);
+                gint glibFdCount = g_main_context_query(glibContext, glibMaxPriority, &glibTimeout, nullptr, 0);
+                if (glibFdCount > 0) {
+                    glibPollFDs.resize(glibFdCount);
+                    glibFdCount = g_main_context_query(glibContext, glibMaxPriority, &glibTimeout, glibPollFDs.data(), glibFdCount);
+                    if (glibFdCount < 0)
+                        glibFdCount = 0;
+                    glibPollFDs.resize(glibFdCount);
+                }
             }
-            int timeout = -1;
+        }
+
+        Vector<pollfd> fds;
+        Vector<RefPtr<FileDescriptorMonitor>> monitors;
+        fds.append({ m_wakeUpPipe[0], POLLIN, 0 });
+        for (auto& entry : m_fileDescriptorMonitors) {
+            RefPtr<FileDescriptorMonitor> monitor = entry.value;
+            if (monitor->fd < 0)
+                continue;
+            monitors.append(WTFMove(monitor));
+            fds.append({ monitors.last()->fd, static_cast<short>(monitors.last()->events), 0 });
+        }
+        size_t glibPollIndex = fds.size();
+        for (auto& gpollfd : glibPollFDs)
+            fds.append({ gpollfd.fd, static_cast<short>(gpollfd.events | POLLERR | POLLHUP), 0 });
+
+        int timeout;
+        if (!isDrain || m_pendingTasks)
+            timeout = 0;
+        else {
+            timeout = glibTimeout;
             if (!std::isinf(sleepUntil)) {
                 Seconds remaining = sleepUntil - MonotonicTime::now();
+                int wtfTimeout;
                 if (remaining <= 0_s)
-                    timeout = 0;
+                    wtfTimeout = 0;
                 else {
                     double milliseconds = remaining.milliseconds();
-                    timeout = milliseconds >= INT_MAX ? INT_MAX : std::max(1, static_cast<int>(std::ceil(milliseconds)));
+                    wtfTimeout = milliseconds >= INT_MAX ? INT_MAX : std::max(1, static_cast<int>(std::ceil(milliseconds)));
                 }
+                timeout = timeout < 0 ? wtfTimeout : std::min(timeout, wtfTimeout);
             }
-            locker.unlockEarly();
-            int result = ::poll(fds.data(), fds.size(), timeout);
-            if (result > 0) {
-                if (fds[0].revents & POLLIN) {
-                    char buffer[64];
-                    while (::read(m_wakeUpPipe[0], buffer, sizeof(buffer)) > 0) { }
-                }
-                for (size_t i = 1; i < fds.size(); ++i) {
-                    if (fds[i].revents)
-                        readyMonitors.append({ monitors[i - 1], fds[i].revents });
-                }
-            }
-            m_loopLock.lock();
-            struct RelockGuard {
-                Lock& lock;
-                ~RelockGuard() { lock.unlock(); }
-            } relockGuard { m_loopLock };
-            waitedOnFileDescriptors = true;
         }
+
+        locker.unlockEarly();
+        int result = ::poll(fds.data(), fds.size(), timeout);
+        if (result > 0) {
+            if (fds[0].revents & POLLIN) {
+                char buffer[64];
+                while (::read(m_wakeUpPipe[0], buffer, sizeof(buffer)) > 0) { }
+            }
+            for (size_t i = 1; i < glibPollIndex; ++i) {
+                if (fds[i].revents)
+                    readyMonitors.append({ monitors[i - 1], fds[i].revents });
+            }
+            for (size_t i = 0; i < glibPollFDs.size(); ++i)
+                glibPollFDs[i].revents = fds[glibPollIndex + i].revents;
+        }
+        if (pumpGLib && glibAcquired) {
+            if (g_main_context_check(glibContext, glibMaxPriority, glibPollFDs.isEmpty() ? nullptr : glibPollFDs.data(), static_cast<gint>(glibPollFDs.size())))
+                g_main_context_dispatch(glibContext);
+            g_main_context_release(glibContext);
+        }
+        m_loopLock.lock();
+        struct RelockGuard {
+            Lock& lock;
+            ~RelockGuard() { lock.unlock(); }
+        } relockGuard { m_loopLock };
+        waitedOnFileDescriptors = true;
+    }
 #endif
-        if (!waitedOnFileDescriptors) {
-            m_readyToRun.waitUntil(m_loopLock, sleepUntil, [&] {
-                return m_shutdown || m_pendingTasks || statusOfThisLoop == Status::Stopping;
-            });
-        }
+    if (isDrain && !waitedOnFileDescriptors) {
+        m_readyToRun.waitUntil(m_loopLock, sleepUntil, [&] {
+            return m_shutdown || m_pendingTasks || statusOfThisLoop == Status::Stopping;
+        });
     }
 
     if (statusOfThisLoop == Status::Stopping || m_shutdown) {
@@ -286,7 +330,7 @@ void RunLoop::wakeUpWithLock()
 {
     m_pendingTasks = true;
 #if PLATFORM(HBD)
-    if (m_wakeUpPipe[1] != -1 && !m_fileDescriptorMonitors.isEmpty()) {
+    if (m_wakeUpPipe[1] != -1) {
         char byte = 1;
         ssize_t ignored = ::write(m_wakeUpPipe[1], &byte, sizeof(byte));
         (void)ignored;
