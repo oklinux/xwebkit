@@ -408,11 +408,8 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
 
     // Video conversion context (always BGRA so cairo ARGB32 can blit it directly).
     SwsContext* swsContext = nullptr;
-    std::vector<uint8_t> convertBuffer;
-    if (hasVideo) {
+    if (hasVideo)
         swsContext = sws_getContext(width, height, videoContext->pix_fmt, width, height, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
-        convertBuffer.resize(static_cast<size_t>(width) * height * 4);
-    }
 
     // Audio output: ALSA + swresample. When no device exists, audio packets are decoded/ignored gracefully.
     snd_pcm_t* pcm = nullptr;
@@ -458,7 +455,6 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
             snd_pcm_close(pcm);
             pcm = nullptr;
         }
-        std::vector<uint8_t>().swap(convertBuffer);
         if (videoContext)
             avcodec_free_context(&videoContext);
         if (audioContext)
@@ -487,8 +483,6 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
             }
             if (!swsContext)
                 swsContext = sws_getContext(width, height, videoContext->pix_fmt, width, height, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
-            if (convertBuffer.size() != static_cast<size_t>(width) * height * 4)
-                convertBuffer.resize(static_cast<size_t>(width) * height * 4);
         }
         if (hasAudio) {
             if (!audioContext) {
@@ -655,19 +649,18 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
                         break;
                     }
 
-                    if (swsContext && convertBuffer.size() == static_cast<size_t>(width) * height * 4) {
-                        uint8_t* dstData[4] = { convertBuffer.data(), nullptr, nullptr, nullptr };
-                        int dstLinesize[4] = { width * 4, 0, 0, 0 };
-                        sws_scale(swsContext, frame->data, frame->linesize, 0, height, dstData, dstLinesize);
-
+                    if (swsContext) {
                         bool firstFrame = !m_hasVideoFrame.load();
                         {
                             std::lock_guard<std::mutex> lock(m_frameMutex);
-                            m_frameBGRA.swap(convertBuffer);
+                            if (m_frameBGRA.size() != static_cast<size_t>(width) * height * 4)
+                                m_frameBGRA.resize(static_cast<size_t>(width) * height * 4);
+                            uint8_t* dstData[4] = { m_frameBGRA.data(), nullptr, nullptr, nullptr };
+                            int dstLinesize[4] = { width * 4, 0, 0, 0 };
+                            sws_scale(swsContext, frame->data, frame->linesize, 0, height, dstData, dstLinesize);
                             m_frameWidth = width;
                             m_frameHeight = height;
                         }
-                        convertBuffer.resize(static_cast<size_t>(width) * height * 4);
                         m_hasVideoFrame.store(true);
                         m_currentTime.store(pts);
                         lastPts = pts;
