@@ -411,33 +411,43 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
     if (hasVideo)
         swsContext = sws_getContext(width, height, videoContext->pix_fmt, width, height, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
 
-    // Audio output: ALSA + swresample. When no device exists, audio packets are decoded/ignored gracefully.
+    // Audio output: ALSA + swresample. Opened lazily so muted playback does
+    // not allocate an audio device or decode audio packets. When no device
+    // exists, audio packets are decoded/ignored gracefully.
     snd_pcm_t* pcm = nullptr;
     SwrContext* swrContext = nullptr;
+    bool audioOutputTried = false;
     constexpr int kAudioSampleRate = 44100;
     constexpr int kAudioChannels = 2;
-    if (hasAudio) {
-        if (snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) < 0) {
-            pcm = nullptr;
-        } else {
-            if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, kAudioChannels, kAudioSampleRate, 1, 200000) < 0) {
+    auto openAudioOutput = [&] {
+        if (!hasAudio || !audioContext || (pcm && swrContext))
+            return;
+        if (!pcm) {
+            if (snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) < 0)
+                pcm = nullptr;
+            else if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, kAudioChannels, kAudioSampleRate, 1, 200000) < 0) {
                 snd_pcm_close(pcm);
                 pcm = nullptr;
-            } else {
-                uint64_t inLayout = audioContext->channel_layout;
-                if (!inLayout)
-                    inLayout = av_get_default_channel_layout(audioContext->channels);
-                swrContext = swr_alloc_set_opts(nullptr,
-                    AV_CH_LAYOUT_STEREO, AV_SAMPLE_FMT_S16, kAudioSampleRate,
-                    inLayout, audioContext->sample_fmt, audioContext->sample_rate,
-                    0, nullptr);
-                if (!swrContext || swr_init(swrContext) < 0) {
-                    if (swrContext)
-                        swr_free(&swrContext);
-                    swrContext = nullptr;
-                }
             }
         }
+        if (pcm && !swrContext) {
+            uint64_t inLayout = audioContext->channel_layout;
+            if (!inLayout)
+                inLayout = av_get_default_channel_layout(audioContext->channels);
+            swrContext = swr_alloc_set_opts(nullptr,
+                AV_CH_LAYOUT_STEREO, AV_SAMPLE_FMT_S16, kAudioSampleRate,
+                inLayout, audioContext->sample_fmt, audioContext->sample_rate,
+                0, nullptr);
+            if (!swrContext || swr_init(swrContext) < 0) {
+                if (swrContext)
+                    swr_free(&swrContext);
+                swrContext = nullptr;
+            }
+        }
+    };
+    if (hasAudio && !m_muted.load()) {
+        audioOutputTried = true;
+        openAudioOutput();
     }
 
     AVPacket* packet = av_packet_alloc();
@@ -500,27 +510,9 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
                     return;
                 }
             }
-            if (!swrContext) {
-                if (!pcm && snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) < 0)
-                    pcm = nullptr;
-                if (pcm && snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, kAudioChannels, kAudioSampleRate, 1, 200000) < 0) {
-                    snd_pcm_close(pcm);
-                    pcm = nullptr;
-                }
-                if (pcm) {
-                    uint64_t inLayout = audioContext->channel_layout;
-                    if (!inLayout)
-                        inLayout = av_get_default_channel_layout(audioContext->channels);
-                    swrContext = swr_alloc_set_opts(nullptr,
-                        AV_CH_LAYOUT_STEREO, AV_SAMPLE_FMT_S16, kAudioSampleRate,
-                        inLayout, audioContext->sample_fmt, audioContext->sample_rate,
-                        0, nullptr);
-                    if (!swrContext || swr_init(swrContext) < 0) {
-                        if (swrContext)
-                            swr_free(&swrContext);
-                        swrContext = nullptr;
-                    }
-                }
+            if (!swrContext && !m_muted.load()) {
+                audioOutputTried = true;
+                openAudioOutput();
             }
         }
     };
@@ -681,7 +673,11 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
                 }
             }
         } else if (hasAudio && !m_paused.load() && packet->stream_index == audioStreamIndex && audioContext) {
-            if (pcm && swrContext && avcodec_send_packet(audioContext, packet) >= 0) {
+            if (!m_muted.load() && !audioOutputTried) {
+                audioOutputTried = true;
+                openAudioOutput();
+            }
+            if (!m_muted.load() && pcm && swrContext && avcodec_send_packet(audioContext, packet) >= 0) {
                 while (avcodec_receive_frame(audioContext, frame) == 0) {
                     if (m_abort.load() || m_seekPending.load()) {
                         av_frame_unref(frame);
