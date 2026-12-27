@@ -109,6 +109,8 @@ void mg_send_paint(struct MgWindow *w);
 void mg_flush_window(struct MgWindow *w);
 void mg_flush_window_rect(struct MgWindow *w, int x, int y1, int w1, int h1);
 void mg_ensure_backbuf(struct MgWindow *w);
+int mg_window_visible_rects(struct MgWindow *w, const RECT *area, RECT *out, int maxOut);
+void mg_clear_window_visible(struct MgWindow *w, const RECT *area, gal_pixel color);
 void mg_update_paint_dc(struct MgWindow *w);
 uint32_t mg_to_argb(gal_pixel p);
 gal_pixel mg_from_argb(uint32_t p);

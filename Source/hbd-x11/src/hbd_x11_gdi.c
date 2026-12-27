@@ -25,50 +25,37 @@ uint32_t mg_pixel_to_x11_pixel(Display *dpy, uint32_t argb)
                       ((b * bmax / 255) << bshift));
 }
 
-void mg_blit_window(struct MgWindow *w)
+static void mg_blit_rect(struct MgWindow *w, const RECT *rc, Display *dpy, Visual *vis, int depth, int fast_format)
 {
-    Display *dpy = mg_display();
-    uint32_t *buf;
-    XImage *img;
-    Visual *vis;
-    int depth;
-    int fast_format;
+    int rx = rc->left, ry = rc->top;
+    int rw = rc->right - rc->left, rh = rc->bottom - rc->top;
     size_t n;
-    int opaque;
-    uint32_t bg = (uint32_t)w->bkcolor;
-    int bg_r = (int)((bg >> 16) & 0xff), bg_g = (int)((bg >> 8) & 0xff), bg_b = (int)(bg & 0xff);
-    if (!dpy || !w || w->dead || !w->xwin || !w->backbuf || w->w <= 0 || w->h <= 0)
+    if (rw <= 0 || rh <= 0)
         return;
-
-    vis = DefaultVisual(dpy, DefaultScreen(dpy));
-    depth = DefaultDepth(dpy, DefaultScreen(dpy));
-    fast_format = (depth == 24 || depth == 32) && ImageByteOrder(dpy) == LSBFirst &&
-                  vis->red_mask == 0xff0000 && vis->green_mask == 0xff00 && vis->blue_mask == 0xff;
-    n = (size_t)w->w * (size_t)w->h;
-
+    n = (size_t)rw * (size_t)rh;
     if (fast_format) {
-        opaque = 1;
-        for (size_t i = 0; i < n; i++) {
-            if ((w->backbuf[i] >> 24) != 0xff) {
-                opaque = 0;
-                break;
+        int opaque = 1;
+        for (int y = 0; y < rh && opaque; y++) {
+            const uint32_t *row = w->backbuf + (size_t)(ry + y) * (size_t)w->w + rx;
+            for (int x = 0; x < rw; x++) {
+                if ((row[x] >> 24) != 0xff) {
+                    opaque = 0;
+                    break;
+                }
             }
         }
         if (opaque) {
-            /* backbuf is already B,G,R,X in memory for little-endian ARGB32; send it directly */
-            img = XCreateImage(dpy, vis, (unsigned)depth, ZPixmap, 0, (char *)w->backbuf,
-                               (unsigned)w->w, (unsigned)w->h, 32, w->w * 4);
+            XImage *img = XCreateImage(dpy, vis, (unsigned)depth, ZPixmap, 0, (char *)w->backbuf,
+                                       (unsigned)w->w, (unsigned)w->h, 32, w->w * 4);
             if (!img)
                 return;
             XPutImage(dpy, w->xwin, DefaultGC(dpy, DefaultScreen(dpy)), img,
-                      0, 0, 0, 0, (unsigned)w->w, (unsigned)w->h);
+                      rx, ry, rx, ry, (unsigned)rw, (unsigned)rh);
             img->data = NULL;
             XDestroyImage(img);
             return;
         }
     }
-
-    /* Reuse a per-window conversion buffer instead of malloc/free on every frame. */
     if (n > w->blit_cap) {
         uint32_t *nb = (uint32_t *)realloc(w->blit_buf, n * sizeof(uint32_t));
         if (!nb)
@@ -76,13 +63,14 @@ void mg_blit_window(struct MgWindow *w)
         w->blit_buf = nb;
         w->blit_cap = n;
     }
-    buf = w->blit_buf;
-    if (!buf)
+    if (!w->blit_buf)
         return;
-    for (int y = 0; y < w->h; y++) {
-        const uint32_t *src = w->backbuf + (size_t)y * (size_t)w->w;
-        uint32_t *dst = buf + (size_t)y * (size_t)w->w;
-        for (int x = 0; x < w->w; x++) {
+    uint32_t bg = (uint32_t)w->bkcolor;
+    int bg_r = (int)((bg >> 16) & 0xff), bg_g = (int)((bg >> 8) & 0xff), bg_b = (int)(bg & 0xff);
+    for (int y = 0; y < rh; y++) {
+        const uint32_t *src = w->backbuf + (size_t)(ry + y) * (size_t)w->w + rx;
+        uint32_t *dst = w->blit_buf + (size_t)y * (size_t)rw;
+        for (int x = 0; x < rw; x++) {
             uint32_t p = src[x];
             uint32_t a = (p >> 24) & 0xff;
             uint32_t r = (p >> 16) & 0xff;
@@ -96,14 +84,35 @@ void mg_blit_window(struct MgWindow *w)
             dst[x] = mg_pixel_to_x11_pixel(dpy, 0xff000000u | (r << 16) | (g << 8) | b);
         }
     }
-    img = XCreateImage(dpy, vis, (unsigned)depth, ZPixmap, 0, (char *)buf,
-                       (unsigned)w->w, (unsigned)w->h, 32, w->w * 4);
+    XImage *img = XCreateImage(dpy, vis, (unsigned)depth, ZPixmap, 0, (char *)w->blit_buf,
+                               (unsigned)rw, (unsigned)rh, 32, rw * 4);
     if (!img)
         return;
     XPutImage(dpy, w->xwin, DefaultGC(dpy, DefaultScreen(dpy)), img,
-              0, 0, 0, 0, (unsigned)w->w, (unsigned)w->h);
+              0, 0, rx, ry, (unsigned)rw, (unsigned)rh);
     img->data = NULL;
     XDestroyImage(img);
+}
+
+void mg_blit_window(struct MgWindow *w)
+{
+    Display *dpy = mg_display();
+    Visual *vis;
+    int depth;
+    int fast_format;
+    RECT full;
+    RECT rects[128];
+    int nrect;
+    if (!dpy || !w || w->dead || !w->xwin || !w->backbuf || w->w <= 0 || w->h <= 0)
+        return;
+    vis = DefaultVisual(dpy, DefaultScreen(dpy));
+    depth = DefaultDepth(dpy, DefaultScreen(dpy));
+    fast_format = (depth == 24 || depth == 32) && ImageByteOrder(dpy) == LSBFirst &&
+                  vis->red_mask == 0xff0000 && vis->green_mask == 0xff00 && vis->blue_mask == 0xff;
+    full.left = 0; full.top = 0; full.right = w->w; full.bottom = w->h;
+    nrect = mg_window_visible_rects(w, &full, rects, 128);
+    for (int i = 0; i < nrect; i++)
+        mg_blit_rect(w, &rects[i], dpy, vis, depth, fast_format);
 }
 
 /* ---------------------------------------------------------------------- */

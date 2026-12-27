@@ -247,6 +247,135 @@ BOOL UnregisterWindowClass(const char *spClassName)
 /* ---------------------------------------------------------------------- */
 /* backbuffer and invalidation                                            */
 /* ---------------------------------------------------------------------- */
+/* Return the parts of AREA not covered by visible direct child X windows.
+   HBDX11 windows are real X11 child windows, so parent pixels behind them are
+   never visible; touching/blitting only these rects avoids faulting in the
+   whole parent backbuffer (MiniBrowser's main window is screen-sized). */
+int mg_window_visible_rects(struct MgWindow *w, const RECT *area, RECT *out, int maxOut)
+{
+    RECT child[64];
+    int nchild = 0;
+    int xs[130];
+    int nxs = 0;
+    int ys[130];
+    int nys = 0;
+    int nb = 0;
+    struct MgWindow *c;
+    RECT a;
+    if (!w || !area || maxOut <= 0)
+        return 0;
+    a = *area;
+    if (a.left < 0) a.left = 0;
+    if (a.top < 0) a.top = 0;
+    if (a.right > w->w) a.right = w->w;
+    if (a.bottom > w->h) a.bottom = w->h;
+    if (a.right <= a.left || a.bottom <= a.top)
+        return 0;
+    for (c = g_windows; c && nchild < 64; c = c->next) {
+        RECT r;
+        if (c->dead || c->parent != w->handle)
+            continue;
+        if (!(c->mapped || (c->style & WS_VISIBLE)))
+            continue;
+        if (c->w <= 0 || c->h <= 0)
+            continue;
+        r.left = c->x; r.top = c->y;
+        r.right = c->x + c->w; r.bottom = c->y + c->h;
+        if (r.left < a.left) r.left = a.left;
+        if (r.top < a.top) r.top = a.top;
+        if (r.right > a.right) r.right = a.right;
+        if (r.bottom > a.bottom) r.bottom = a.bottom;
+        if (r.right <= r.left || r.bottom <= r.top)
+            continue;
+        child[nchild++] = r;
+    }
+    if (!nchild) {
+        out[0] = a;
+        return 1;
+    }
+    xs[nxs++] = a.left; xs[nxs++] = a.right;
+    ys[nys++] = a.top; ys[nys++] = a.bottom;
+    for (int i = 0; i < nchild; i++) {
+        if (child[i].left > a.left && child[i].left < a.right) xs[nxs++] = child[i].left;
+        if (child[i].right > a.left && child[i].right < a.right) xs[nxs++] = child[i].right;
+        if (child[i].top > a.top && child[i].top < a.bottom) ys[nys++] = child[i].top;
+        if (child[i].bottom > a.top && child[i].bottom < a.bottom) ys[nys++] = child[i].bottom;
+    }
+    /* sort + unique xs and ys (small arrays) */
+    for (int pass = 0; pass < 2; pass++) {
+        int *arr = pass ? ys : xs;
+        int *n = pass ? &nys : &nxs;
+        for (int i = 1; i < *n; i++) {
+            int v = arr[i], j = i - 1;
+            while (j >= 0 && arr[j] > v) { arr[j + 1] = arr[j]; j--; }
+            arr[j + 1] = v;
+        }
+        int u = 0;
+        for (int i = 0; i < *n; i++) {
+            if (!u || arr[i] != arr[u - 1])
+                arr[u++] = arr[i];
+        }
+        *n = u;
+    }
+    for (int yi = 0; yi + 1 < nys; yi++) {
+        int y0 = ys[yi], y1 = ys[yi + 1];
+        if (y1 <= y0)
+            continue;
+        /* x intervals still visible on this band */
+        int iv_l[130], iv_r[130], niv = 1;
+        iv_l[0] = a.left; iv_r[0] = a.right;
+        for (int i = 0; i < nchild; i++) {
+            int cl = child[i].left, cr = child[i].right;
+            if (child[i].top > y0 || child[i].bottom <= y0)
+                continue;
+            int nl[130], nr[130], nn = 0;
+            for (int k = 0; k < niv; k++) {
+                if (cr <= iv_l[k] || cl >= iv_r[k]) {
+                    nl[nn] = iv_l[k]; nr[nn] = iv_r[k]; nn++;
+                } else {
+                    if (cl > iv_l[k]) { nl[nn] = iv_l[k]; nr[nn] = cl; nn++; }
+                    if (cr < iv_r[k]) { nl[nn] = cr; nr[nn] = iv_r[k]; nn++; }
+                }
+            }
+            if (nn > 126) nn = 126;
+            niv = nn;
+            for (int k = 0; k < niv; k++) { iv_l[k] = nl[k]; iv_r[k] = nr[k]; }
+        }
+        for (int k = 0; k < niv; k++) {
+            RECT r;
+            if (iv_r[k] <= iv_l[k])
+                continue;
+            r.left = iv_l[k]; r.right = iv_r[k]; r.top = y0; r.bottom = y1;
+            /* merge with previous rect of same x span and adjacent rows */
+            if (nb > 0 && out[nb - 1].left == r.left && out[nb - 1].right == r.right && out[nb - 1].bottom == r.top)
+                out[nb - 1].bottom = r.bottom;
+            else if (nb < maxOut)
+                out[nb++] = r;
+            else
+                return nb;
+        }
+    }
+    (void)nb;
+    return nb;
+}
+
+void mg_clear_window_visible(struct MgWindow *w, const RECT *area, gal_pixel color)
+{
+    RECT rects[128];
+    int n;
+    if (!w || !w->backbuf || !area)
+        return;
+    n = mg_window_visible_rects(w, area, rects, 128);
+    uint32_t c = (uint32_t)color;
+    for (int i = 0; i < n; i++) {
+        for (int y = rects[i].top; y < rects[i].bottom; y++) {
+            uint32_t *row = w->backbuf + (size_t)y * (size_t)w->w;
+            for (int x = rects[i].left; x < rects[i].right; x++)
+                row[x] = c;
+        }
+    }
+}
+
 void mg_ensure_backbuf(struct MgWindow *w)
 {
     size_t need;
@@ -1022,15 +1151,8 @@ LRESULT DispatchMessage(const MSG *pMsg)
         w->in_paint = 1;
         mg_ensure_backbuf(w);
         mg_update_paint_dc(w);
-        if (w->erase_pending) {
-            RECT u = w->update_rect;
-            int yy, xx;
-            uint32_t c = (uint32_t)w->bkcolor;
-            for (yy = u.top; yy < u.bottom && yy < w->h; yy++) {
-                for (xx = u.left; xx < u.right && xx < w->w; xx++)
-                    w->backbuf[(size_t)yy * (size_t)w->w + (size_t)xx] = c;
-            }
-        }
+        if (w->erase_pending)
+            mg_clear_window_visible(w, &w->update_rect, w->bkcolor);
         r = w->proc(pMsg->hwnd, pMsg->message, pMsg->wParam, pMsg->lParam);
         w->in_paint = 0;
         w->has_update = 0;
@@ -1218,12 +1340,8 @@ HWND CreateWindowEx(const char *spClassName, const char *spCaption,
 
     win->next = g_windows;
     g_windows = win;
-    mg_ensure_backbuf(win);
-    mg_update_paint_dc(win);
-    if (win->backbuf) {
-        RECT rc = { 0, 0, win->w, win->h };
-        clear_rect(win, &rc, win->bkcolor);
-    }
+    /* Backbuffer is allocated lazily on first paint/GetDC, and only the
+       visible (not child-covered) region is erased then. */
     ret = realize_window(win);
     if (ret == HWND_INVALID) {
         win->dead = 1;
@@ -1313,12 +1431,8 @@ HWND CreateMainWindow(PMAINWINCREATE pCreateInfo)
 
     win->next = g_windows;
     g_windows = win;
-    mg_ensure_backbuf(win);
-    mg_update_paint_dc(win);
-    if (win->backbuf) {
-        RECT rc = { 0, 0, win->w, win->h };
-        clear_rect(win, &rc, win->bkcolor);
-    }
+    /* Backbuffer is allocated lazily on first paint/GetDC, and only the
+       visible (not child-covered) region is erased then. */
     ret = realize_window(win);
     if (ret == HWND_INVALID) {
         win->dead = 1;
