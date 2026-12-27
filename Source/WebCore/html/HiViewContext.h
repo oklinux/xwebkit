@@ -70,6 +70,15 @@ public:
     RefPtr<CanvasRenderingContext2D> getContext() { return m_context; }
 
     void putTimer(std::unique_ptr<Timer> timer) { m_timerVector.append(WTFMove(timer)); }
+    void removeTimer(Timer* timer)
+    {
+        for (size_t i = 0; i < m_timerVector.size(); ++i) {
+            if (m_timerVector[i].get() == timer) {
+                m_timerVector.remove(i);
+                return;
+            }
+        }
+    }
     HVMLHiViewElement* getHiViewElement() { return m_hiviewElement.get(); }
 
     void setRenderExtra(void* extra) { m_renderExtra = extra; }

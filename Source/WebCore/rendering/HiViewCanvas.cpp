@@ -1076,13 +1076,32 @@ void hiview_canvas_set_global_composite_operation(HCONTEXT c, int composite)
     context->setGlobalCompositeOperation(sco);
 }
 
+static void scheduleTimerRemoval(HiViewContext* hiViewContext, Timer* timer)
+{
+    if (!hiViewContext || !timer)
+        return;
+
+    Ref<HiViewContext> protectedContext(*hiViewContext);
+    Timer::schedule(Seconds(0), [protectedContext = WTFMove(protectedContext), timer] {
+        protectedContext->removeTimer(timer);
+    });
+}
+
 HTIMER hiview_canvas_start_one_shot_timer(HCONTEXT c, long intervalMilliseconds, void (*func)())
 {
     CanvasRenderingContext2D* context = getContext(c);
     if (!context)
         return INVALID_HANDLE;
 
-    auto timer = std::make_unique<Timer>(func);
+    HiViewContext* hiViewContext = (HiViewContext*)c;
+    auto timerSlot = std::make_shared<Timer*>(nullptr);
+    auto timer = std::make_unique<Timer>([hiViewContext, timerSlot, func] {
+        Ref<HiViewContext> protectedContext(*hiViewContext);
+        if (func)
+            func();
+        scheduleTimerRemoval(protectedContext.ptr(), *timerSlot);
+    });
+    *timerSlot = timer.get();
     timer->startOneShot(Seconds::fromMilliseconds(intervalMilliseconds));
     HTIMER handle = reinterpret_cast<HTIMER>(timer.get());
     put_timer(c, WTFMove(timer));
@@ -1115,6 +1134,7 @@ void hiview_canvas_stop_timer(HCONTEXT c, HTIMER t)
 
     Timer* timer = (Timer*)t;
     timer->stop();
+    scheduleTimerRemoval((HiViewContext*)c, timer);
 }
 
 void hiview_canvas_re_render(HCONTEXT c)
