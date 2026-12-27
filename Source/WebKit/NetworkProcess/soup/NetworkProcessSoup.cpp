@@ -32,12 +32,15 @@
 #include "NetworkProcessProxyMessages.h"
 #include "NetworkSessionSoup.h"
 #include "WebCookieManager.h"
+#if !PLATFORM(HBD)
 #include "WebKitCachedResolver.h"
+#endif
 #include <WebCore/CertificateInfo.h>
 #include <WebCore/NetworkStorageSession.h>
 #include <WebCore/NotImplemented.h>
 #include <WebCore/ResourceHandle.h>
 #include <WebCore/SoupNetworkSession.h>
+#include <cstdio>
 #include <libsoup/soup.h>
 #include <wtf/CallbackAggregator.h>
 #include <wtf/FileSystem.h>
@@ -86,7 +89,7 @@ static CString buildAcceptLanguages(const Vector<String>& languages)
         int quality = 100 - i * delta;
         if (quality > 0 && quality < 100) {
             char buffer[8];
-            g_ascii_formatd(buffer, 8, "%.2f", quality / 100.0);
+            snprintf(buffer, sizeof(buffer), "%.2f", quality / 100.0);
             builder.append(";q=", buffer);
         }
     }
@@ -125,8 +128,12 @@ void NetworkProcess::userPreferredLanguagesChanged(const Vector<String>& languag
 
 void NetworkProcess::platformInitializeNetworkProcess(const NetworkProcessCreationParameters& parameters)
 {
+#if PLATFORM(HBD)
+    // HBD currently relies on the default resolver path without the GResolver subclass cache.
+#else
     GRefPtr<GResolver> cachedResolver = adoptGRef(webkitCachedResolverNew(adoptGRef(g_resolver_get_default())));
     g_resolver_set_default(cachedResolver.get());
+#endif
 
     m_cacheOptions = { NetworkCache::CacheOption::RegisterNotify };
     supplement<WebCookieManager>()->setHTTPCookieAcceptPolicy(parameters.cookieAcceptPolicy, []() { });

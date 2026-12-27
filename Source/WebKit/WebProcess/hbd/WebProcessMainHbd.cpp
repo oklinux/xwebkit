@@ -51,9 +51,9 @@
 
 #include "AuxiliaryProcessMain.h"
 #include "WebProcess.h"
-#include <WebCore/SoupNetworkSession.h>
+#include <cstdlib>
 #include <libintl.h>
-#include <libsoup/soup.h>
+#include <unistd.h>
 
 #if USE(GCRYPT)
 #include <pal/crypto/gcrypt/Initialization.h>
@@ -76,8 +76,8 @@ public:
 #endif
 
 #if ENABLE(DEVELOPER_MODE)
-        if (g_getenv("WEBKIT2_PAUSE_WEB_PROCESS_ON_LAUNCH"))
-            g_usleep(30 * G_USEC_PER_SEC);
+        if (getenv("WEBKIT2_PAUSE_WEB_PROCESS_ON_LAUNCH"))
+            usleep(30 * 1000 * 1000);
 #endif
 
 

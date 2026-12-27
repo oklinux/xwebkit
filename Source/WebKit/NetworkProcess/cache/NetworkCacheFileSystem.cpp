@@ -45,7 +45,7 @@
 #include <unistd.h>
 #endif
 
-#if USE(SOUP)
+#if USE(SOUP) && !PLATFORM(HBD)
 #include <gio/gio.h>
 #include <wtf/glib/GRefPtr.h>
 #endif
@@ -70,6 +70,11 @@ FileTimes fileTimes(const String& path)
     if (stat(FileSystem::fileSystemRepresentation(path).data(), &fileInfo))
         return { };
     return { WallTime::fromRawSeconds(fileInfo.st_birthtime), WallTime::fromRawSeconds(fileInfo.st_mtime) };
+#elif PLATFORM(HBD)
+    struct stat fileInfo;
+    if (stat(FileSystem::fileSystemRepresentation(path).data(), &fileInfo))
+        return { };
+    return { WallTime::fromRawSeconds(static_cast<double>(fileInfo.st_ctim.tv_sec) + static_cast<double>(fileInfo.st_ctim.tv_nsec) / 1e9), WallTime::fromRawSeconds(static_cast<double>(fileInfo.st_mtim.tv_sec) + static_cast<double>(fileInfo.st_mtim.tv_nsec) / 1e9) };
 #elif USE(SOUP)
     // There's no st_birthtime in some operating systems like Linux, so we use xattrs to set/get the creation time.
     GRefPtr<GFile> file = adoptGRef(g_file_new_for_path(FileSystem::fileSystemRepresentation(path).data()));

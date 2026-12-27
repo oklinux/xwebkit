@@ -27,7 +27,7 @@
 #include "config.h"
 #include "ProcessExecutablePath.h"
 
-#include <glib.h>
+#include <cstdlib>
 #include <wtf/FileSystem.h>
 #include <wtf/glib/GLibUtilities.h>
 
@@ -45,7 +45,7 @@ static String getExecutablePath()
 
 static String findWebKitProcess(const char* processName)
 {
-    static const char* execDirectory = g_getenv("WEBKIT_EXEC_PATH");
+    static const char* execDirectory = getenv("WEBKIT_EXEC_PATH");
     if (execDirectory) {
         String processPath = FileSystem::pathByAppendingComponent(FileSystem::stringFromFileSystemRepresentation(execDirectory), processName);
         if (FileSystem::fileExists(processPath))

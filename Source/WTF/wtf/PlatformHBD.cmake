@@ -72,7 +72,7 @@ endif ()
 list(APPEND WTF_LIBRARIES
     Threads::Threads
     ZLIB::ZLIB
-    ${GLIB_LIBRARIES}
+    ${CMAKE_DL_LIBS}
 )
 
 if (Systemd_FOUND)

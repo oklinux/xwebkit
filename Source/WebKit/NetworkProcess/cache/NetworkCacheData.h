@@ -36,11 +36,11 @@
 #include <wtf/OSObjectPtr.h>
 #endif
 
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
 #include <wtf/glib/GRefPtr.h>
 #endif
 
-#if USE(CURL)
+#if USE(CURL) || PLATFORM(HBD)
 #include <wtf/Box.h>
 #include <wtf/Variant.h>
 #endif
@@ -65,9 +65,9 @@ public:
     enum class Backing { Buffer, Map };
     Data(OSObjectPtr<dispatch_data_t>&&, Backing = Backing::Buffer);
 #endif
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
     Data(GRefPtr<GBytes>&&, FileSystem::PlatformFileHandle fd = FileSystem::invalidPlatformFileHandle);
-#elif USE(CURL)
+#elif USE(CURL) || PLATFORM(HBD)
     Data(Variant<Vector<uint8_t>, FileSystem::MappedFileData>&&);
 #endif
     bool isNull() const;
@@ -89,18 +89,18 @@ public:
     dispatch_data_t dispatchData() const { return m_dispatchData.get(); }
 #endif
 
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
     GBytes* bytes() const { return m_buffer.get(); }
 #endif
 private:
 #if PLATFORM(COCOA)
     mutable OSObjectPtr<dispatch_data_t> m_dispatchData;
 #endif
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
     mutable GRefPtr<GBytes> m_buffer;
     FileSystem::PlatformFileHandle m_fileDescriptor { FileSystem::invalidPlatformFileHandle };
 #endif
-#if USE(CURL)
+#if USE(CURL) || PLATFORM(HBD)
     Box<Variant<Vector<uint8_t>, FileSystem::MappedFileData>> m_buffer;
 #endif
     mutable const uint8_t* m_data { nullptr };

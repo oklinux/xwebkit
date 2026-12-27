@@ -32,11 +32,53 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
-#include <glib.h>
 #include <algorithm>
+#include <dlfcn.h>
 #endif
 
 namespace WTF {
+
+#if PLATFORM(HBD)
+// HBD's WTF core must stay linkable without GLib (standalone jsc has no GLib).
+// When a GLib-based host (xwebkit) has libglib loaded, resolve the default
+// GMainContext entry points lazily so POSIX RunLoop can coexist with Soup/GIO.
+namespace {
+
+struct GLibPollFD {
+    int fd;
+    unsigned short events;
+    unsigned short revents;
+};
+
+struct GLibMainContextAPI {
+    void* (*defaultContext)();
+    int (*acquire)(void*);
+    void (*release)(void*);
+    void (*prepare)(void*, int*);
+    int (*query)(void*, int, int*, GLibPollFD*, int);
+    int (*check)(void*, int, GLibPollFD*, int);
+    void (*dispatch)(void*);
+    bool available() const { return defaultContext && acquire && release && prepare && query && check && dispatch; }
+};
+
+static const GLibMainContextAPI& glibMainContextAPI()
+{
+    static const GLibMainContextAPI api = [] {
+        GLibMainContextAPI result { };
+        result.defaultContext = reinterpret_cast<void* (*)()>(dlsym(RTLD_DEFAULT, "g_main_context_default"));
+        result.acquire = reinterpret_cast<int (*)(void*)>(dlsym(RTLD_DEFAULT, "g_main_context_acquire"));
+        result.release = reinterpret_cast<void (*)(void*)>(dlsym(RTLD_DEFAULT, "g_main_context_release"));
+        result.prepare = reinterpret_cast<void (*)(void*, int*)>(dlsym(RTLD_DEFAULT, "g_main_context_prepare"));
+        result.query = reinterpret_cast<int (*)(void*, int, int*, GLibPollFD*, int)>(dlsym(RTLD_DEFAULT, "g_main_context_query"));
+        result.check = reinterpret_cast<int (*)(void*, int, GLibPollFD*, int)>(dlsym(RTLD_DEFAULT, "g_main_context_check"));
+        result.dispatch = reinterpret_cast<void (*)(void*)>(dlsym(RTLD_DEFAULT, "g_main_context_dispatch"));
+        return result;
+    }();
+    return api;
+}
+
+} // anonymous namespace
+#endif
 
 class RunLoop::TimerBase::ScheduledTask : public ThreadSafeRefCounted<ScheduledTask> {
 WTF_MAKE_NONCOPYABLE(ScheduledTask);
@@ -144,24 +186,28 @@ inline bool RunLoop::populateTasks(RunMode runMode, Status& statusOfThisLoop, De
 
     bool waitedOnFileDescriptors = false;
 #if PLATFORM(HBD)
-    bool pumpGLib = true;
+    const auto& glibAPI = glibMainContextAPI();
+    // Only the main RunLoop may drive the default GMainContext. Background RunLoops
+    // (for example the NetworkCache storage thread) must not steal libsoup/GIO
+    // callbacks from the main thread.
+    bool pumpGLib = glibAPI.available() && RunLoop::isMain();
     if (m_wakeUpPipe[0] != -1 && !m_shutdown && statusOfThisLoop != Status::Stopping) {
         // HBD keeps the POSIX RunLoop for IPC fd monitors. Iterate() performs a non-blocking
         // poll so embedders that drive WTF with iterate()+usleep() still service IPC sockets.
-        GMainContext* glibContext = nullptr;
-        gboolean glibAcquired = FALSE;
-        gint glibMaxPriority = 0;
-        gint glibTimeout = -1;
-        Vector<GPollFD> glibPollFDs;
+        void* glibContext = nullptr;
+        bool glibAcquired = false;
+        int glibMaxPriority = 0;
+        int glibTimeout = -1;
+        Vector<GLibPollFD> glibPollFDs;
         if (pumpGLib) {
-            glibContext = g_main_context_default();
-            glibAcquired = g_main_context_acquire(glibContext);
+            glibContext = glibAPI.defaultContext();
+            glibAcquired = glibAPI.acquire(glibContext);
             if (glibAcquired) {
-                g_main_context_prepare(glibContext, &glibMaxPriority);
-                gint glibFdCount = g_main_context_query(glibContext, glibMaxPriority, &glibTimeout, nullptr, 0);
+                glibAPI.prepare(glibContext, &glibMaxPriority);
+                int glibFdCount = glibAPI.query(glibContext, glibMaxPriority, &glibTimeout, nullptr, 0);
                 if (glibFdCount > 0) {
                     glibPollFDs.resize(glibFdCount);
-                    glibFdCount = g_main_context_query(glibContext, glibMaxPriority, &glibTimeout, glibPollFDs.data(), glibFdCount);
+                    glibFdCount = glibAPI.query(glibContext, glibMaxPriority, &glibTimeout, glibPollFDs.data(), glibFdCount);
                     if (glibFdCount < 0)
                         glibFdCount = 0;
                     glibPollFDs.resize(glibFdCount);
@@ -216,9 +262,9 @@ inline bool RunLoop::populateTasks(RunMode runMode, Status& statusOfThisLoop, De
                 glibPollFDs[i].revents = fds[glibPollIndex + i].revents;
         }
         if (pumpGLib && glibAcquired) {
-            if (g_main_context_check(glibContext, glibMaxPriority, glibPollFDs.isEmpty() ? nullptr : glibPollFDs.data(), static_cast<gint>(glibPollFDs.size())))
-                g_main_context_dispatch(glibContext);
-            g_main_context_release(glibContext);
+            if (glibAPI.check(glibContext, glibMaxPriority, glibPollFDs.isEmpty() ? nullptr : glibPollFDs.data(), static_cast<int>(glibPollFDs.size())))
+                glibAPI.dispatch(glibContext);
+            glibAPI.release(glibContext);
         }
         m_loopLock.lock();
         struct RelockGuard {

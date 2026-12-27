@@ -27,84 +27,25 @@
 #include "config.h"
 #include "ProcessLauncher.h"
 
-#include "BubblewrapLauncher.h"
 #include "Connection.h"
-#include "FlatpakLauncher.h"
 #include "ProcessExecutablePath.h"
 #include <errno.h>
 #include <fcntl.h>
-#include <glib.h>
+#include <signal.h>
+#include <unistd.h>
 #include <wtf/FileSystem.h>
 #include <wtf/RunLoop.h>
-#include <wtf/UniStdExtras.h>
-#include <wtf/glib/GLibUtilities.h>
-#include <wtf/glib/GUniquePtr.h>
+#include <wtf/Vector.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/WTFString.h>
 
 namespace WebKit {
-
-#if OS(LINUX)
-static bool isFlatpakSpawnUsable()
-{
-    static std::optional<bool> ret;
-    if (ret)
-        return *ret;
-
-    // For our usage to work we need flatpak >= 1.5.2 on the host and flatpak-xdg-utils > 1.0.1 in the sandbox
-    GRefPtr<GSubprocess> process = adoptGRef(g_subprocess_new(static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE),
-        nullptr, "flatpak-spawn", "--sandbox", "--sandbox-expose-path-ro-try=/this_path_doesnt_exist", "echo", nullptr));
-
-    if (!process.get())
-        ret = false;
-    else
-        ret = g_subprocess_wait_check(process.get(), nullptr, nullptr);
-
-    return *ret;
-}
-#endif
-
-#if ENABLE(BUBBLEWRAP_SANDBOX)
-static bool isInsideDocker()
-{
-    static std::optional<bool> ret;
-    if (ret)
-        return *ret;
-
-    ret = g_file_test("/.dockerenv", G_FILE_TEST_EXISTS);
-    return *ret;
-}
-
-static bool isInsideFlatpak()
-{
-    static std::optional<bool> ret;
-    if (ret)
-        return *ret;
-
-    ret = g_file_test("/.flatpak-info", G_FILE_TEST_EXISTS);
-    return *ret;
-}
-
-static bool isInsideSnap()
-{
-    static std::optional<bool> ret;
-    if (ret)
-        return *ret;
-
-    // The "SNAP" environment variable is not unlikely to be set for/by something other
-    // than Snap, so check a couple of additional variables to avoid false positives.
-    // See: https://snapcraft.io/docs/environment-variables
-    ret = g_getenv("SNAP") && g_getenv("SNAP_NAME") && g_getenv("SNAP_REVISION");
-    return *ret;
-}
-#endif
 
 void ProcessLauncher::launchProcess()
 {
     IPC::Connection::SocketPair socketPair = IPC::Connection::createPlatformConnection(IPC::Connection::ConnectionOptions::SetCloexecOnServer);
 
     String executablePath;
-    CString realExecutablePath;
     switch (m_launchOptions.processType) {
     case ProcessLauncher::ProcessType::Web:
         executablePath = executablePathOfWebProcess();
@@ -119,85 +60,59 @@ void ProcessLauncher::launchProcess()
 #endif
     default:
         ASSERT_NOT_REACHED();
+        close(socketPair.client);
+        close(socketPair.server);
         return;
     }
 
-    realExecutablePath = FileSystem::fileSystemRepresentation(executablePath);
-    GUniquePtr<gchar> processIdentifier(g_strdup_printf("%" PRIu64, m_launchOptions.processIdentifier.toUInt64()));
-    GUniquePtr<gchar> webkitSocket(g_strdup_printf("%d", socketPair.client));
-    unsigned nargs = 4; // size of the argv array for g_spawn_async()
+    CString realExecutablePath = FileSystem::fileSystemRepresentation(executablePath);
+    CString processIdentifier = String::number(m_launchOptions.processIdentifier.toUInt64()).utf8();
+    CString webkitSocket = String::number(socketPair.client).utf8();
 
+    Vector<CString> argStrings;
 #if ENABLE(DEVELOPER_MODE)
-    Vector<CString> prefixArgs;
     if (!m_launchOptions.processCmdPrefix.isNull()) {
         for (auto& arg : m_launchOptions.processCmdPrefix.split(' '))
-            prefixArgs.append(arg.utf8());
-        nargs += prefixArgs.size();
-    }
-
-    bool configureJSCForTesting = false;
-    if (m_launchOptions.processType == ProcessLauncher::ProcessType::Web && m_client && m_client->shouldConfigureJSCForTesting()) {
-        configureJSCForTesting = true;
-        nargs++;
+            argStrings.append(arg.utf8());
     }
 #endif
-
-    char** argv = g_newa(char*, nargs);
-    unsigned i = 0;
+    argStrings.append(realExecutablePath);
+    argStrings.append(processIdentifier);
+    argStrings.append(webkitSocket);
 #if ENABLE(DEVELOPER_MODE)
-    // If there's a prefix command, put it before the rest of the args.
-    for (auto& arg : prefixArgs)
-        argv[i++] = const_cast<char*>(arg.data());
+    if (m_launchOptions.processType == ProcessLauncher::ProcessType::Web && m_client && m_client->shouldConfigureJSCForTesting())
+        argStrings.append(CString("--configure-jsc-for-testing"));
 #endif
-    argv[i++] = const_cast<char*>(realExecutablePath.data());
-    argv[i++] = processIdentifier.get();
-    argv[i++] = webkitSocket.get();
-#if ENABLE(DEVELOPER_MODE)
-    if (configureJSCForTesting)
-        argv[i++] = const_cast<char*>("--configure-jsc-for-testing");
-#endif
-    argv[i++] = nullptr;
 
-    GRefPtr<GSubprocessLauncher> launcher = adoptGRef(g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_INHERIT_FDS));
-    g_subprocess_launcher_take_fd(launcher.get(), socketPair.client, socketPair.client);
+    Vector<char*> argv;
+    argv.reserveInitialCapacity(argStrings.size() + 1);
+    for (auto& arg : argStrings)
+        argv.append(const_cast<char*>(arg.data()));
+    argv.append(nullptr);
 
-    GUniqueOutPtr<GError> error;
-    GRefPtr<GSubprocess> process;
+    // HBD uses a direct fork/exec launcher instead of GSubprocess/GIO.
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(socketPair.client);
+        close(socketPair.server);
+        return;
+    }
 
-#if OS(LINUX)
-    const char* sandboxEnv = g_getenv("WEBKIT_FORCE_SANDBOX");
-    bool sandboxEnabled = m_launchOptions.extraInitializationData.get("enable-sandbox") == "true";
+    if (!pid) {
+        close(socketPair.server);
+        // Keep the child end of the IPC socket on the expected descriptor number,
+        // but clear FD_CLOEXEC so it survives exec.
+        fcntl(socketPair.client, F_SETFD, 0);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
 
-    if (sandboxEnv)
-        sandboxEnabled = !strcmp(sandboxEnv, "1");
+    close(socketPair.client);
+    fcntl(socketPair.server, F_SETFD, FD_CLOEXEC);
 
-    if (sandboxEnabled && isFlatpakSpawnUsable())
-        process = flatpakSpawn(launcher.get(), m_launchOptions, argv, socketPair.client, &error.outPtr());
-#if ENABLE(BUBBLEWRAP_SANDBOX)
-    // You cannot use bubblewrap within Flatpak or Docker so lets ensure it never happens.
-    // Snap can allow it but has its own limitations that require workarounds.
-    else if (sandboxEnabled && !isInsideFlatpak() && !isInsideSnap() && !isInsideDocker())
-        process = bubblewrapSpawn(launcher.get(), m_launchOptions, argv, &error.outPtr());
-#endif // ENABLE(BUBBLEWRAP_SANDBOX)
-    else
-#endif // OS(LINUX)
-        process = adoptGRef(g_subprocess_launcher_spawnv(launcher.get(), argv, &error.outPtr()));
-
-    if (!process.get())
-        g_error("Unable to spawn a new child process(%s): %s", const_cast<char*>(realExecutablePath.data()), error->message);
-
-    const char* processIdStr = g_subprocess_get_identifier(process.get());
-    if (!processIdStr)
-        g_error("Spawned process died immediately. This should not happen.");
-
-    m_processIdentifier = g_ascii_strtoll(processIdStr, nullptr, 0);
+    m_processIdentifier = static_cast<ProcessID>(pid);
     RELEASE_ASSERT(m_processIdentifier);
 
-    // Don't expose the parent socket to potential future children.
-    if (!setCloseOnExec(socketPair.client))
-        RELEASE_ASSERT_NOT_REACHED();
-
-    // We've finished launching the process, message back to the main run loop.
     RunLoop::main().dispatch([protectedThis = makeRef(*this), this, serverSocket = socketPair.server] {
         didFinishLaunchingProcess(m_processIdentifier, serverSocket);
     });

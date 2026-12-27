@@ -57,11 +57,11 @@ NetworkProcess/Classifier/WebResourceLoadStatisticsStore.cpp
 
 NetworkProcess/Cookies/soup/WebCookieManagerSoup.cpp
 
-NetworkProcess/cache/NetworkCacheDataGLib.cpp
-NetworkProcess/cache/NetworkCacheIOChannelGLib.cpp
+NetworkProcess/cache/NetworkCacheDataHBD.cpp
+NetworkProcess/cache/NetworkCacheIOChannelHBD.cpp
 
-NetworkProcess/glib/DNSCache.cpp
-NetworkProcess/glib/WebKitCachedResolver.cpp
+// HBD_NOGOBJ_DISABLED NetworkProcess/glib/DNSCache.cpp
+// HBD_NOGOBJ_DISABLED NetworkProcess/glib/WebKitCachedResolver.cpp
 
 NetworkProcess/soup/NetworkDataTaskSoup.cpp
 NetworkProcess/soup/NetworkProcessMainSoup.cpp
@@ -141,7 +141,7 @@ Shared/glib/ArgumentCodersGLib.cpp
 Shared/glib/InputMethodState.cpp
 Shared/glib/ProcessExecutablePathGLib.cpp
 Shared/glib/UserMessage.cpp
-Shared/glib/WebContextMenuItemGlib.cpp
+// HBD_NOGOBJ_DISABLED Shared/glib/WebContextMenuItemGlib.cpp
 
 Shared/hbd/ArgumentCodersHbd.cpp
 

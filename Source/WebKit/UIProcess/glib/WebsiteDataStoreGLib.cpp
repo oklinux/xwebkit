@@ -27,8 +27,10 @@
 #include "config.h"
 #include "WebsiteDataStore.h"
 
+#include <cstdlib>
+#include <cstring>
+#include <unistd.h>
 #include <wtf/FileSystem.h>
-#include <wtf/glib/GUniquePtr.h>
 
 #if PLATFORM(GTK)
 #define BASE_DIRECTORY "webkitgtk"
@@ -40,71 +42,98 @@
 
 namespace WebKit {
 
+static const char* applicationName()
+{
+    static const char* name = []() -> const char* {
+        char buffer[4096];
+        ssize_t length = readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
+        if (length > 0) {
+            buffer[length] = '\0';
+            const char* slash = strrchr(buffer, '/');
+            if (slash && slash[1])
+                return strdup(slash + 1);
+        }
+        const char* envName = getenv("XWEBKIT_PROGRAM_NAME");
+        return (envName && *envName) ? envName : "xwebkit";
+    }();
+    return name;
+}
+
+static WTF::String userBaseDirectory(const char* envName, const char* fallbackSuffix)
+{
+    if (const char* dir = getenv(envName); dir && *dir)
+        return WTF::String::fromUTF8(dir);
+    const char* home = getenv("HOME");
+    if (!home || !*home)
+        home = "/tmp";
+    return FileSystem::pathByAppendingComponent(WTF::String::fromUTF8(home), WTF::String::fromUTF8(fallbackSuffix));
+}
+
 WTF::String WebsiteDataStore::defaultApplicationCacheDirectory()
 {
-    return cacheDirectoryFileSystemRepresentation(BASE_DIRECTORY G_DIR_SEPARATOR_S "applications");
+    return cacheDirectoryFileSystemRepresentation(BASE_DIRECTORY "/applications");
 }
 
 // FIXME: The other directories in this file are shared between all applications using WebKitGTK.
 // Why is only this directory namespaced to a particular application?
 WTF::String WebsiteDataStore::defaultNetworkCacheDirectory()
 {
-    return cacheDirectoryFileSystemRepresentation(FileSystem::pathByAppendingComponent(FileSystem::stringFromFileSystemRepresentation(g_get_prgname()), "WebKitCache"));
+    return cacheDirectoryFileSystemRepresentation(FileSystem::pathByAppendingComponent(WTF::String::fromUTF8(applicationName()), "WebKitCache"));
 }
 
 WTF::String WebsiteDataStore::defaultCacheStorageDirectory()
 {
-    return cacheDirectoryFileSystemRepresentation(FileSystem::pathByAppendingComponent(FileSystem::stringFromFileSystemRepresentation(g_get_prgname()), "CacheStorage"));
+    return cacheDirectoryFileSystemRepresentation(FileSystem::pathByAppendingComponent(WTF::String::fromUTF8(applicationName()), "CacheStorage"));
 }
 
 WTF::String WebsiteDataStore::defaultIndexedDBDatabaseDirectory()
 {
-    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY G_DIR_SEPARATOR_S "databases" G_DIR_SEPARATOR_S "indexeddb");
+    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY "/databases/indexeddb");
 }
 
 WTF::String WebsiteDataStore::defaultServiceWorkerRegistrationDirectory()
 {
-    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY G_DIR_SEPARATOR_S "serviceworkers");
+    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY "/serviceworkers");
 }
 
 WTF::String WebsiteDataStore::defaultLocalStorageDirectory()
 {
-    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY G_DIR_SEPARATOR_S "localstorage");
+    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY "/localstorage");
 }
 
 WTF::String WebsiteDataStore::defaultMediaKeysStorageDirectory()
 {
-    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY G_DIR_SEPARATOR_S "mediakeys");
+    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY "/mediakeys");
 }
 
 String WebsiteDataStore::defaultDeviceIdHashSaltsStorageDirectory()
 {
-    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY G_DIR_SEPARATOR_S "deviceidhashsalts");
+    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY "/deviceidhashsalts");
 }
 
 WTF::String WebsiteDataStore::defaultWebSQLDatabaseDirectory()
 {
-    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY G_DIR_SEPARATOR_S "databases");
+    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY "/databases");
 }
 
 WTF::String WebsiteDataStore::defaultHSTSDirectory()
 {
-    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY G_DIR_SEPARATOR_S);
+    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY "/");
 }
 
 WTF::String WebsiteDataStore::defaultResourceLoadStatisticsDirectory()
 {
-    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY G_DIR_SEPARATOR_S "itp");
+    return websiteDataDirectoryFileSystemRepresentation(BASE_DIRECTORY "/itp");
 }
 
 WTF::String WebsiteDataStore::cacheDirectoryFileSystemRepresentation(const WTF::String& directoryName, ShouldCreateDirectory)
 {
-    return FileSystem::pathByAppendingComponent(FileSystem::stringFromFileSystemRepresentation(g_get_user_cache_dir()), directoryName);
+    return FileSystem::pathByAppendingComponent(userBaseDirectory("XDG_CACHE_HOME", ".cache"), directoryName);
 }
 
 WTF::String WebsiteDataStore::websiteDataDirectoryFileSystemRepresentation(const WTF::String& directoryName)
 {
-    return FileSystem::pathByAppendingComponent(FileSystem::stringFromFileSystemRepresentation(g_get_user_data_dir()), directoryName);
+    return FileSystem::pathByAppendingComponent(userBaseDirectory("XDG_DATA_HOME", ".local/share"), directoryName);
 }
 
 void WebsiteDataStore::platformRemoveRecentSearches(WallTime)

@@ -38,8 +38,10 @@
 #include <wtf/RetainPtr.h>
 #endif
 
-#if USE(GLIB)
-#include <wtf/glib/GUniquePtr.h>
+#if PLATFORM(HBD)
+#include <cstdarg>
+#include <cstdio>
+#include <wtf/Vector.h>
 #endif
 
 namespace WebCore {
@@ -58,6 +60,31 @@ String formatLocalizedString(String format, ...)
 
     va_end(arguments);
     return result.get();
+#elif PLATFORM(HBD)
+    va_list arguments;
+    va_start(arguments, format);
+    va_list copy;
+    va_copy(copy, arguments);
+    CString utf8Format = format.utf8();
+    char stackBuffer[1024];
+    ALLOW_NONLITERAL_FORMAT_BEGIN
+    int length = vsnprintf(stackBuffer, sizeof(stackBuffer), utf8Format.data(), arguments);
+    ALLOW_NONLITERAL_FORMAT_END
+    va_end(arguments);
+    if (length < 0) {
+        va_end(copy);
+        return { };
+    }
+    String result;
+    if (static_cast<size_t>(length) < sizeof(stackBuffer))
+        result = String::fromUTF8(stackBuffer, length);
+    else {
+        Vector<char> buffer(length + 1);
+        vsnprintf(buffer.data(), buffer.size(), utf8Format.data(), copy);
+        result = String::fromUTF8(buffer.data(), length);
+    }
+    va_end(copy);
+    return result;
 #elif USE(GLIB)
     va_list arguments;
     va_start(arguments, format);
