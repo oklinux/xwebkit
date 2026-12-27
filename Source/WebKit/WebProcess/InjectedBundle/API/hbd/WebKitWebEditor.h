@@ -53,7 +53,7 @@
 #ifndef WebKitWebEditor_h
 #define WebKitWebEditor_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitWebPage.h>
 

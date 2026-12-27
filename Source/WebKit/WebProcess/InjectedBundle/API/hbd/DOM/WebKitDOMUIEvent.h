@@ -53,7 +53,7 @@
 #ifndef WebKitDOMUIEvent_h
 #define WebKitDOMUIEvent_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkitdom/WebKitDOMEvent.h>
 #include <webkitdom/webkitdomdefines.h>
 

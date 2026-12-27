@@ -53,7 +53,7 @@
 #ifndef WebKitDOMHTMLHtmlElement_h
 #define WebKitDOMHTMLHtmlElement_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkitdom/WebKitDOMHTMLElement.h>
 #include <webkitdom/webkitdomdefines.h>
 

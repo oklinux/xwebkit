@@ -53,7 +53,7 @@
 #ifndef WebKitDOMText_h
 #define WebKitDOMText_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkitdom/WebKitDOMCharacterData.h>
 #include <webkitdom/webkitdomdefines.h>
 

@@ -53,7 +53,7 @@
 #ifndef WebKitGeolocationPermissionRequest_h
 #define WebKitGeolocationPermissionRequest_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitDefines.h>
 
 G_BEGIN_DECLS

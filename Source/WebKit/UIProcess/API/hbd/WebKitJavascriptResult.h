@@ -55,7 +55,7 @@
 
 #include <JavaScriptCore/JSBase.h>
 #include <jsc/jsc.h>
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitDefines.h>
 
 G_BEGIN_DECLS

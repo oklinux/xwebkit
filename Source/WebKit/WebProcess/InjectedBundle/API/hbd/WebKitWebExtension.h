@@ -53,7 +53,7 @@
 #ifndef WebKitWebExtension_h
 #define WebKitWebExtension_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitUserMessage.h>
 #include <webkit2/WebKitWebPage.h>

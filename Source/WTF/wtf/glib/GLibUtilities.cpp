@@ -20,9 +20,15 @@
 #include "config.h"
 #include <wtf/glib/GLibUtilities.h>
 
+#if !PLATFORM(HBD)
 #include <glib.h>
+#else
+#include <wtf/glib/GTypedefs.h>
+#endif
+#if !PLATFORM(HBD)
 #if !PLATFORM(HBD)
 #include <wtf/glib/GUniquePtr.h>
+#endif
 #endif
 #include <cstring>
 

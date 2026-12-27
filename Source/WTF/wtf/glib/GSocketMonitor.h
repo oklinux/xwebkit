@@ -25,7 +25,18 @@
 
 #pragma once
 
+#if PLATFORM(HBD)
+#include <wtf/glib/GTypedefs.h>
+typedef int GIOCondition;
+#define G_IO_IN 1
+#define G_IO_OUT 4
+#define G_IO_PRI 2
+#define G_IO_ERR 8
+#define G_IO_HUP 16
+#define G_IO_NVAL 32
+#else
 #include <glib.h>
+#endif
 #include <wtf/Forward.h>
 #include <wtf/Noncopyable.h>
 #include <wtf/RunLoop.h>

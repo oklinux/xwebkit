@@ -20,7 +20,7 @@
 #ifndef GLibUtilities_h
 #define GLibUtilities_h
 
-#include <glib-object.h>
+#include <wtf/glib/GTypedefs.h>
 #include <wtf/Assertions.h>
 #include <wtf/text/CString.h>
 

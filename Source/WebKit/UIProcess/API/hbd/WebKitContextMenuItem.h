@@ -53,7 +53,7 @@
 #ifndef WebKitContextMenuItem_h
 #define WebKitContextMenuItem_h
 
-#include <gio/gio.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitContextMenu.h>
 #include <webkit2/WebKitContextMenuActions.h>

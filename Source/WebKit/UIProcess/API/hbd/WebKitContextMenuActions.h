@@ -50,7 +50,7 @@
 #error "Only <webkit2/webkit2.h> can be included directly."
 #endif
 
-#include <glib.h>
+#include <webkit2/WebKitDefines.h>
 
 #ifndef WebKitContextMenuActions_h
 #define WebKitContextMenuActions_h

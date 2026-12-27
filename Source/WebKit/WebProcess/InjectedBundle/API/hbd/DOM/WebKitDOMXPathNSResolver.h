@@ -49,7 +49,7 @@
 #ifndef WebKitDOMXPathNSResolver_h
 #define WebKitDOMXPathNSResolver_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkitdom/webkitdomdefines.h>
 
 G_BEGIN_DECLS

@@ -53,7 +53,7 @@
 #ifndef WebKitPolicyDecision_h
 #define WebKitPolicyDecision_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitWebsitePolicies.h>
 

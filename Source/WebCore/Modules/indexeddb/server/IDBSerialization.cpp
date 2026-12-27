@@ -30,7 +30,7 @@
 #include "IDBKeyPath.h"
 #include "KeyedCoding.h"
 
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
 #include <glib.h>
 #include <wtf/glib/GRefPtr.h>
 #endif

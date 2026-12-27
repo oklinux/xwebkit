@@ -53,7 +53,7 @@
 #ifndef WebKitUserContentFilterStore_h
 #define WebKitUserContentFilterStore_h
 
-#include <gio/gio.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitDefines.h>
 
 G_BEGIN_DECLS

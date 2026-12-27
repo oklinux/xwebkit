@@ -53,7 +53,7 @@
 #ifndef WebKitWebHitTestResult_h
 #define WebKitWebHitTestResult_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitHitTestResult.h>
 #include <webkitdom/webkitdom.h>

@@ -53,7 +53,7 @@
 #ifndef WebKitColorChooserRequest_h
 #define WebKitColorChooserRequest_h
 
-#include <gio/gio.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitDefines.h>
 #include <HBDX11.h>
 

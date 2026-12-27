@@ -53,7 +53,7 @@
 #ifndef WebKitDOMDOMSelection_h
 #define WebKitDOMDOMSelection_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkitdom/WebKitDOMObject.h>
 #include <webkitdom/webkitdomdefines.h>
 

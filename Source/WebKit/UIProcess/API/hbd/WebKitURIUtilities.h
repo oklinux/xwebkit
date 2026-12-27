@@ -53,7 +53,7 @@
 #ifndef WebKitURIUtilities_h
 #define WebKitURIUtilities_h
 
-#include <glib.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitDefines.h>
 
 G_BEGIN_DECLS

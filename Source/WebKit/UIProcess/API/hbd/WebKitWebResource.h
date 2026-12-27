@@ -53,8 +53,8 @@
 #ifndef WebKitWebResource_h
 #define WebKitWebResource_h
 
-#include <glib-object.h>
-#include <gio/gio.h>
+#include <webkit2/WebKitDefines.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitURIResponse.h>
 

@@ -42,7 +42,9 @@
 #include <JavaScriptCore/JSRunLoopTimer.h>
 
 #if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
 #include <glib.h>
+#endif
 #endif
 
 namespace WebCore {

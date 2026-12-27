@@ -53,7 +53,7 @@
 #ifndef WebKitAuthenticationRequest_h
 #define WebKitAuthenticationRequest_h
 
-#include <gio/gio.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitCredential.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitSecurityOrigin.h>

@@ -53,7 +53,7 @@
 #ifndef WebKitFindController_h
 #define WebKitFindController_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitForwardDeclarations.h>
 

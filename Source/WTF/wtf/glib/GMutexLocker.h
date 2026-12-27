@@ -20,7 +20,7 @@
 #ifndef GMutexLocker_h
 #define GMutexLocker_h
 
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
 
 #include <glib.h>
 #include <wtf/Noncopyable.h>

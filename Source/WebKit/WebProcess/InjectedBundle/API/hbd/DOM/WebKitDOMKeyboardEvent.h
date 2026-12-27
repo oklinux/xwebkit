@@ -53,7 +53,7 @@
 #ifndef WebKitDOMKeyboardEvent_h
 #define WebKitDOMKeyboardEvent_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkitdom/WebKitDOMUIEvent.h>
 #include <webkitdom/webkitdomdefines.h>
 

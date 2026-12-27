@@ -49,7 +49,7 @@
 #pragma once
 
 #include "WebKitPrintCustomWidget.h"
-#include <gio/gio.h>
+#include <webkit2/WebKitDefines.h>
 
 void webkitPrintCustomWidgetEmitCustomWidgetApplySignal(WebKitPrintCustomWidget*);
 void webkitPrintCustomWidgetEmitUpdateCustomWidgetSignal(WebKitPrintCustomWidget*, void *pageSetup, void *PrintSettings);

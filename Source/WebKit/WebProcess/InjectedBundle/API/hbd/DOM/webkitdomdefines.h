@@ -49,7 +49,7 @@
 #ifndef webkitdomdefines_h
 #define webkitdomdefines_h
 
-#include <glib.h>
+#include <webkit2/WebKitDefines.h>
 
 #ifdef G_OS_WIN32
     #ifdef BUILDING_WEBKIT

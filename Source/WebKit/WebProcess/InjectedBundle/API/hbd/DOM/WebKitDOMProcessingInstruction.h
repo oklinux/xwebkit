@@ -53,7 +53,7 @@
 #ifndef WebKitDOMProcessingInstruction_h
 #define WebKitDOMProcessingInstruction_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkitdom/WebKitDOMCharacterData.h>
 #include <webkitdom/webkitdomdefines.h>
 

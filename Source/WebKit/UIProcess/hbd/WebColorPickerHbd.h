@@ -52,7 +52,7 @@
 #if ENABLE(INPUT_TYPE_COLOR)
 
 #include "WebColorPicker.h"
-#include <gio/gio.h>
+#include <webkit2/WebKitDefines.h>
 #include <WebCore/NotImplemented.h>
 
 #include <HBDX11.h>

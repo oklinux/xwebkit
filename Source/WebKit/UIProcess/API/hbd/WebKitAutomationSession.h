@@ -53,7 +53,7 @@
 #ifndef WebKitAutomationSession_h
 #define WebKitAutomationSession_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitApplicationInfo.h>
 #include <webkit2/WebKitDefines.h>
 

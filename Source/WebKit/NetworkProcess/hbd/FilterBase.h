@@ -53,8 +53,10 @@
 #include "NetworkDataTask.h"
 
 #if PLATFORM(HBD)
+#include <cstdint>
 #include <HBDX11.h>
 #include <HBDX11.h>
+typedef uint32_t gunichar;
 #elif PLATFORM(GTK)
 #include "pango/pango-break.h"
 #else

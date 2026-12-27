@@ -49,7 +49,7 @@
 #ifndef WebKitDOMObject_h
 #define WebKitDOMObject_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkitdom/webkitdomdefines.h>
 
 G_BEGIN_DECLS

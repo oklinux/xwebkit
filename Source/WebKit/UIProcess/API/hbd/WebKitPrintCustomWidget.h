@@ -53,9 +53,9 @@
 #ifndef WebKitPrintCustomWidget_h
 #define WebKitPrintCustomWidget_h
 
-#include <glib-object.h>
 #include <webkit2/WebKitDefines.h>
-#include <gio/gio.h>
+#include <webkit2/WebKitDefines.h>
+#include <webkit2/WebKitDefines.h>
 
 #include <HBDX11.h>
 #include <HBDX11.h>

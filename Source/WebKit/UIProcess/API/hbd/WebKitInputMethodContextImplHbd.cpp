@@ -20,7 +20,7 @@
 #include "config.h"
 #include "WebKitInputMethodContextImplHbd.h"
 
-#include <gio/gio.h>
+#include <webkit2/WebKitDefines.h>
 #include <wtf/MathExtras.h>
 #include <wtf/glib/GRefPtr.h>
 #include <wtf/glib/WTFGType.h>

@@ -40,8 +40,14 @@
 #include <wtf/StdLibExtras.h>
 #include <wtf/UniStdExtras.h>
 
-#if USE(GLIB)
+#if USE(GLIB) && !PLATFORM(HBD)
 #include <gio/gio.h>
+#endif
+#if PLATFORM(HBD)
+#ifndef G_SOURCE_REMOVE
+#define G_SOURCE_REMOVE 0
+#define G_SOURCE_CONTINUE 1
+#endif
 #endif
 
 // Although it's available on Darwin, SOCK_SEQPACKET seems to work differently

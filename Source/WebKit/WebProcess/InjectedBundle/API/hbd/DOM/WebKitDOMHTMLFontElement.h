@@ -53,7 +53,7 @@
 #ifndef WebKitDOMHTMLFontElement_h
 #define WebKitDOMHTMLFontElement_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkitdom/WebKitDOMHTMLElement.h>
 #include <webkitdom/webkitdomdefines.h>
 

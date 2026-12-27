@@ -53,7 +53,7 @@
 #ifndef WebKitSettings_h
 #define WebKitSettings_h
 
-#include <glib-object.h>
+#include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitDefines.h>
 
 G_BEGIN_DECLS
