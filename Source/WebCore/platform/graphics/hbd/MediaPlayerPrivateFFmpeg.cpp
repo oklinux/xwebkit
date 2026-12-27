@@ -168,6 +168,9 @@ void MediaPlayerPrivateFFmpeg::load(const String& url)
 void MediaPlayerPrivateFFmpeg::cancelLoad()
 {
     stopThread();
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
     m_abort.store(true);
     m_paused.store(true);
     m_hasVideoFrame.store(false);
@@ -443,6 +446,91 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
 
+    auto releaseDecoders = [&] {
+        if (swsContext) {
+            sws_freeContext(swsContext);
+            swsContext = nullptr;
+        }
+        if (swrContext)
+            swr_free(&swrContext);
+        if (pcm) {
+            snd_pcm_drop(pcm);
+            snd_pcm_close(pcm);
+            pcm = nullptr;
+        }
+        std::vector<uint8_t>().swap(convertBuffer);
+        if (videoContext)
+            avcodec_free_context(&videoContext);
+        if (audioContext)
+            avcodec_free_context(&audioContext);
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    };
+
+    auto reopenDecoders = [&] {
+        if (hasVideo) {
+            if (!videoContext) {
+                videoContext = avcodec_alloc_context3(videoCodec);
+                if (!videoContext || avcodec_parameters_to_context(videoContext, videoStream->codecpar) < 0) {
+                    if (videoContext)
+                        avcodec_free_context(&videoContext);
+                    videoContext = nullptr;
+                    return;
+                }
+                videoContext->pkt_timebase = videoStream->time_base;
+                if (avcodec_open2(videoContext, videoCodec, nullptr) < 0) {
+                    avcodec_free_context(&videoContext);
+                    videoContext = nullptr;
+                    return;
+                }
+            }
+            if (!swsContext)
+                swsContext = sws_getContext(width, height, videoContext->pix_fmt, width, height, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            if (convertBuffer.size() != static_cast<size_t>(width) * height * 4)
+                convertBuffer.resize(static_cast<size_t>(width) * height * 4);
+        }
+        if (hasAudio) {
+            if (!audioContext) {
+                audioContext = avcodec_alloc_context3(audioCodec);
+                if (!audioContext || avcodec_parameters_to_context(audioContext, audioStream->codecpar) < 0) {
+                    if (audioContext)
+                        avcodec_free_context(&audioContext);
+                    audioContext = nullptr;
+                    return;
+                }
+                audioContext->pkt_timebase = audioStream->time_base;
+                if (avcodec_open2(audioContext, audioCodec, nullptr) < 0) {
+                    avcodec_free_context(&audioContext);
+                    audioContext = nullptr;
+                    return;
+                }
+            }
+            if (!swrContext) {
+                if (!pcm && snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) < 0)
+                    pcm = nullptr;
+                if (pcm && snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, kAudioChannels, kAudioSampleRate, 1, 200000) < 0) {
+                    snd_pcm_close(pcm);
+                    pcm = nullptr;
+                }
+                if (pcm) {
+                    uint64_t inLayout = audioContext->channel_layout;
+                    if (!inLayout)
+                        inLayout = av_get_default_channel_layout(audioContext->channels);
+                    swrContext = swr_alloc_set_opts(nullptr,
+                        AV_CH_LAYOUT_STEREO, AV_SAMPLE_FMT_S16, kAudioSampleRate,
+                        inLayout, audioContext->sample_fmt, audioContext->sample_rate,
+                        0, nullptr);
+                    if (!swrContext || swr_init(swrContext) < 0) {
+                        if (swrContext)
+                            swr_free(&swrContext);
+                        swrContext = nullptr;
+                    }
+                }
+            }
+        }
+    };
+
     double videoStartTime = 0;
     if (videoStream && videoStream->start_time != AV_NOPTS_VALUE)
         videoStartTime = videoStream->start_time * av_q2d(videoStream->time_base);
@@ -465,6 +553,7 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
 
     while (!m_abort.load()) {
         if (m_seekPending.exchange(false)) {
+            reopenDecoders();
             double target = m_pendingSeekTime.load();
             int64_t targetTs = static_cast<int64_t>(target * AV_TIME_BASE);
             av_seek_frame(formatContext, -1, targetTs, AVSEEK_FLAG_BACKWARD);
@@ -517,6 +606,9 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
                 double finalTime = m_duration.load() > 0 ? m_duration.load() : lastPts;
                 m_currentTime.store(finalTime);
             }
+            // The last frame stays in m_frameBGRA; drop codec/audio/convert
+            // buffers now and reopen them lazily on replay or seek.
+            releaseDecoders();
             callOnMainThread([weakThis, naturallyEnded] {
                 if (auto* self = weakThis.get()) {
                     if (self->m_player) {
