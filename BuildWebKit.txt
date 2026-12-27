@@ -1,0 +1,56 @@
+How to compile webkit
+
+preparation
+Install some packages for final step:
+	a. Install bwrap for lastest version, in any directory:
+		$ sudo apt-get install libcap-dev
+        $ wget https://github.com/projectatomic/bubblewrap/releases/download/v0.4.1/bubblewrap-0.4.1.tar.xz
+        $ tar xvJf bubblewrap-0.4.1.tar.xz
+		$ cd bubblewrap-0.4.1
+		$ ./autogen.sh
+        # ./configure
+		$ make
+		$ sudo make install
+		$ sudo cp /usr/local/bin/bwrap /usr/bin/bwrap
+
+	b. Install ruby development package.
+		$ sudo apt-get install ruby-all-dev
+
+Build GTK version
+1. Install the base WebKitGTK dependencies:
+	$ ./Tools/gtk/install-dependencies
+
+2. Download and build all JHBuild modules:
+	$ ./Tools/Scripts/update-webkitgtk-libs
+
+3. Build hiWebKit:
+	$ ./Tools/Scripts/build-webkit --gtk --makeargs="-j4" --accelerated-2d-canvas --debug
+	where -jxxx, xxx is the number of your cpu cores.
+
+4. Run:
+	$ ./Tools/Scripts/run-minibrowser --gtk --debug
+    or
+    $ LD_LIBRARY_PATH=WebKitBuild/DependenciesGTK/Root/lib/ WebKitBuild/Release/bin/MiniBrowser
+    or
+    $ LD_LIBRARY_PATH=WebKitBuild/DependenciesGTK/Root/lib/ WebKitBuild/Debug/bin/MiniBrowser
+
+
+5. How to use gdb to debug webkit:
+    $ LD_LIBRARY_PATH=WebKitBuild/DependenciesGTK/Root/lib/  gdb WebKitBuild/Debug/bin/MiniBrowser
+
+6. Some Macros:
+    a. print token information:
+        html/parser/HTMLDocumentParser.cpp: PRINT_TOKEN_INFO
+    b. print DOM structure:
+        html/parser/HTMLTreeBuilder.cpp: PRINT_DOM_TREE
+    c. print JSON structure:
+        dom/Document.cpp: PRINT_JSON_STRUCTURE
+    d. print template and archetype tree
+        html/parser/HTMLConstructionSite.cpp: PRINT_TEMPLATE_TREE
+
+Build HBD version
+1. Build HBD
+    1. ./Tools/hbd/install-dependencies
+    2. ./Tools/Scripts/update-webkithbd-libs
+    3. ./Tools/Scripts/build-webkit --hbd --makeargs="-j4" --no-netscape-plugin-api --no-pdfkit-plugin --debug --no-ftl-jit  --no-dfg-jit  --no-jit --cloop --no-sampling-profiler
+    4. ./Tools/Scripts/run-minibrowser --hbd --debug

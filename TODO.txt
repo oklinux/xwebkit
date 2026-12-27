@@ -1,0 +1,28 @@
+1. WebCore/platform/hbd/CursorHbd.cpp: createCustomCursor
+    i do not know how to invoke this function, now i use LoadCursorFromPNGMem() to instead.
+
+2. Input can not display text.
+    not implement Source/WebKit/WebProcess/WebCoreSupport/hbd/WebEditorClientHbd.cpp
+    now i annotate the code for input method, command, pasteboard
+
+3. WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
+    PLATFORM(HBD)
+    if copy start process from windows, whether use gtk process code?
+
+4. cairo library: version 1.7.2 perhaps has some errors.
+    cairo-clip-boxes.c is from 1.6
+    difference: line 527
+        return clip;
+    directly
+
+5. Source/WebCore/page/Page.cpp: setActivityState()
+    because of the difference in initialization between HBD and GTK. the initial activityState should be visible.
+    i do not know how to solve it.
+    so i have to add code:
+        #if PLATFORM(HBD)
+            setIsVisibleInternal(true);
+        #else
+            setIsVisibleInternal(activityState.contains(ActivityState::IsVisible));
+        #endif
+
+

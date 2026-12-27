@@ -1,0 +1,180 @@
+/* 
+ * Copyright (C) 2020 Beijing FMSoft Technologies Co., Ltd.
+ * 
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ * 
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ * 
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ * 
+ * Or,
+ * 
+ * As this component is a program released under LGPLv3, which claims
+ * explicitly that the program could be modified by any end user
+ * even if the program is conveyed in non-source form on the system it runs.
+ * Generally, if you distribute this program in embedded devices,
+ * you might not satisfy this condition. Under this situation or you can
+ * not accept any condition of LGPLv3, you need to get a commercial license
+ * from FMSoft, along with a patent license for the patents owned by FMSoft.
+ * 
+ * If you have got a commercial/patent license of this program, please use it
+ * under the terms and conditions of the commercial license.
+ * 
+ * For more information about the commercial license and patent license,
+ * please refer to
+ * <https://hybridos.fmsoft.cn/blog/hybridos-licensing-policy/>.
+ * 
+ * Also note that the LGPLv3 license does not apply to any entity in the
+ * Exception List published by Beijing FMSoft Technologies Co., Ltd.
+ * 
+ * If you are or the entity you represent is listed in the Exception List,
+ * the above open source or free software license does not apply to you
+ * or the entity you represent. Regardless of the purpose, you should not
+ * use the software in any way whatsoever, including but not limited to
+ * downloading, viewing, copying, distributing, compiling, and running.
+ * If you have already downloaded it, you MUST destroy all of its copies.
+ * 
+ * The Exception List is published by FMSoft and may be updated
+ * from time to time. For more information, please see
+ * <https://www.fmsoft.cn/exception-list>.
+ */ 
+<?xml version="1.0"?>
+<!DOCTYPE book PUBLIC "-//OASIS//DTD DocBook XML V4.1.2//EN"
+               "http://www.oasis-open.org/docbook/xml/4.1.2/docbookx.dtd" [
+<!ENTITY version SYSTEM "version.xml">
+]>
+<book id="index" xmlns:xi="http://www.w3.org/2003/XInclude">
+  <bookinfo>
+    <title>WebKitDOMGTK+ Reference Manual</title>
+    <releaseinfo>for WebKitDOMGTK+ &version;</releaseinfo>
+  </bookinfo>
+
+  <chapter>
+    <title>Class Overview</title>
+    <xi:include href="xml/WebKitDOMEventTarget.xml"/>
+    <xi:include href="xml/WebKitDOMNodeFilter.xml"/>
+    <xi:include href="xml/WebKitDOMObject.xml"/>
+    <xi:include href="xml/WebKitDOMXPathNSResolver.xml"/>
+    <xi:include href="xml/WebKitDOMCSSRule.xml"/>
+    <xi:include href="xml/WebKitDOMCSSRuleList.xml"/>
+    <xi:include href="xml/WebKitDOMCSSStyleDeclaration.xml"/>
+    <xi:include href="xml/WebKitDOMCSSStyleSheet.xml"/>
+    <xi:include href="xml/WebKitDOMCSSValue.xml"/>
+    <xi:include href="xml/WebKitDOMMediaList.xml"/>
+    <xi:include href="xml/WebKitDOMStyleSheet.xml"/>
+    <xi:include href="xml/WebKitDOMStyleSheetList.xml"/>
+    <xi:include href="xml/WebKitDOMAttr.xml"/>
+    <xi:include href="xml/WebKitDOMCDATASection.xml"/>
+    <xi:include href="xml/WebKitDOMCharacterData.xml"/>
+    <xi:include href="xml/WebKitDOMComment.xml"/>
+    <xi:include href="xml/WebKitDOMDOMImplementation.xml"/>
+    <xi:include href="xml/WebKitDOMDocument.xml"/>
+    <xi:include href="xml/WebKitDOMDocumentFragment.xml"/>
+    <xi:include href="xml/WebKitDOMDocumentType.xml"/>
+    <xi:include href="xml/WebKitDOMElement.xml"/>
+    <xi:include href="xml/WebKitDOMEvent.xml"/>
+    <xi:include href="xml/WebKitDOMKeyboardEvent.xml"/>
+    <xi:include href="xml/WebKitDOMMouseEvent.xml"/>
+    <xi:include href="xml/WebKitDOMNamedNodeMap.xml"/>
+    <xi:include href="xml/WebKitDOMNode.xml"/>
+    <xi:include href="xml/WebKitDOMNodeIterator.xml"/>
+    <xi:include href="xml/WebKitDOMNodeList.xml"/>
+    <xi:include href="xml/WebKitDOMProcessingInstruction.xml"/>
+    <xi:include href="xml/WebKitDOMRange.xml"/>
+    <xi:include href="xml/WebKitDOMText.xml"/>
+    <xi:include href="xml/WebKitDOMTreeWalker.xml"/>
+    <xi:include href="xml/WebKitDOMUIEvent.xml"/>
+    <xi:include href="xml/WebKitDOMWheelEvent.xml"/>
+    <xi:include href="xml/WebKitDOMBlob.xml"/>
+    <xi:include href="xml/WebKitDOMFile.xml"/>
+    <xi:include href="xml/WebKitDOMFileList.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLAnchorElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLAppletElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLAreaElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLBRElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLBaseElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLBodyElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLButtonElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLCanvasElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLCollection.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLDListElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLDirectoryElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLDivElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLDocument.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLEmbedElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLFieldSetElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLFontElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLFormElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLFrameElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLFrameSetElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLHRElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLHeadElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLHeadingElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLHtmlElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLIFrameElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLImageElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLInputElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLLIElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLLabelElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLLegendElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLLinkElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLMapElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLMarqueeElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLMenuElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLMetaElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLModElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLOListElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLObjectElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLOptGroupElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLOptionElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLOptionsCollection.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLParagraphElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLParamElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLPreElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLQuoteElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLScriptElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLSelectElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLStyleElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLTableCaptionElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLTableCellElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLTableColElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLTableElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLTableRowElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLTableSectionElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLTextAreaElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLTitleElement.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLUListElement.xml"/>
+    <xi:include href="xml/WebKitDOMDOMWindow.xml"/>
+    <xi:include href="xml/WebKitDOMDOMSelection.xml"/>
+    <xi:include href="xml/WebKitDOMXPathExpression.xml"/>
+    <xi:include href="xml/WebKitDOMXPathResult.xml"/>
+    <xi:include href="xml/WebKitDOMEntityReference.xml"/>
+    <xi:include href="xml/WebKitDOMHTMLBaseFontElement.xml"/>
+    <xi:include href="xml/WebKitDOMDOMTokenList.xml"/>
+  </chapter>
+
+  <index id="index-all">
+    <title>Index</title>
+    <xi:include href="xml/api-index-full.xml"><xi:fallback /></xi:include>
+  </index>
+
+  <index id="api-index-deprecated" role="deprecated">
+    <title>Index of deprecated symbols</title>
+    <xi:include href="xml/api-index-deprecated.xml"><xi:fallback /></xi:include>
+  </index>
+
+  <index id="api-index-2-22" role="2.22">
+    <title>Index of new symbols in 2.22</title>
+    <xi:include href="xml/api-index-2.22.xml"><xi:fallback /></xi:include>
+  </index>
+
+  <xi:include href="xml/annotation-glossary.xml"><xi:fallback /></xi:include>
+</book>

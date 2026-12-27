@@ -1,0 +1,13 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=@LIB_INSTALL_DIR@
+includedir=${prefix}/include
+revision=@BUILD_REVISION@
+
+Name: xwebkit
+Description: xwebkit web content engine
+URL: https://hybridos.fmsoft.cn/
+Version: @PROJECT_VERSION@
+Requires: xwebkitjsc-@WEBKITHBD_API_VERSION@
+Libs: -L${libdir} -lxwebkit-@WEBKITHBD_API_VERSION@
+Cflags: -I${includedir}/xwebkit-@WEBKITHBD_API_VERSION@

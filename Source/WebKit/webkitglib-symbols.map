@@ -1,0 +1,18 @@
+{
+global:
+  WK*;
+  jsc_*;
+  webkit_*;
+  hiview_*;
+  extern "C++" {
+    "bmalloc::PerThreadStorage<bmalloc::PerHeapKind<bmalloc::Cache> >::s_didInitialize";
+    "bmalloc::PerThreadStorage<bmalloc::PerHeapKind<bmalloc::Cache> >::s_key";
+    "bmalloc::vmPageSize()::cached";
+    "WebKit::NetworkProcessMain(int, char**)";
+    "WebKit::WebKitExtensionManager::initialize(WebKit::InjectedBundle*, API::Object*)";
+    "WebKit::WebKitExtensionManager::singleton()";
+    "WebKit::WebProcessMain(int, char**)";
+  };
+local:
+  *;
+};

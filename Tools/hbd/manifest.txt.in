@@ -1,0 +1,103 @@
+# Global rules
+exclude #$
+exclude ChangeLog
+exclude CMakeLists.txt.user
+exclude Makefile
+exclude PlatformAppleWin.cmake
+exclude PlatformMac.cmake
+exclude PlatformWPE.cmake
+exclude PlatformWin.cmake
+exclude PlatformWinCairo.cmake
+exclude tags$
+exclude ~$
+exclude \.#$
+exclude \.bak$
+exclude \.cproject$
+exclude \.git$
+exclude \.gitattributes$
+exclude \.gitignore$
+exclude \.icns$
+exclude \.lproj$
+exclude \.m$
+exclude \.mm$
+exclude \.nib$
+exclude \.o$
+exclude \.order$
+exclude \.orig$
+exclude \.pdf$
+exclude \.plist$
+exclude \.project$
+exclude \.props$
+exclude \.pyc$
+exclude \.pyo$
+exclude \.rej$
+exclude \.rtf$
+exclude \.sb$
+exclude \.sb\.in$
+exclude \.settings$
+exclude \.svn$
+exclude \.sw[a-p]$
+exclude \.vcxproj$
+exclude \.xib$
+exclude \.xcconfig$
+exclude \.xcodeproj$
+
+# Exclude directories from other ports
+exclude .*\/(Configurations|mac|ios|cf|cg|cocoa|Cocoa|objc|avfoundation|ca|curl|win|wpe)\/.*$
+
+directory Source
+exclude Source/JavaScriptCore/tests
+exclude Source/ThirdParty/capstone
+exclude Source/ThirdParty/libwebrtc
+exclude Source/ThirdParty/qunit
+exclude Source/ThirdParty/openvr
+exclude Source/WebCore/platform/audio/resources
+exclude Source/WebCore/bindings/scripts/test
+exclude Source/WebCore/Resources
+exclude Source/WebKitLegacy/.*
+exclude Source/cmake/OptionsWinCairo.cmake$
+exclude Source/cmake/OptionsWindows.cmake$
+exclude Source/cmake/OptionsAppleWin.cmake$
+exclude Source/cmake/OptionsWPE.cmake$
+exclude Source/WebInspectorUI/Tools
+
+exclude Source/WebKit/Resources
+
+exclude Source/WebKit/hbd/NEWS$
+
+file Source/WebCore/en.lproj/mediaControlsLocalizedStrings.js Source/WebCore/en.lproj/mediaControlsLocalizedStrings.js
+file Source/WebInspectorUI/Localizations/en.lproj/localizedStrings.js Source/WebInspectorUI/Localizations/en.lproj/localizedStrings.js
+
+# Include only the resources we actually build
+file Source/WebCore/Resources/missingImage.png
+file Source/WebCore/Resources/missingImage@2x.png
+file Source/WebCore/Resources/missingImage@3x.png
+file Source/WebCore/Resources/panIcon.png
+file Source/WebCore/Resources/plugIns.js
+file Source/WebCore/Resources/textAreaResizeCorner.png
+file Source/WebCore/Resources/textAreaResizeCorner@2x.png
+file Source/WebCore/platform/audio/resources/Composite.wav
+
+directory Tools/hbd
+exclude Tools/hbd/patches
+exclude Tools/hbd/jhbuild.modules
+exclude Tools/hbd/jhbuildrc
+exclude Tools/hbd/make-dist.py
+exclude Tools/hbd/ycm_extra_conf.py
+
+file Tools/glib/common.py
+file Tools/glib/generate-inspector-gresource-manifest.py
+
+#directory Tools/gtkdoc
+directory Tools/MiniBrowser
+directory Tools/TestWebKitAPI
+
+file ReadMe.md
+file ReadMe-HVML.md
+file CMakeLists.txt
+file Tools/CMakeLists.txt
+file Tools/PlatformHBD.cmake
+
+#directory ${CMAKE_BINARY_DIR}/Documentation/webkit2hbd-${WEBKITHBD_API_VERSION}/html/webkit2hbd-${WEBKITHBD_API_VERSION} Documentation/webkit2hbd-${WEBKITHBD_API_VERSION}/html
+#directory ${CMAKE_BINARY_DIR}/Documentation/webkitdomhbd-${WEBKITHBD_API_VERSION}/html/webkitdomhbd-${WEBKITHBD_API_VERSION} Documentation/webkitdomhbd-${WEBKITHBD_API_VERSION}/html
+#directory ${CMAKE_BINARY_DIR}/Documentation/jsc-glib-${WEBKITHBD_API_VERSION}/html/jsc-glib-${WEBKITHBD_API_VERSION} Documentation/jsc-glib-${WEBKITHBD_API_VERSION}/html

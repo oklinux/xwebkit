@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=@LIB_INSTALL_DIR@
+includedir=${prefix}/include
+
+Name: xwebkit JavaScriptCore
+Description: xwebkit JavaScriptCore engine
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lxwebkitjsc-@WEBKITHBD_API_VERSION@
+Cflags: -I${includedir}/xwebkit-@WEBKITHBD_API_VERSION@
