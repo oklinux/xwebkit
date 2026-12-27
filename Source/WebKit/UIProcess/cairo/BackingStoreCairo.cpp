@@ -26,6 +26,7 @@
  */
 
 #include "config.h"
+#include <cstring>
 #include "BackingStore.h"
 
 #include "ShareableBitmap.h"
@@ -73,11 +74,25 @@ private:
         if (targetRect.isEmpty())
             return;
 
-        int width = cairo_image_surface_get_width(m_surface.get());
-        int height = cairo_image_surface_get_height(m_surface.get());
-        RefPtr<cairo_surface_t> scrollSurface = adoptRef(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height));
-        copyRectFromOneSurfaceToAnother(m_surface.get(), scrollSurface.get(), scrollOffset, targetRect);
-        copyRectFromOneSurfaceToAnother(scrollSurface.get(), m_surface.get(), IntSize(), targetRect);
+        // Scroll in place (overlapping rows in the right order) instead of
+        // allocating a second full-window Cairo surface on every scroll.
+        cairo_surface_flush(m_surface.get());
+        int stride = cairo_image_surface_get_stride(m_surface.get());
+        unsigned char* base = cairo_image_surface_get_data(m_surface.get());
+        int dx = scrollOffset.width();
+        int dy = scrollOffset.height();
+        bool down = dy > 0;
+        int yStart = down ? targetRect.maxY() - 1 : targetRect.y();
+        int yEnd = down ? targetRect.y() - 1 : targetRect.maxY();
+        int step = down ? -1 : 1;
+        for (int y = yStart; y != yEnd; y += step) {
+            unsigned char* dstRow = base + (size_t)y * (size_t)stride;
+            unsigned char* srcRow = base + (size_t)(y - dy) * (size_t)stride;
+            memmove(dstRow + (size_t)targetRect.x() * 4,
+                srcRow + (size_t)(targetRect.x() - dx) * 4,
+                (size_t)targetRect.width() * 4);
+        }
+        cairo_surface_mark_dirty(m_surface.get());
     }
 };
 #endif

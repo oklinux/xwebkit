@@ -1,4 +1,5 @@
 include(GNUInstallDirs)
+add_link_options(-Wl,-Bsymbolic-functions)
 include(VersioningUtils)
 
 WEBKIT_OPTION_BEGIN()
