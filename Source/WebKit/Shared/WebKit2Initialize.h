@@ -28,5 +28,6 @@
 namespace WebKit {
 
 void InitializeWebKit2();
+void InitializeWebKit2WithJavaScriptCore();
 
 };

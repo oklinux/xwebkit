@@ -34,26 +34,45 @@
 #include <wtf/MainThread.h>
 #include <wtf/RefCounted.h>
 #include <wtf/RunLoop.h>
+#include <wtf/Threading.h>
+#include <mutex>
 
 namespace WebKit {
 
 #if !PLATFORM(COCOA)
 
-void InitializeWebKit2()
+static void initializeWebKit2Once(bool needsJavaScriptCore)
 {
-    JSC::initialize();
-    WTF::initializeMainThread();
-    AtomString::init();
+    static std::once_flag onceFlag;
+    std::call_once(onceFlag, [needsJavaScriptCore] {
+        if (needsJavaScriptCore)
+            JSC::initialize();
+        else
+            WTF::initialize();
+        WTF::initializeMainThread();
+        AtomString::init();
 
-    WTF::RefCountedBase::enableThreadingChecksGlobally();
+        WTF::RefCountedBase::enableThreadingChecksGlobally();
 
 #if !LOG_DISABLED || !RELEASE_LOG_DISABLED
-    WTF::logChannels().initializeLogChannelsIfNecessary();
-    WebCore::logChannels().initializeLogChannelsIfNecessary();
-    WebKit::logChannels().initializeLogChannelsIfNecessary();
+        WTF::logChannels().initializeLogChannelsIfNecessary();
+        WebCore::logChannels().initializeLogChannelsIfNecessary();
+        WebKit::logChannels().initializeLogChannelsIfNecessary();
 #endif // !LOG_DISABLED || !RELEASE_LOG_DISABLED
 
-    WebCore::populateJITOperations();
+        if (needsJavaScriptCore)
+            WebCore::populateJITOperations();
+    });
+}
+
+void InitializeWebKit2()
+{
+    initializeWebKit2Once(false);
+}
+
+void InitializeWebKit2WithJavaScriptCore()
+{
+    initializeWebKit2Once(true);
 }
 
 #endif // !PLATFORM(COCOA)
