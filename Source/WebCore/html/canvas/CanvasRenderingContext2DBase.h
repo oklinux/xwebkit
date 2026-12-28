@@ -270,6 +270,7 @@ public:
         BlendMode globalBlend;
         AffineTransform transform;
         bool hasInvertibleTransform;
+        bool clipIsDefault;
         Vector<double> lineDash;
         double lineDashOffset;
         bool imageSmoothingEnabled;

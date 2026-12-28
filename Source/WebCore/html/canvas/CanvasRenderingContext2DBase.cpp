@@ -292,6 +292,7 @@ CanvasRenderingContext2DBase::State::State()
     , globalComposite(CompositeOperator::SourceOver)
     , globalBlend(BlendMode::Normal)
     , hasInvertibleTransform(true)
+    , clipIsDefault(true)
     , lineDashOffset(0)
     , imageSmoothingEnabled(true)
     , imageSmoothingQuality(defaultSmoothingQuality)
@@ -1128,13 +1129,9 @@ bool fillSolidCircleFast(GraphicsContext& context, FloatPoint center, float radi
     int surfaceWidth = cairo_image_surface_get_width(surface);
     int surfaceHeight = cairo_image_surface_get_height(surface);
     int stride = cairo_image_surface_get_stride(surface);
-    cairo_rectangle_list_t* clip = cairo_copy_clip_rectangle_list(cr);
-    bool unclipped = clip && clip->status == CAIRO_STATUS_SUCCESS && clip->num_rectangles == 1
-        && clip->rectangles[0].x == 0 && clip->rectangles[0].y == 0
-        && clip->rectangles[0].width == surfaceWidth && clip->rectangles[0].height == surfaceHeight;
-    if (clip)
-        cairo_rectangle_list_destroy(clip);
-    if (!unclipped)
+    double clipX1 = 0, clipY1 = 0, clipX2 = 0, clipY2 = 0;
+    cairo_clip_extents(cr, &clipX1, &clipY1, &clipX2, &clipY2);
+    if (clipX1 > 0 || clipY1 > 0 || clipX2 < surfaceWidth || clipY2 < surfaceHeight)
         return false;
     const CircleMask* mask = circleMaskForRadius(radius);
     if (!mask)
@@ -1229,7 +1226,7 @@ void CanvasRenderingContext2DBase::fillInternal(const Path& path, CanvasFillRule
     c->setFillRule(toWindRule(windingRule));
 
 #if PLATFORM(HBD)
-    if (&path == &m_path && m_singleCircle && state().globalComposite == CompositeOperator::SourceOver && state().globalBlend == BlendMode::Normal
+    if (&path == &m_path && m_singleCircle && state().clipIsDefault && state().globalComposite == CompositeOperator::SourceOver && state().globalBlend == BlendMode::Normal
         && fillSolidCircleFast(*c, m_singleCircleCenter, m_singleCircleRadius)) {
         if (isEntireBackingStoreDirty())
             didDraw(std::nullopt);
@@ -1312,6 +1309,7 @@ void CanvasRenderingContext2DBase::clipInternal(const Path& path, CanvasFillRule
         return;
 
     realizeSaves();
+    modifiableState().clipIsDefault = false;
     c->clipPath(path, toWindRule(windingRule));
 }
 
