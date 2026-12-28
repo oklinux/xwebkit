@@ -32,6 +32,10 @@
 #include "DrawingAreaProxyMessages.h"
 #include "LayerTreeHost.h"
 #include "ShareableBitmap.h"
+#if PLATFORM(HBD)
+#include "SharedMemory.h"
+#include <unordered_map>
+#endif
 #include "UpdateInfo.h"
 #include "WebPage.h"
 #include "WebPageCreationParameters.h"
@@ -59,6 +63,26 @@
 namespace WebKit {
 using namespace WebCore;
 
+#if PLATFORM(HBD)
+namespace {
+struct HbdDisplayMemory {
+    RefPtr<SharedMemory> memory;
+    bool inFlight { false };
+    uint64_t id { 0 };
+};
+
+uint64_t hbdNextMemoryID = 1;
+
+std::unordered_map<DrawingAreaCoordinatedGraphics*, HbdDisplayMemory>& hbdDisplayMemories()
+{
+    static auto* memories = new std::unordered_map<DrawingAreaCoordinatedGraphics*, HbdDisplayMemory>();
+    return *memories;
+}
+
+bool hbdReuseFrameMemory = false;
+}
+#endif
+
 DrawingAreaCoordinatedGraphics::DrawingAreaCoordinatedGraphics(WebPage& webPage, const WebPageCreationParameters& parameters)
     : DrawingArea(DrawingAreaTypeCoordinatedGraphics, parameters.drawingAreaIdentifier, webPage)
     , m_exitCompositingTimer(RunLoop::main(), this, &DrawingAreaCoordinatedGraphics::exitAcceleratedCompositingMode)
@@ -82,7 +106,12 @@ DrawingAreaCoordinatedGraphics::DrawingAreaCoordinatedGraphics(WebPage& webPage,
 #endif
 }
 
-DrawingAreaCoordinatedGraphics::~DrawingAreaCoordinatedGraphics() = default;
+DrawingAreaCoordinatedGraphics::~DrawingAreaCoordinatedGraphics()
+{
+#if PLATFORM(HBD)
+    hbdDisplayMemories().erase(this);
+#endif
+}
 
 void DrawingAreaCoordinatedGraphics::setNeedsDisplay()
 {
@@ -478,6 +507,11 @@ void DrawingAreaCoordinatedGraphics::didUpdate()
         return;
 
     m_isWaitingForDidUpdate = false;
+#if PLATFORM(HBD)
+    auto it = hbdDisplayMemories().find(this);
+    if (it != hbdDisplayMemories().end())
+        it->second.inFlight = false;
+#endif
 
     if (!m_scheduledWhileWaitingForDidUpdate)
         return;
@@ -762,7 +796,13 @@ void DrawingAreaCoordinatedGraphics::display()
     }
 
     UpdateInfo updateInfo;
+#if PLATFORM(HBD)
+    hbdReuseFrameMemory = true;
+#endif
     display(updateInfo);
+#if PLATFORM(HBD)
+    hbdReuseFrameMemory = false;
+#endif
 
     if (updateInfo.updateRectBounds.isEmpty())
         return;
@@ -826,10 +866,48 @@ void DrawingAreaCoordinatedGraphics::display(UpdateInfo& updateInfo)
     IntRect bounds = m_dirtyRegion.bounds();
     ASSERT(m_webPage.bounds().contains(bounds));
 
-    IntSize bitmapSize = bounds.size();
     float deviceScaleFactor = m_webPage.corePage()->deviceScaleFactor();
+#if PLATFORM(HBD)
+    // Use a stable bitmap size for the whole view so the UI process can keep
+    // one shared-memory mapping alive across frames even when dirty bounds
+    // change size from frame to frame. Only updateRects are painted/copied.
+    IntSize bitmapSize = m_webPage.size();
+#else
+    IntSize bitmapSize = bounds.size();
+#endif
     bitmapSize.scale(deviceScaleFactor);
-    auto bitmap = ShareableBitmap::createShareable(bitmapSize, { });
+    RefPtr<ShareableBitmap> bitmap;
+#if PLATFORM(HBD)
+    if (hbdReuseFrameMemory) {
+        auto& cache = hbdDisplayMemories()[this];
+        // The UI process sends DidUpdate only after it has copied the frame out of
+        // shared memory, so a single persistent mapping can be safely reused on
+        // the normal Update/DidUpdate path. Transitions that do not get a
+        // DidUpdate (backing-store state changes, leaving compositing) use a
+        // fresh bitmap to avoid overwriting a frame still being read.
+        if (cache.inFlight)
+            cache.memory = nullptr;
+        auto numBytes = ShareableBitmap::numBytesForSize(bitmapSize, { });
+        if (!numBytes.hasOverflowed()) {
+            size_t needed = numBytes;
+            if (!cache.memory || cache.memory->size() < needed) {
+                size_t allocationSize = (needed + 64 * 1024 - 1) & ~(size_t(64 * 1024 - 1));
+                cache.memory = SharedMemory::allocate(allocationSize);
+                cache.inFlight = false;
+                cache.id = hbdNextMemoryID++;
+            }
+            if (cache.memory) {
+                bitmap = ShareableBitmap::create(bitmapSize, { }, cache.memory);
+                if (bitmap) {
+                    cache.inFlight = true;
+                    updateInfo.frameMemoryID = cache.id;
+                }
+            }
+        }
+    }
+#endif
+    if (!bitmap)
+        bitmap = ShareableBitmap::createShareable(bitmapSize, { });
     if (!bitmap)
         return;
 

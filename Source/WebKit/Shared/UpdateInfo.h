@@ -76,6 +76,9 @@ public:
 #if PLATFORM(HBD)
     mutable SharedMemory::Handle memoryHandle;
     uint64_t memorySize;
+    // Non-zero when the bitmap uses a persistent WebProcess buffer; lets the
+    // UI process keep the shared mapping and avoid re-mmap'ing every frame.
+    uint64_t frameMemoryID { 0 };
 #endif
 };
 

@@ -46,6 +46,7 @@ void UpdateInfo::encode(IPC::Encoder& encoder) const
 #if PLATFORM(HBD)
     SharedMemory::IPCHandle ipcHandle(WTFMove(memoryHandle), memorySize);
     encoder << ipcHandle;
+    encoder << frameMemoryID;
 #endif
 }
 
@@ -75,6 +76,8 @@ bool UpdateInfo::decode(IPC::Decoder& decoder, UpdateInfo& result)
         return false;
     result.memoryHandle = WTFMove(ipcHandle.handle);
     result.memorySize = ipcHandle.dataSize;
+    if (!decoder.decode(result.frameMemoryID))
+        return false;
 #endif
 
 
