@@ -30,7 +30,6 @@
 
 #include "AuxiliaryProcess.h"
 #include "WebKit2Initialize.h"
-#include <WebCore/RuntimeApplicationChecks.h>
 #include <wtf/RunLoop.h>
 
 namespace WebKit {
@@ -65,10 +64,7 @@ public:
         if (!parseCommandLine(argc, argv))
             return EXIT_FAILURE;
 
-        if constexpr (AuxiliaryProcessType::processType == WebCore::AuxiliaryProcessType::WebContent)
-            InitializeWebKit2WithJavaScriptCore();
-        else
-            InitializeWebKit2();
+        InitializeWebKit2();
 
         initializeAuxiliaryProcess(WTFMove(m_parameters));
         RunLoop::run();

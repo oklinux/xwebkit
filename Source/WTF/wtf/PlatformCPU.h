@@ -285,12 +285,6 @@
 #define WTF_CPU_KNOWN 1
 #endif
 
-/* CPU(LOONGARCH64) - LoongArch 64-bit */
-#if defined(__loongarch64) || (defined(__loongarch__) && defined(__loongarch_grlen) && __loongarch_grlen == 64)
-#define WTF_CPU_LOONGARCH64 1
-#define WTF_CPU_KNOWN 1
-#endif
-
 #if !CPU(KNOWN)
 #define WTF_CPU_UNKNOWN 1
 #endif

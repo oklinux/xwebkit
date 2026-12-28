@@ -53,7 +53,7 @@
 #ifndef WebKitPlugin_h
 #define WebKitPlugin_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkit2/WebKitDefines.h>
 
 G_BEGIN_DECLS

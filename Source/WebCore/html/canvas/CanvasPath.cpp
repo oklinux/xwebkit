@@ -43,7 +43,6 @@ namespace WebCore {
 
 void CanvasPath::closePath()
 {
-    m_singleCircle = false;
     if (m_path.isEmpty())
         return;
 
@@ -54,7 +53,6 @@ void CanvasPath::closePath()
 
 void CanvasPath::moveTo(float x, float y)
 {
-    m_singleCircle = false;
     if (!std::isfinite(x) || !std::isfinite(y))
         return;
     if (!hasInvertibleTransform())
@@ -69,7 +67,6 @@ void CanvasPath::lineTo(FloatPoint point)
 
 void CanvasPath::lineTo(float x, float y)
 {
-    m_singleCircle = false;
     if (!std::isfinite(x) || !std::isfinite(y))
         return;
     if (!hasInvertibleTransform())
@@ -84,7 +81,6 @@ void CanvasPath::lineTo(float x, float y)
 
 void CanvasPath::quadraticCurveTo(float cpx, float cpy, float x, float y)
 {
-    m_singleCircle = false;
     if (!std::isfinite(cpx) || !std::isfinite(cpy) || !std::isfinite(x) || !std::isfinite(y))
         return;
     if (!hasInvertibleTransform())
@@ -100,7 +96,6 @@ void CanvasPath::quadraticCurveTo(float cpx, float cpy, float x, float y)
 
 void CanvasPath::bezierCurveTo(float cp1x, float cp1y, float cp2x, float cp2y, float x, float y)
 {
-    m_singleCircle = false;
     if (!std::isfinite(cp1x) || !std::isfinite(cp1y) || !std::isfinite(cp2x) || !std::isfinite(cp2y) || !std::isfinite(x) || !std::isfinite(y))
         return;
     if (!hasInvertibleTransform())
@@ -117,7 +112,6 @@ void CanvasPath::bezierCurveTo(float cp1x, float cp1y, float cp2x, float cp2y, f
 
 ExceptionOr<void> CanvasPath::arcTo(float x1, float y1, float x2, float y2, float r)
 {
-    m_singleCircle = false;
     if (!std::isfinite(x1) || !std::isfinite(y1) || !std::isfinite(x2) || !std::isfinite(y2) || !std::isfinite(r))
         return { };
 
@@ -161,7 +155,6 @@ static void normalizeAngles(float& startAngle, float& endAngle, bool anticlockwi
 
 ExceptionOr<void> CanvasPath::arc(float x, float y, float radius, float startAngle, float endAngle, bool anticlockwise)
 {
-    m_singleCircle = false;
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(radius) || !std::isfinite(startAngle) || !std::isfinite(endAngle))
         return { };
 
@@ -179,21 +172,12 @@ ExceptionOr<void> CanvasPath::arc(float x, float y, float radius, float startAng
         return { };
     }
 
-    bool wasEmpty = m_path.isEmpty();
-    float sweep = endAngle - startAngle;
-    bool fullCircle = wasEmpty && fabsf(sweep) >= 2 * piFloat - 0.002f;
     m_path.addArc(FloatPoint(x, y), radius, startAngle, endAngle, anticlockwise);
-    if (fullCircle) {
-        m_singleCircle = true;
-        m_singleCircleCenter = FloatPoint(x, y);
-        m_singleCircleRadius = radius;
-    }
     return { };
 }
     
 ExceptionOr<void> CanvasPath::ellipse(float x, float y, float radiusX, float radiusY, float rotation, float startAngle, float endAngle, bool anticlockwise)
 {
-    m_singleCircle = false;
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(radiusX) || !std::isfinite(radiusY) || !std::isfinite(rotation) || !std::isfinite(startAngle) || !std::isfinite(endAngle))
         return { };
 
@@ -237,7 +221,6 @@ ExceptionOr<void> CanvasPath::ellipse(float x, float y, float radiusX, float rad
 
 void CanvasPath::rect(float x, float y, float width, float height)
 {
-    m_singleCircle = false;
     if (!hasInvertibleTransform())
         return;
 

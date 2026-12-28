@@ -53,7 +53,7 @@
 #ifndef WebKitNotification_h
 #define WebKitNotification_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitForwardDeclarations.h>
 

@@ -53,7 +53,7 @@
 #ifndef WebKitUserMessage_h
 #define WebKitUserMessage_h
 
-#include <webkit2/WebKitDefines.h>
+#include <gio/gio.h>
 #include <webkit2/WebKitDefines.h>
 
 G_BEGIN_DECLS

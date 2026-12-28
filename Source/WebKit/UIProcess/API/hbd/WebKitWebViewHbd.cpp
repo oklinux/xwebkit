@@ -56,7 +56,7 @@
 #include <WebCore/PlatformDisplay.h>
 #include <WebCore/PlatformScreen.h>
 #include <wtf/glib/HbdGettext.h>
-#include <webkit2/WebKitDefines.h>
+#include <gio/gio.h>
 
 #include <WebCore/NotImplemented.h>
 

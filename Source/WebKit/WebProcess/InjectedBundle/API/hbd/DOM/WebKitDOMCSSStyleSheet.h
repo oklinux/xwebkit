@@ -53,7 +53,7 @@
 #ifndef WebKitDOMCSSStyleSheet_h
 #define WebKitDOMCSSStyleSheet_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkitdom/WebKitDOMStyleSheet.h>
 #include <webkitdom/webkitdomdefines.h>
 

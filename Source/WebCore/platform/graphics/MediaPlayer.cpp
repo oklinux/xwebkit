@@ -577,9 +577,6 @@ void MediaPlayer::loadWithNextMediaEngine(const MediaPlayerFactory* current)
         m_currentMediaEngine = engine;
         m_private = engine->createMediaEnginePlayer(this);
         if (m_private) {
-            // Apply initial muted/volume state to the newly created engine.
-            m_private->setVolumeDouble(m_volume);
-            m_private->setMuted(m_muted);
             client().mediaPlayerEngineUpdated();
             if (m_pageIsVisible)
                 m_private->setPageIsVisible(m_pageIsVisible);

@@ -28,9 +28,6 @@
 
 #include "ShareableBitmap.h"
 #include "UpdateInfo.h"
-#if PLATFORM(HBD)
-#include <unordered_map>
-#endif
 
 #if USE(DIRECT2D)
 #include <d2d1.h>
@@ -39,21 +36,6 @@
 
 namespace WebKit {
 using namespace WebCore;
-
-#if PLATFORM(HBD)
-namespace {
-struct HbdCachedFrameBitmap {
-    RefPtr<ShareableBitmap> bitmap;
-    uint64_t memoryID { 0 };
-};
-
-std::unordered_map<const BackingStore*, HbdCachedFrameBitmap>& hbdCachedFrameBitmaps()
-{
-    static auto* bitmaps = new std::unordered_map<const BackingStore*, HbdCachedFrameBitmap>();
-    return *bitmaps;
-}
-}
-#endif
 
 BackingStore::BackingStore(const IntSize& size, float deviceScaleFactor, WebPageProxy& webPageProxy)
     : m_size(size)
@@ -66,7 +48,6 @@ BackingStore::BackingStore(const IntSize& size, float deviceScaleFactor, WebPage
 BackingStore::~BackingStore()
 {
 #if PLATFORM(HBD)
-    hbdCachedFrameBitmaps().erase(this);
     if (m_memdc) {
         DeleteMemDC (m_memdc);
     }
@@ -77,39 +58,14 @@ void BackingStore::incorporateUpdate(const UpdateInfo& updateInfo)
 {
     ASSERT(m_size == updateInfo.viewSize);
     
-    RefPtr<ShareableBitmap> bitmap;
-#if PLATFORM(HBD)
-    IntSize expectedSize = m_size;
-    expectedSize.scale(m_deviceScaleFactor);
-    auto& cached = hbdCachedFrameBitmaps()[this];
-    if (updateInfo.frameMemoryID && cached.memoryID == updateInfo.frameMemoryID && cached.bitmap && cached.bitmap->size() == expectedSize)
-        bitmap = cached.bitmap;
-#endif
-    if (!bitmap) {
-        bitmap = ShareableBitmap::create(updateInfo.bitmapHandle);
-        if (!bitmap)
-            return;
-#if PLATFORM(HBD)
-        if (updateInfo.frameMemoryID) {
-            cached.memoryID = updateInfo.frameMemoryID;
-            cached.bitmap = bitmap;
-        } else {
-            cached.memoryID = 0;
-            cached.bitmap = nullptr;
-        }
-#endif
-    }
+    auto bitmap = ShareableBitmap::create(updateInfo.bitmapHandle);
+    if (!bitmap)
+        return;
 
 #if ASSERT_ENABLED
-#if PLATFORM(HBD)
-    IntSize frameSize = m_size;
-    frameSize.scale(m_deviceScaleFactor);
-    ASSERT(bitmap->size() == frameSize);
-#else
     IntSize updateSize = updateInfo.updateRectBounds.size();
     updateSize.scale(m_deviceScaleFactor);
     ASSERT(bitmap->size() == updateSize);
-#endif
 #endif
     
     incorporateUpdate(bitmap.get(), updateInfo);

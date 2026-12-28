@@ -348,16 +348,11 @@ HPARAM* HVMLHiViewElement::getAllParams(int* count)
     }
 
     *count = elements.size();
-    if (!*count)
-        return nullptr;
-
-    HPARAM* h = static_cast<HPARAM*>(malloc(*count * sizeof(HPARAM)));
-    if (!h) {
-        *count = 0;
-        return nullptr;
-    }
+    HPARAM* h = (HPARAM*)malloc(*count * sizeof(HPARAM));
     for (int i = 0; i < *count; i++)
+    {
         h[i] = elements[i];
+    }
     return h;
 }
 

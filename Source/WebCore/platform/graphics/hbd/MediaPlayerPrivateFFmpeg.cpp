@@ -37,47 +37,10 @@ extern "C" {
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <dlfcn.h>
-#include <mutex>
-#if defined(__GLIBC__)
-#include <malloc.h>
-#endif
 
 namespace WebCore {
 
 using namespace std::chrono_literals;
-
-namespace {
-
-// FFmpeg and ALSA are only needed by the media playback engine.  Loading them
-// lazily keeps non-media processes (UIProcess, NetworkProcess and pages
-// without media) from mapping and relocating these libraries at startup.
-bool ensureFFmpegLoaded()
-{
-    static std::once_flag once;
-    static bool loaded = false;
-    std::call_once(once, [] {
-        static const char* const libraries[] = {
-            "libswresample.so.3",
-            "libswscale.so.5",
-            "libavutil.so.56",
-            "libavcodec.so.58",
-            "libavformat.so.58",
-            "libasound.so.2",
-        };
-        for (const char* library : libraries) {
-            if (!dlopen(library, RTLD_NOW | RTLD_GLOBAL)) {
-                fprintf(stderr, "xwebkit: failed to load %s: %s\n", library, dlerror());
-                return;
-            }
-        }
-        av_log_set_level(AV_LOG_ERROR);
-        loaded = true;
-    });
-    return loaded;
-}
-
-} // namespace
 
 int MediaPlayerPrivateFFmpeg::interruptCallback(void* opaque)
 {
@@ -113,16 +76,12 @@ void MediaPlayerPrivateFFmpeg::registerMediaEngine(MediaEngineRegistrar registra
 MediaPlayerPrivateFFmpeg::MediaPlayerPrivateFFmpeg(MediaPlayer* player)
     : m_player(player)
 {
+    av_log_set_level(AV_LOG_ERROR);
 }
 
 MediaPlayerPrivateFFmpeg::~MediaPlayerPrivateFFmpeg()
 {
     stopThread();
-#if defined(__GLIBC__)
-    // The decoder frees large per-playback buffers on its worker thread;
-    // return the freed glibc heap pages to the OS once it is gone.
-    malloc_trim(0);
-#endif
 }
 
 void MediaPlayerPrivateFFmpeg::stopThread()
@@ -161,19 +120,6 @@ MediaPlayer::SupportsType MediaPlayerPrivateFFmpeg::supportsType(const MediaEngi
 void MediaPlayerPrivateFFmpeg::load(const String& url)
 {
     stopThread();
-#if defined(__GLIBC__)
-    malloc_trim(0);
-#endif
-
-    if (!ensureFFmpegLoaded()) {
-        m_networkState.store(MediaPlayer::NetworkState::NetworkError);
-        m_readyState.store(MediaPlayer::ReadyState::HaveNothing);
-        if (m_player) {
-            m_player->networkStateChanged();
-            m_player->readyStateChanged();
-        }
-        return;
-    }
 
     m_abort.store(false);
     m_paused.store(true);
@@ -211,9 +157,6 @@ void MediaPlayerPrivateFFmpeg::load(const String& url)
 void MediaPlayerPrivateFFmpeg::cancelLoad()
 {
     stopThread();
-#if defined(__GLIBC__)
-    malloc_trim(0);
-#endif
     m_abort.store(true);
     m_paused.store(true);
     m_hasVideoFrame.store(false);
@@ -451,114 +394,43 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
 
     // Video conversion context (always BGRA so cairo ARGB32 can blit it directly).
     SwsContext* swsContext = nullptr;
-    if (hasVideo)
+    std::vector<uint8_t> convertBuffer;
+    if (hasVideo) {
         swsContext = sws_getContext(width, height, videoContext->pix_fmt, width, height, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        convertBuffer.resize(static_cast<size_t>(width) * height * 4);
+    }
 
-    // Audio output: ALSA + swresample. Opened lazily so muted playback does
-    // not allocate an audio device or decode audio packets. When no device
-    // exists, audio packets are decoded/ignored gracefully.
+    // Audio output: ALSA + swresample. When no device exists, audio packets are decoded/ignored gracefully.
     snd_pcm_t* pcm = nullptr;
     SwrContext* swrContext = nullptr;
-    bool audioOutputTried = false;
     constexpr int kAudioSampleRate = 44100;
     constexpr int kAudioChannels = 2;
-    auto openAudioOutput = [&] {
-        if (!hasAudio || !audioContext || (pcm && swrContext))
-            return;
-        if (!pcm) {
-            if (snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) < 0)
-                pcm = nullptr;
-            else if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, kAudioChannels, kAudioSampleRate, 1, 200000) < 0) {
+    if (hasAudio) {
+        if (snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) < 0) {
+            pcm = nullptr;
+        } else {
+            if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, kAudioChannels, kAudioSampleRate, 1, 200000) < 0) {
                 snd_pcm_close(pcm);
                 pcm = nullptr;
+            } else {
+                uint64_t inLayout = audioContext->channel_layout;
+                if (!inLayout)
+                    inLayout = av_get_default_channel_layout(audioContext->channels);
+                swrContext = swr_alloc_set_opts(nullptr,
+                    AV_CH_LAYOUT_STEREO, AV_SAMPLE_FMT_S16, kAudioSampleRate,
+                    inLayout, audioContext->sample_fmt, audioContext->sample_rate,
+                    0, nullptr);
+                if (!swrContext || swr_init(swrContext) < 0) {
+                    if (swrContext)
+                        swr_free(&swrContext);
+                    swrContext = nullptr;
+                }
             }
         }
-        if (pcm && !swrContext) {
-            uint64_t inLayout = audioContext->channel_layout;
-            if (!inLayout)
-                inLayout = av_get_default_channel_layout(audioContext->channels);
-            swrContext = swr_alloc_set_opts(nullptr,
-                AV_CH_LAYOUT_STEREO, AV_SAMPLE_FMT_S16, kAudioSampleRate,
-                inLayout, audioContext->sample_fmt, audioContext->sample_rate,
-                0, nullptr);
-            if (!swrContext || swr_init(swrContext) < 0) {
-                if (swrContext)
-                    swr_free(&swrContext);
-                swrContext = nullptr;
-            }
-        }
-    };
-    if (hasAudio && !m_muted.load()) {
-        audioOutputTried = true;
-        openAudioOutput();
     }
 
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
-
-    auto releaseDecoders = [&] {
-        if (swsContext) {
-            sws_freeContext(swsContext);
-            swsContext = nullptr;
-        }
-        if (swrContext)
-            swr_free(&swrContext);
-        if (pcm) {
-            snd_pcm_drop(pcm);
-            snd_pcm_close(pcm);
-            pcm = nullptr;
-        }
-        if (videoContext)
-            avcodec_free_context(&videoContext);
-        if (audioContext)
-            avcodec_free_context(&audioContext);
-#if defined(__GLIBC__)
-        malloc_trim(0);
-#endif
-    };
-
-    auto reopenDecoders = [&] {
-        if (hasVideo) {
-            if (!videoContext) {
-                videoContext = avcodec_alloc_context3(videoCodec);
-                if (!videoContext || avcodec_parameters_to_context(videoContext, videoStream->codecpar) < 0) {
-                    if (videoContext)
-                        avcodec_free_context(&videoContext);
-                    videoContext = nullptr;
-                    return;
-                }
-                videoContext->pkt_timebase = videoStream->time_base;
-                if (avcodec_open2(videoContext, videoCodec, nullptr) < 0) {
-                    avcodec_free_context(&videoContext);
-                    videoContext = nullptr;
-                    return;
-                }
-            }
-            if (!swsContext)
-                swsContext = sws_getContext(width, height, videoContext->pix_fmt, width, height, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
-        }
-        if (hasAudio) {
-            if (!audioContext) {
-                audioContext = avcodec_alloc_context3(audioCodec);
-                if (!audioContext || avcodec_parameters_to_context(audioContext, audioStream->codecpar) < 0) {
-                    if (audioContext)
-                        avcodec_free_context(&audioContext);
-                    audioContext = nullptr;
-                    return;
-                }
-                audioContext->pkt_timebase = audioStream->time_base;
-                if (avcodec_open2(audioContext, audioCodec, nullptr) < 0) {
-                    avcodec_free_context(&audioContext);
-                    audioContext = nullptr;
-                    return;
-                }
-            }
-            if (!swrContext && !m_muted.load()) {
-                audioOutputTried = true;
-                openAudioOutput();
-            }
-        }
-    };
 
     double videoStartTime = 0;
     if (videoStream && videoStream->start_time != AV_NOPTS_VALUE)
@@ -570,8 +442,6 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
     bool hasPresentedPausedFrame = false;
     bool eof = false;
     double lastPts = 0;
-    double seekTarget = -1;
-    bool awaitingSeekFrame = false;
 
     auto updateEpochClock = [&] {
         uint64_t epoch = m_playbackEpoch.load();
@@ -584,7 +454,6 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
 
     while (!m_abort.load()) {
         if (m_seekPending.exchange(false)) {
-            reopenDecoders();
             double target = m_pendingSeekTime.load();
             int64_t targetTs = static_cast<int64_t>(target * AV_TIME_BASE);
             av_seek_frame(formatContext, -1, targetTs, AVSEEK_FLAG_BACKWARD);
@@ -601,18 +470,14 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
             hasPresentedPausedFrame = false;
             eof = false;
             m_ended.store(false);
-            seekTarget = target;
-            awaitingSeekFrame = hasVideo;
+            m_seeking.store(false);
             epochSeen = 0;
-            if (!hasVideo) {
-                m_seeking.store(false);
-                callOnMainThread([weakThis] {
-                    if (auto* self = weakThis.get()) {
-                        if (self->m_player)
-                            self->m_player->timeChanged();
-                    }
-                });
-            }
+            callOnMainThread([weakThis] {
+                if (auto* self = weakThis.get()) {
+                    if (self->m_player)
+                        self->m_player->timeChanged();
+                }
+            });
             continue;
         }
 
@@ -635,23 +500,12 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
             eof = true;
             m_loadingProgress.store(false);
             bool naturallyEnded = !m_paused.load();
-            if (awaitingSeekFrame) {
-                awaitingSeekFrame = false;
-                if (seekTarget >= 0) {
-                    double finalTime = m_duration.load() > 0 ? std::min(seekTarget, m_duration.load()) : lastPts;
-                    m_currentTime.store(finalTime);
-                }
-                m_seeking.store(false);
-            }
             if (naturallyEnded) {
                 m_ended.store(true);
                 m_paused.store(true);
                 double finalTime = m_duration.load() > 0 ? m_duration.load() : lastPts;
                 m_currentTime.store(finalTime);
             }
-            // The last frame stays in m_frameBGRA; drop codec/audio/convert
-            // buffers now and reopen them lazily on replay or seek.
-            releaseDecoders();
             callOnMainThread([weakThis, naturallyEnded] {
                 if (auto* self = weakThis.get()) {
                     if (self->m_player) {
@@ -687,11 +541,6 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
                         pts = frame->best_effort_timestamp * av_q2d(videoStream->time_base) - videoStartTime;
                     pts = std::max(0.0, pts);
 
-                    if (awaitingSeekFrame && pts + 0.001 < seekTarget) {
-                        av_frame_unref(frame);
-                        continue;
-                    }
-
                     bool playing = !m_paused.load();
                     if (playing) {
                         if (!waitForPresentation(pts, epochSeen, playStart, playStartPts)) {
@@ -703,27 +552,23 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
                         break;
                     }
 
-                    if (swsContext) {
+                    if (swsContext && convertBuffer.size() == static_cast<size_t>(width) * height * 4) {
+                        uint8_t* dstData[4] = { convertBuffer.data(), nullptr, nullptr, nullptr };
+                        int dstLinesize[4] = { width * 4, 0, 0, 0 };
+                        sws_scale(swsContext, frame->data, frame->linesize, 0, height, dstData, dstLinesize);
+
                         bool firstFrame = !m_hasVideoFrame.load();
                         {
                             std::lock_guard<std::mutex> lock(m_frameMutex);
-                            if (m_frameBGRA.size() != static_cast<size_t>(width) * height * 4)
-                                m_frameBGRA.resize(static_cast<size_t>(width) * height * 4);
-                            uint8_t* dstData[4] = { m_frameBGRA.data(), nullptr, nullptr, nullptr };
-                            int dstLinesize[4] = { width * 4, 0, 0, 0 };
-                            sws_scale(swsContext, frame->data, frame->linesize, 0, height, dstData, dstLinesize);
+                            m_frameBGRA.swap(convertBuffer);
                             m_frameWidth = width;
                             m_frameHeight = height;
                         }
+                        convertBuffer.resize(static_cast<size_t>(width) * height * 4);
                         m_hasVideoFrame.store(true);
                         m_currentTime.store(pts);
                         lastPts = pts;
                         hasPresentedPausedFrame = true;
-                        if (awaitingSeekFrame) {
-                            awaitingSeekFrame = false;
-                            seekTarget = -1;
-                            m_seeking.store(false);
-                        }
 
                         callOnMainThread([weakThis, firstFrame] {
                             if (auto* self = weakThis.get()) {
@@ -739,12 +584,8 @@ void MediaPlayerPrivateFFmpeg::decodeThreadMain(std::string urlString, WeakPtr<M
                     av_frame_unref(frame);
                 }
             }
-        } else if (hasAudio && !m_paused.load() && !awaitingSeekFrame && packet->stream_index == audioStreamIndex && audioContext) {
-            if (!m_muted.load() && !audioOutputTried) {
-                audioOutputTried = true;
-                openAudioOutput();
-            }
-            if (!m_muted.load() && pcm && swrContext && avcodec_send_packet(audioContext, packet) >= 0) {
+        } else if (hasAudio && !m_paused.load() && packet->stream_index == audioStreamIndex && audioContext) {
+            if (pcm && swrContext && avcodec_send_packet(audioContext, packet) >= 0) {
                 while (avcodec_receive_frame(audioContext, frame) == 0) {
                     if (m_abort.load() || m_seekPending.load()) {
                         av_frame_unref(frame);

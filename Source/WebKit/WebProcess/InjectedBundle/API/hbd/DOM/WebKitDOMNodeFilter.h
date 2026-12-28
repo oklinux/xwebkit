@@ -49,7 +49,7 @@
 #ifndef WebKitDOMNodeFilter_h
 #define WebKitDOMNodeFilter_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkitdom/webkitdomdefines.h>
 
 G_BEGIN_DECLS

@@ -53,7 +53,7 @@
 #ifndef WebKitResponsePolicyDecision_h
 #define WebKitResponsePolicyDecision_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitPolicyDecision.h>
 #include <webkit2/WebKitURIResponse.h>

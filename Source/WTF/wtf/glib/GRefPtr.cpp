@@ -21,7 +21,8 @@
 
 #if USE(GLIB)
 
-#include <wtf/glib/GTypedefs.h>
+#include <glib-object.h>
+#include <glib.h>
 
 #if !PLATFORM(HBD)
 namespace WTF {

@@ -51,12 +51,6 @@
 #include <algorithm>
 #include <cairo.h>
 
-#if PLATFORM(HBD) && (defined(__x86_64__) || defined(__i386__))
-#include <cmath>
-#include <cstring>
-#include <immintrin.h>
-#endif
-
 namespace WebCore {
 namespace Cairo {
 
@@ -162,109 +156,9 @@ static void drawPatternToCairoContext(cairo_t* cr, cairo_pattern_t* pattern, con
     cairo_paint_with_alpha(cr, std::max<float>(0, std::min<float>(1.0, alpha)));
 }
 
-#if PLATFORM(HBD) && (defined(__x86_64__) || defined(__i386__))
-__attribute__((target("avx2")))
-static void fillOpaqueRectAVX2(unsigned char* base, int stride, int x, int y, int width, int height, uint32_t pixel)
-{
-    __m256i value = _mm256_set1_epi32(static_cast<int>(pixel));
-    size_t rowBytes = static_cast<size_t>(width) * 4;
-    unsigned char* row = base + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4;
-    for (int j = 0; j < height; ++j, row += stride) {
-        size_t i = 0;
-        for (; i + 128 <= rowBytes; i += 128) {
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(row + i), value);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(row + i + 32), value);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(row + i + 64), value);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(row + i + 96), value);
-        }
-        for (; i + 32 <= rowBytes; i += 32)
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(row + i), value);
-        for (; i + 4 <= rowBytes; i += 4)
-            memcpy(row + i, &pixel, 4);
-    }
-}
-
-static bool haveAVX2()
-{
-    static int detected = -1;
-    if (detected < 0) {
-        __builtin_cpu_init();
-        detected = __builtin_cpu_supports("avx2") ? 1 : 0;
-    }
-    return detected == 1;
-}
-#endif
-
-#if PLATFORM(HBD) && (defined(__x86_64__) || defined(__i386__))
-static bool fillRectOpaqueDirect(cairo_t* cr, const FloatRect& rect, const Color& color)
-{
-    if (cairo_get_operator(cr) != CAIRO_OPERATOR_OVER || !color.isOpaque())
-        return false;
-    auto srgba = color.tryGetAsSRGBABytes();
-    if (!srgba || srgba->alpha != 255)
-        return false;
-    double x = rect.x(), y = rect.y(), width = rect.width(), height = rect.height();
-    if (width <= 0 || height <= 0)
-        return false;
-    if (x != std::floor(x) || y != std::floor(y) || width != std::floor(width) || height != std::floor(height))
-        return false;
-    cairo_matrix_t matrix;
-    cairo_get_matrix(cr, &matrix);
-    if (matrix.xx != 1 || matrix.yy != 1 || matrix.xy != 0 || matrix.yx != 0 || matrix.x0 != 0 || matrix.y0 != 0)
-        return false;
-    cairo_surface_t* surface = cairo_get_target(cr);
-    if (cairo_surface_get_type(surface) != CAIRO_SURFACE_TYPE_IMAGE || cairo_image_surface_get_format(surface) != CAIRO_FORMAT_ARGB32)
-        return false;
-    unsigned char* base = cairo_image_surface_get_data(surface);
-    if (!base)
-        return false;
-    int surfaceWidth = cairo_image_surface_get_width(surface);
-    int surfaceHeight = cairo_image_surface_get_height(surface);
-    int stride = cairo_image_surface_get_stride(surface);
-    cairo_rectangle_list_t* clip = cairo_copy_clip_rectangle_list(cr);
-    bool clipOk = clip && clip->status == CAIRO_STATUS_SUCCESS && clip->num_rectangles == 1;
-    double clipX = 0, clipY = 0, clipRight = 0, clipBottom = 0;
-    if (clipOk) {
-        const cairo_rectangle_t& r = clip->rectangles[0];
-        clipX = r.x;
-        clipY = r.y;
-        clipRight = r.x + r.width;
-        clipBottom = r.y + r.height;
-    }
-    if (clip)
-        cairo_rectangle_list_destroy(clip);
-    if (!clipOk || !haveAVX2())
-        return false;
-    double left = std::max(x, clipX);
-    double top = std::max(y, clipY);
-    double right = std::min(x + width, clipRight);
-    double bottom = std::min(y + height, clipBottom);
-    int x0 = std::max(0, static_cast<int>(std::ceil(left)));
-    int y0 = std::max(0, static_cast<int>(std::ceil(top)));
-    int x1 = std::min(surfaceWidth, static_cast<int>(std::floor(right)));
-    int y1 = std::min(surfaceHeight, static_cast<int>(std::floor(bottom)));
-    cairo_new_path(cr);
-    if (x1 <= x0 || y1 <= y0)
-        return true;
-    uint32_t pixel = (0xffu << 24) | (static_cast<uint32_t>(srgba->red) << 16) | (static_cast<uint32_t>(srgba->green) << 8) | static_cast<uint32_t>(srgba->blue);
-    cairo_surface_flush(surface);
-    fillOpaqueRectAVX2(base, stride, x0, y0, x1 - x0, y1 - y0, pixel);
-    cairo_surface_mark_dirty_rectangle(surface, x0, y0, x1 - x0, y1 - y0);
-    return true;
-}
-#else
-static bool fillRectOpaqueDirect(cairo_t*, const FloatRect&, const Color&)
-{
-    return false;
-}
-#endif
-
 static inline void fillRectWithColor(cairo_t* cr, const FloatRect& rect, const Color& color)
 {
     if (!color.isVisible() && cairo_get_operator(cr) == CAIRO_OPERATOR_OVER)
-        return;
-
-    if (fillRectOpaqueDirect(cr, rect, color))
         return;
 
     setSourceRGBAFromColor(cr, color);

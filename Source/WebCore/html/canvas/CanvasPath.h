@@ -61,9 +61,6 @@ protected:
     void lineTo(FloatPoint);
 
     Path m_path;
-    bool m_singleCircle { false };
-    FloatPoint m_singleCircleCenter;
-    float m_singleCircleRadius { 0 };
 };
 
 }

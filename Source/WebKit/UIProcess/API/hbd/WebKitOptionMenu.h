@@ -53,7 +53,7 @@
 #ifndef WebKitOptionMenu_h
 #define WebKitOptionMenu_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitOptionMenuItem.h>
 

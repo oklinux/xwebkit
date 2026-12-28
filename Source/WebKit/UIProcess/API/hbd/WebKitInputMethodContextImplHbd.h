@@ -20,7 +20,7 @@
 #pragma once
 
 #include "WebKitInputMethodContext.h"
-#include <webkit2/WebKitDefines.h>
+#include <gio/gio.h>
 
 G_BEGIN_DECLS
 

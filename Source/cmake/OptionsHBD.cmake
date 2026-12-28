@@ -1,12 +1,4 @@
 include(GNUInstallDirs)
-# Allow the WebKit shared library to keep on-demand FFmpeg/ALSA references
-# unresolved until the media backend dlopen()s them.
-set(HBD_LINK_OPTIONS -Wl,-Bsymbolic-functions -Wl,--as-needed -Wl,--unresolved-symbols=ignore-all)
-# GNU gold/LLD ICF; GNU bfd (used by the MIPS64/LoongArch cross toolchains) rejects --icf.
-if (NOT (WTF_CPU_MIPS64 OR WTF_CPU_LOONGARCH64))
-    list(APPEND HBD_LINK_OPTIONS -Wl,--icf=all)
-endif ()
-add_link_options(${HBD_LINK_OPTIONS})
 include(VersioningUtils)
 
 WEBKIT_OPTION_BEGIN()
@@ -22,6 +14,7 @@ find_package(LibPSL 0.20.2 REQUIRED)
 
 find_package(Fontconfig 2.8.0 REQUIRED)
 find_package(Freetype 2.4.2 REQUIRED)
+find_package(GLIB 2.44.0 REQUIRED COMPONENTS gio gio-unix gobject gthread gmodule)
 find_package(HarfBuzz 0.9.18 REQUIRED COMPONENTS ICU)
 find_package(ICU 61.2 REQUIRED COMPONENTS data i18n uc)
 find_package(JPEG REQUIRED)
@@ -243,6 +236,11 @@ endif ()
 
 SET_AND_EXPOSE_TO_BUILD(HAVE_GTK_UNIX_PRINTING 0)
 SET_AND_EXPOSE_TO_BUILD(HAVE_OS_DARK_MODE_SUPPORT 0)
+
+# GUri is available in GLib since version 2.66, but we only want to use it if version is >= 2.67.1.
+if (PC_GLIB_VERSION VERSION_GREATER "2.67.1" OR PC_GLIB_VERSION STREQUAL "2.67.1")
+    SET_AND_EXPOSE_TO_BUILD(HAVE_GURI 1)
+endif ()
 
 if (USE_WPE_RENDERER)
     find_package(WPE 1.3.0)

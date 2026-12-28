@@ -53,7 +53,7 @@
 #ifndef WebKitDOMDocumentFragment_h
 #define WebKitDOMDocumentFragment_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkitdom/WebKitDOMNode.h>
 #include <webkitdom/webkitdomdefines.h>
 

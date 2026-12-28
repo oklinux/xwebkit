@@ -51,7 +51,7 @@
 
 #if !defined(WEBKIT_DISABLE_DEPRECATED)
 
-#include <webkit2/WebKitDefines.h>
+#include <glib.h>
 #include <webkitdom/WebKitDOMNode.h>
 #include <webkitdom/WebKitDOMHTMLElement.h>
 #include <webkitdom/webkitdomdefines.h>

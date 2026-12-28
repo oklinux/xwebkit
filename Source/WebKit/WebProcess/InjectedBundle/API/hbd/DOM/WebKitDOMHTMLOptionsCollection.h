@@ -53,7 +53,7 @@
 #ifndef WebKitDOMHTMLOptionsCollection_h
 #define WebKitDOMHTMLOptionsCollection_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkitdom/WebKitDOMHTMLCollection.h>
 #include <webkitdom/webkitdomdefines.h>
 

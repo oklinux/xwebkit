@@ -53,7 +53,7 @@
 #ifndef WebKitBackForwardList_h
 #define WebKitBackForwardList_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkit2/WebKitBackForwardListItem.h>
 #include <webkit2/WebKitDefines.h>
 

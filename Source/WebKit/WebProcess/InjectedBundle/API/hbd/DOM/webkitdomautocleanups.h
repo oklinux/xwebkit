@@ -49,7 +49,7 @@
 #ifndef webkitdomautocleanups_h
 #define webkitdomautocleanups_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 
 #ifdef G_DEFINE_AUTOPTR_CLEANUP_FUNC
 #ifndef __GI_SCANNER__

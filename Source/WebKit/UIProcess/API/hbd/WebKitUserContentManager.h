@@ -53,7 +53,7 @@
 #ifndef WebKitUserContentManager_h
 #define WebKitUserContentManager_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitUserContent.h>
 

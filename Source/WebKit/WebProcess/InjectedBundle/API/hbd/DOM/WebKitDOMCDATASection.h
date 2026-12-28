@@ -53,7 +53,7 @@
 #ifndef WebKitDOMCDATASection_h
 #define WebKitDOMCDATASection_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkitdom/WebKitDOMText.h>
 #include <webkitdom/webkitdomdefines.h>
 

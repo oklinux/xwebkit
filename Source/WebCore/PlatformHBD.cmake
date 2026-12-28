@@ -99,10 +99,13 @@ if (ENABLE_VIDEO)
     list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
         platform/graphics/hbd/MediaPlayerPrivateFFmpeg.h
     )
-    # FFmpeg and ALSA are loaded on demand by MediaPlayerPrivateFFmpeg so that
-    # non-media processes do not map/relocate them at startup.
     list(APPEND WebCore_LIBRARIES
-        ${CMAKE_DL_LIBS}
+        ${FFMPEG_AVFORMAT_LIBRARY}
+        ${FFMPEG_AVCODEC_LIBRARY}
+        ${FFMPEG_AVUTIL_LIBRARY}
+        ${FFMPEG_SWSCALE_LIBRARY}
+        ${FFMPEG_SWRESAMPLE_LIBRARY}
+        ${ASOUND_LIBRARY}
     )
 endif ()
 
@@ -126,6 +129,8 @@ endif ()
 
 list(APPEND WebCore_SYSTEM_INCLUDE_DIRECTORIES
     ${ENCHANT_INCLUDE_DIRS}
+    ${GIO_UNIX_INCLUDE_DIRS}
+    ${GLIB_INCLUDE_DIRS}
     ${LIBSECRET_INCLUDE_DIRS}
     ${LIBTASN1_INCLUDE_DIRS}
     ${UPOWERGLIB_INCLUDE_DIRS}

@@ -51,7 +51,7 @@
 
 #include "WebKitPrintCustomWidgetPrivate.h"
 #include <wtf/glib/HbdGettext.h>
-#include <webkit2/WebKitDefines.h>
+#include <gio/gio.h>
 #include <wtf/glib/GRefPtr.h>
 #include <wtf/glib/WTFGType.h>
 #include <wtf/text/CString.h>

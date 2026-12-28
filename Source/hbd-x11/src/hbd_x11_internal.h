@@ -6,7 +6,6 @@
 #include <X11/keysym.h>
 #include <X11/Xutil.h>
 #include <X11/cursorfont.h>
-#include <X11/extensions/XShm.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,13 +91,6 @@ typedef struct MgWindow {
     size_t backbuf_cap;
     uint32_t *blit_buf;
     size_t blit_cap;
-    int backbuf_is_shm;
-    XImage *shm_img;
-    XShmSegmentInfo shm_info;
-    int shm_attached;
-    int paint_flushed;
-    int opaque_hint_valid;
-    RECT opaque_hint_rect;
     struct MgDC *paint_dc;
     MgTimer *timers;
     int n_timers;
@@ -117,8 +109,6 @@ void mg_send_paint(struct MgWindow *w);
 void mg_flush_window(struct MgWindow *w);
 void mg_flush_window_rect(struct MgWindow *w, int x, int y1, int w1, int h1);
 void mg_ensure_backbuf(struct MgWindow *w);
-int mg_window_visible_rects(struct MgWindow *w, const RECT *area, RECT *out, int maxOut);
-void mg_clear_window_visible(struct MgWindow *w, const RECT *area, gal_pixel color);
 void mg_update_paint_dc(struct MgWindow *w);
 uint32_t mg_to_argb(gal_pixel p);
 gal_pixel mg_from_argb(uint32_t p);
@@ -128,9 +118,6 @@ void mg_pump_events(int block);
 /* mg_gdi.c */
 uint32_t mg_pixel_to_x11_pixel(Display *dpy, uint32_t argb);
 void mg_blit_window(struct MgWindow *w);
-void mg_blit_window_rect(struct MgWindow *w, const RECT *area);
-int mg_shm_ensure_backbuf(struct MgWindow *w);
-void mg_shm_destroy_backbuf(struct MgWindow *w);
 
 /* mg_misc.c */
 const char *mg_get_etc(const char *section, const char *key, char *buf, size_t len);

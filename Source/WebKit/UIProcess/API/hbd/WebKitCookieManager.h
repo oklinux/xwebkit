@@ -53,8 +53,8 @@
 #ifndef WebKitCookieManager_h
 #define WebKitCookieManager_h
 
-#include <webkit2/WebKitDefines.h>
-#include <webkit2/WebKitDefines.h>
+#include <gio/gio.h>
+#include <glib-object.h>
 
 /* HBD: libsoup-free forward declarations for public API types. */
 typedef struct _SoupMessageHeaders SoupMessageHeaders;

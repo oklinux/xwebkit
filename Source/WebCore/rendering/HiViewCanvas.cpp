@@ -68,7 +68,6 @@
 #include "CanvasPattern.h"
 #include "CanvasRenderingContext2D.h"
 #include "CanvasRenderingContext.h"
-#include <memory>
 #include "CanvasRenderingContext2D.h"
 #include "HTMLParserIdioms.h"
 #include "CachedImage.h"
@@ -107,13 +106,13 @@ HVMLHiViewElement* getHiView(HVIEW v)
     return (HVMLHiViewElement*)v;
 }
 
-void put_timer(HCONTEXT c, std::unique_ptr<Timer> t)
+void put_timer(HCONTEXT c, Timer* t)
 {
     if (!c)
         return;
 
     HiViewContext* hiViewContext = (HiViewContext*)c;
-    hiViewContext->putTimer(WTFMove(t));
+    hiViewContext->putTimer(t);
 }
 
 HCONTEXT hiview_canvas_get_context(HVIEW view)
@@ -1076,37 +1075,17 @@ void hiview_canvas_set_global_composite_operation(HCONTEXT c, int composite)
     context->setGlobalCompositeOperation(sco);
 }
 
-static void scheduleTimerRemoval(HiViewContext* hiViewContext, Timer* timer)
-{
-    if (!hiViewContext || !timer)
-        return;
-
-    Ref<HiViewContext> protectedContext(*hiViewContext);
-    Timer::schedule(Seconds(0), [protectedContext = WTFMove(protectedContext), timer] {
-        protectedContext->removeTimer(timer);
-    });
-}
-
 HTIMER hiview_canvas_start_one_shot_timer(HCONTEXT c, long intervalMilliseconds, void (*func)())
 {
     CanvasRenderingContext2D* context = getContext(c);
     if (!context)
         return INVALID_HANDLE;
 
-    HiViewContext* hiViewContext = (HiViewContext*)c;
-    auto timerSlot = std::make_shared<Timer*>(nullptr);
-    auto timer = std::make_unique<Timer>([hiViewContext, timerSlot, func] {
-        Ref<HiViewContext> protectedContext(*hiViewContext);
-        if (func)
-            func();
-        scheduleTimerRemoval(protectedContext.ptr(), *timerSlot);
-    });
-    *timerSlot = timer.get();
+    Timer* timer = new Timer(func);
     timer->startOneShot(Seconds::fromMilliseconds(intervalMilliseconds));
-    HTIMER handle = reinterpret_cast<HTIMER>(timer.get());
-    put_timer(c, WTFMove(timer));
+    put_timer(c, timer);
 
-    return handle;
+    return (HTIMER)timer;
 }
 
 HTIMER hiview_canvas_start_repeating_timer(HCONTEXT c, long intervalMilliseconds, void (*func)())
@@ -1115,12 +1094,11 @@ HTIMER hiview_canvas_start_repeating_timer(HCONTEXT c, long intervalMilliseconds
     if (!context)
         return INVALID_HANDLE;
 
-    auto timer = std::make_unique<Timer>(func);
+    Timer* timer = new Timer(func);
     timer->startRepeating(Seconds::fromMilliseconds(intervalMilliseconds));
-    HTIMER handle = reinterpret_cast<HTIMER>(timer.get());
-    put_timer(c, WTFMove(timer));
+    put_timer(c, timer);
 
-    return handle;
+    return (HTIMER)timer;
 }
 
 void hiview_canvas_stop_timer(HCONTEXT c, HTIMER t)
@@ -1134,7 +1112,6 @@ void hiview_canvas_stop_timer(HCONTEXT c, HTIMER t)
 
     Timer* timer = (Timer*)t;
     timer->stop();
-    scheduleTimerRemoval((HiViewContext*)c, timer);
 }
 
 void hiview_canvas_re_render(HCONTEXT c)

@@ -53,7 +53,7 @@
 #ifndef WebKitDOMMouseEvent_h
 #define WebKitDOMMouseEvent_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkitdom/WebKitDOMUIEvent.h>
 #include <webkitdom/webkitdomdefines.h>
 

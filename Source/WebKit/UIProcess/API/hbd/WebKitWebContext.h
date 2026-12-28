@@ -53,7 +53,7 @@
 #ifndef WebKitWebContext_h
 #define WebKitWebContext_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkit2/WebKitAutomationSession.h>
 #include <webkit2/WebKitCookieManager.h>
 #include <webkit2/WebKitDefines.h>

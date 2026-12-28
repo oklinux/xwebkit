@@ -26,12 +26,7 @@
  */
 
 #include "config.h"
-#include <cstring>
 #include "BackingStore.h"
-
-#if PLATFORM(HBD) && (defined(__x86_64__) || defined(__i386__))
-#include <immintrin.h>
-#endif
 
 #include "ShareableBitmap.h"
 #include "UpdateInfo.h"
@@ -78,25 +73,11 @@ private:
         if (targetRect.isEmpty())
             return;
 
-        // Scroll in place (overlapping rows in the right order) instead of
-        // allocating a second full-window Cairo surface on every scroll.
-        cairo_surface_flush(m_surface.get());
-        int stride = cairo_image_surface_get_stride(m_surface.get());
-        unsigned char* base = cairo_image_surface_get_data(m_surface.get());
-        int dx = scrollOffset.width();
-        int dy = scrollOffset.height();
-        bool down = dy > 0;
-        int yStart = down ? targetRect.maxY() - 1 : targetRect.y();
-        int yEnd = down ? targetRect.y() - 1 : targetRect.maxY();
-        int step = down ? -1 : 1;
-        for (int y = yStart; y != yEnd; y += step) {
-            unsigned char* dstRow = base + (size_t)y * (size_t)stride;
-            unsigned char* srcRow = base + (size_t)(y - dy) * (size_t)stride;
-            memmove(dstRow + (size_t)targetRect.x() * 4,
-                srcRow + (size_t)(targetRect.x() - dx) * 4,
-                (size_t)targetRect.width() * 4);
-        }
-        cairo_surface_mark_dirty(m_surface.get());
+        int width = cairo_image_surface_get_width(m_surface.get());
+        int height = cairo_image_surface_get_height(m_surface.get());
+        RefPtr<cairo_surface_t> scrollSurface = adoptRef(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height));
+        copyRectFromOneSurfaceToAnother(m_surface.get(), scrollSurface.get(), scrollOffset, targetRect);
+        copyRectFromOneSurfaceToAnother(scrollSurface.get(), m_surface.get(), IntSize(), targetRect);
     }
 };
 #endif
@@ -169,72 +150,6 @@ void BackingStore::paint(cairo_t* context, const IntRect& rect)
 }
 #endif
 
-#if PLATFORM(HBD)
-#if defined(__x86_64__) || defined(__i386__)
-__attribute__((target("avx2")))
-static bool copyRectCheckOpaqueAVX2(unsigned char* dst, size_t dstStride, const unsigned char* src, size_t srcStride, int width, int height)
-{
-    const __m256i full = _mm256_set1_epi32((int)0xff000000u);
-    __m256i a0 = full, a1 = full, a2 = full, a3 = full;
-    bool tailOpaque = true;
-    size_t rowBytes = static_cast<size_t>(width) * 4;
-    for (int y = 0; y < height; ++y) {
-        const unsigned char* s = src + static_cast<size_t>(y) * srcStride;
-        unsigned char* d = dst + static_cast<size_t>(y) * dstStride;
-        size_t x = 0;
-        for (; x + 128 <= rowBytes; x += 128) {
-            __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + x));
-            __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + x + 32));
-            __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + x + 64));
-            __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + x + 96));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + x), v0);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + x + 32), v1);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + x + 64), v2);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + x + 96), v3);
-            a0 = _mm256_and_si256(a0, v0);
-            a1 = _mm256_and_si256(a1, v1);
-            a2 = _mm256_and_si256(a2, v2);
-            a3 = _mm256_and_si256(a3, v3);
-        }
-        for (; x + 32 <= rowBytes; x += 32) {
-            __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + x));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + x), v);
-            a0 = _mm256_and_si256(a0, v);
-        }
-        for (; x + 4 <= rowBytes; x += 4) {
-            uint32_t v;
-            memcpy(&v, s + x, 4);
-            memcpy(d + x, &v, 4);
-            if ((v >> 24) != 0xff)
-                tailOpaque = false;
-        }
-    }
-    __m256i acc = _mm256_and_si256(_mm256_and_si256(a0, a1), _mm256_and_si256(a2, a3));
-    uint32_t lanes[8];
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(lanes), acc);
-    uint32_t all = lanes[0] & lanes[1] & lanes[2] & lanes[3] & lanes[4] & lanes[5] & lanes[6] & lanes[7];
-    return tailOpaque && (all & 0xff000000u) == 0xff000000u;
-}
-#endif
-
-static bool copyRectAndCheckOpaque(unsigned char* dst, size_t dstStride, const unsigned char* src, size_t srcStride, int width, int height)
-{
-#if defined(__x86_64__) || defined(__i386__)
-    static int haveAVX2 = -1;
-    if (haveAVX2 < 0) {
-        __builtin_cpu_init();
-        haveAVX2 = __builtin_cpu_supports("avx2") ? 1 : 0;
-    }
-    if (haveAVX2)
-        return copyRectCheckOpaqueAVX2(dst, dstStride, src, srcStride, width, height);
-#endif
-    size_t rowBytes = static_cast<size_t>(width) * 4;
-    for (int y = 0; y < height; ++y)
-        memcpy(dst + static_cast<size_t>(y) * dstStride, src + static_cast<size_t>(y) * srcStride, rowBytes);
-    return false;
-}
-#endif
-
 void BackingStore::incorporateUpdate(ShareableBitmap* bitmap, const UpdateInfo& updateInfo)
 {
     if (!m_backend)
@@ -245,76 +160,6 @@ void BackingStore::incorporateUpdate(ShareableBitmap* bitmap, const UpdateInfo& 
 
     // Paint all update rects.
     IntPoint updateRectLocation = updateInfo.updateRectBounds.location();
-#if PLATFORM(HBD)
-    if (HWND hwnd = m_webPageProxy.viewWidget())
-        HBDX11SetWindowBackBufferOpaqueRect(hwnd, 0, 0, 0, 0);
-    if (m_hbdDirect && m_deviceScaleFactor == 1 && bitmap->data()) {
-        cairo_surface_t* surface = m_backend->surface();
-        int surfaceWidth = cairo_image_surface_get_width(surface);
-        int surfaceHeight = cairo_image_surface_get_height(surface);
-        IntRect surfaceBounds(IntPoint(), IntSize(surfaceWidth, surfaceHeight));
-        bool canCopyDirectly = cairo_image_surface_get_format(surface) == CAIRO_FORMAT_ARGB32;
-        IntRect unionRect;
-        size_t totalArea = 0;
-        if (canCopyDirectly) {
-            bool first = true;
-            for (const auto& updateRect : updateInfo.updateRects) {
-                IntRect srcRect = updateRect;
-                srcRect.move(-updateRectLocation.x(), -updateRectLocation.y());
-                if (!surfaceBounds.contains(srcRect) || !surfaceBounds.contains(updateRect)) {
-                    canCopyDirectly = false;
-                    break;
-                }
-                if (first)
-                    unionRect = updateRect;
-                else
-                    unionRect.unite(updateRect);
-                first = false;
-                totalArea += static_cast<size_t>(updateRect.width()) * static_cast<size_t>(updateRect.height());
-            }
-            if (canCopyDirectly && unionRect != updateInfo.updateRectBounds)
-                canCopyDirectly = false;
-        }
-        if (canCopyDirectly) {
-            cairo_surface_flush(surface);
-            const unsigned char* srcBase = static_cast<const unsigned char*>(bitmap->data());
-            size_t srcStride = bitmap->bytesPerRow();
-            unsigned char* dstBase = cairo_image_surface_get_data(surface);
-            int dstStride = cairo_image_surface_get_stride(surface);
-            IntRect hintRect = updateInfo.updateRectBounds;
-            bool hintCandidate = !updateInfo.updateRects.isEmpty() &&
-                static_cast<size_t>(hintRect.width()) * static_cast<size_t>(hintRect.height()) == totalArea;
-            bool allOpaque = true;
-            for (const auto& updateRect : updateInfo.updateRects) {
-                IntRect srcRect = updateRect;
-                srcRect.move(-updateRectLocation.x(), -updateRectLocation.y());
-                const unsigned char* src = srcBase + static_cast<size_t>(srcRect.y()) * srcStride + static_cast<size_t>(srcRect.x()) * 4;
-                unsigned char* dst = dstBase + static_cast<size_t>(updateRect.y()) * dstStride + static_cast<size_t>(updateRect.x()) * 4;
-                if (hintCandidate) {
-                    if (!copyRectAndCheckOpaque(dst, dstStride, src, srcStride, srcRect.width(), srcRect.height()))
-                        allOpaque = false;
-                    continue;
-                }
-                if (srcRect.x() == 0 && updateRect.x() == 0 && srcRect.width() == surfaceWidth && srcStride == static_cast<size_t>(dstStride)) {
-                    memcpy(dst, src, static_cast<size_t>(srcRect.height()) * dstStride);
-                    continue;
-                }
-                size_t rowBytes = static_cast<size_t>(srcRect.width()) * 4;
-                for (int y = 0; y < srcRect.height(); ++y) {
-                    memcpy(dst, src, rowBytes);
-                    src += srcStride;
-                    dst += dstStride;
-                }
-            }
-            cairo_surface_mark_dirty(surface);
-            if (hintCandidate && allOpaque) {
-                if (HWND hwnd = m_webPageProxy.viewWidget())
-                    HBDX11SetWindowBackBufferOpaqueRect(hwnd, hintRect.x(), hintRect.y(), hintRect.width(), hintRect.height());
-            }
-            return;
-        }
-    }
-#endif
     GraphicsContextCairo graphicsContext(m_backend->surface());
 
     // When m_webPageProxy.drawsBackground() is false, bitmap contains transparent parts as a background of the webpage.

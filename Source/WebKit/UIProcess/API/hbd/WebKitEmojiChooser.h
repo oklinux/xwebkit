@@ -48,7 +48,7 @@
 
 #pragma once
 
-#include <webkit2/WebKitDefines.h>
+#include <gio/gio.h>
 #include <HBDX11.h>
 #include <HBDX11.h>
 #include <HBDX11.h>

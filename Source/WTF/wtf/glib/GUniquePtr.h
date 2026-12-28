@@ -23,12 +23,7 @@
 
 #if USE(GLIB)
 
-#if PLATFORM(HBD)
-#include <cstdlib>
-#include <wtf/glib/GTypedefs.h>
-#else
 #include <gio/gio.h>
-#endif
 #include <utility>
 #include <wtf/Noncopyable.h>
 
@@ -36,14 +31,7 @@ namespace WTF {
 
 template<typename T>
 struct GPtrDeleter {
-    void operator()(T* ptr) const
-    {
-#if PLATFORM(HBD)
-        std::free(ptr);
-#else
-        g_free(ptr);
-#endif
-    }
+    void operator()(T* ptr) const { g_free(ptr); }
 };
 
 template<typename T>
@@ -71,9 +59,7 @@ using GUniquePtr = std::unique_ptr<T, GPtrDeleter<T>>;
         } \
     };
 
-#if !PLATFORM(HBD)
 FOR_EACH_GLIB_DELETER(WTF_DEFINE_GPTR_DELETER)
-#endif
 #undef FOR_EACH_GLIB_DELETER
 
 template <typename T> class GUniqueOutPtr {

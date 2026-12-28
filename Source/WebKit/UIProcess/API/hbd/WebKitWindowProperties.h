@@ -53,8 +53,8 @@
 #ifndef WebKitWindowProperties_h
 #define WebKitWindowProperties_h
 
-#include <webkit2/WebKitDefines.h>
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
+#include <gio/gio.h>
 #include <webkit2/WebKitDefines.h>
 #include <HBDX11.h>
 #include <HBDX11.h>

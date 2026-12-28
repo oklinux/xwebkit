@@ -25,8 +25,6 @@
 
 #pragma once
 
-#include <stdio.h>
-
 #include "IsoPage.h"
 #include "StdLibExtras.h"
 #include "VMAllocate.h"

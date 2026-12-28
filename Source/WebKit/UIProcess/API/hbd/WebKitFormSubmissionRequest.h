@@ -53,7 +53,7 @@
 #ifndef WebKitFormSubmissionRequest_h
 #define WebKitFormSubmissionRequest_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkit2/WebKitDefines.h>
 
 G_BEGIN_DECLS

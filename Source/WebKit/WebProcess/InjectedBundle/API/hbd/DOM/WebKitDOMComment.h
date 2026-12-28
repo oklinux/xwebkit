@@ -53,7 +53,7 @@
 #ifndef WebKitDOMComment_h
 #define WebKitDOMComment_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkitdom/WebKitDOMCharacterData.h>
 #include <webkitdom/webkitdomdefines.h>
 

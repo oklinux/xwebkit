@@ -53,7 +53,7 @@
 #ifndef WebKitURIResponse_h
 #define WebKitURIResponse_h
 
-#include <webkit2/WebKitDefines.h>
+#include <gio/gio.h>
 
 /* HBD: libsoup-free forward declarations for public API types. */
 typedef struct _SoupMessageHeaders SoupMessageHeaders;

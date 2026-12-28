@@ -52,7 +52,6 @@
 #if ENABLE(HIVIEW_ELEMENT)
 
 #include "CanvasRenderingContext2D.h"
-#include <memory>
 
 namespace WebCore {
 
@@ -69,16 +68,7 @@ public:
     void setContext(RefPtr<CanvasRenderingContext2D> context) { m_context = context; }
     RefPtr<CanvasRenderingContext2D> getContext() { return m_context; }
 
-    void putTimer(std::unique_ptr<Timer> timer) { m_timerVector.append(WTFMove(timer)); }
-    void removeTimer(Timer* timer)
-    {
-        for (size_t i = 0; i < m_timerVector.size(); ++i) {
-            if (m_timerVector[i].get() == timer) {
-                m_timerVector.remove(i);
-                return;
-            }
-        }
-    }
+    void putTimer(Timer* timer) { m_timerVector.append(timer); }
     HVMLHiViewElement* getHiViewElement() { return m_hiviewElement.get(); }
 
     void setRenderExtra(void* extra) { m_renderExtra = extra; }
@@ -90,7 +80,7 @@ private:
     String m_serializedFont;
     WeakPtr<HVMLHiViewElement> m_hiviewElement;
 
-    void* m_renderExtra { nullptr };
+    void* m_renderExtra;
 };
 
 } // namespace WebCore

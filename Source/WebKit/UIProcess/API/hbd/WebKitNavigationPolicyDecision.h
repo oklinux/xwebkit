@@ -53,7 +53,7 @@
 #ifndef WebKitNavigationPolicyDecision_h
 #define WebKitNavigationPolicyDecision_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitNavigationAction.h>
 #include <webkit2/WebKitPolicyDecision.h>

@@ -47,7 +47,6 @@
  */ 
 
 #include "config.h"
-#include <cmath>
 #include "RenderThemeGadget.h"
 #include <cairo.h>
 
@@ -311,11 +310,11 @@ void RenderThemeScrollbarGadget::renderStepper(cairo_t* cr, const FloatRect& pai
     switch (stepper) {
     case Steppers::Backward:
     case Steppers::SecondaryBackward:
-        angle = orientation == HBD_ORIENTATION_VERTICAL ? 0 : 3 * (M_PI / 2);
+        angle = orientation == HBD_ORIENTATION_VERTICAL ? 0 : 3 * (G_PI / 2);
         break;
     case Steppers::Forward:
     case Steppers::SecondaryForward:
-        angle = orientation == HBD_ORIENTATION_VERTICAL ? M_PI / 2 : M_PI;
+        angle = orientation == HBD_ORIENTATION_VERTICAL ? G_PI / 2 : G_PI;
         break;
     }
 

@@ -242,17 +242,6 @@ void Path::addArcSlowCase(const FloatPoint& p, float r, float startAngle, float 
     cairo_t* cr = ensureCairoPath();
     float sweep = endAngle - startAngle;
     const float twoPI = 2 * piFloat;
-    if (!anticlockwise && startAngle == 0 && sweep >= twoPI - 0.002f) {
-        float cx = p.x();
-        float cy = p.y();
-        float k = 0.5522847498307936f * r;
-        cairo_move_to(cr, cx + r, cy);
-        cairo_curve_to(cr, cx + r, cy + k, cx + k, cy + r, cx, cy + r);
-        cairo_curve_to(cr, cx - k, cy + r, cx - r, cy + k, cx - r, cy);
-        cairo_curve_to(cr, cx - r, cy - k, cx - k, cy - r, cx, cy - r);
-        cairo_curve_to(cr, cx + k, cy - r, cx + r, cy - k, cx + r, cy);
-        return;
-    }
     if ((sweep <= -twoPI || sweep >= twoPI)
         && ((anticlockwise && (endAngle < startAngle)) || (!anticlockwise && (startAngle < endAngle)))) {
         if (anticlockwise)

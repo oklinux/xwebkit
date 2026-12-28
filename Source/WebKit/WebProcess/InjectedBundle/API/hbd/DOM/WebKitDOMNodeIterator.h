@@ -53,7 +53,7 @@
 #ifndef WebKitDOMNodeIterator_h
 #define WebKitDOMNodeIterator_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkitdom/WebKitDOMObject.h>
 #include <webkitdom/webkitdomdefines.h>
 

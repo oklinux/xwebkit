@@ -39,6 +39,7 @@ add_definitions(-DJSC_COMPILATION)
 
 # HBD: JavaScriptCore no longer uses GLib/GObject/GIO; do not link them.
 list(APPEND JavaScriptCore_SYSTEM_INCLUDE_DIRECTORIES
+    ${GLIB_INCLUDE_DIRS}
 )
 
 if (ENABLE_INTROSPECTION)

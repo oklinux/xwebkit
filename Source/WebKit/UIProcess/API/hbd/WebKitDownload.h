@@ -53,7 +53,7 @@
 #ifndef WebKitDownload_h
 #define WebKitDownload_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitForwardDeclarations.h>
 #include <webkit2/WebKitURIRequest.h>

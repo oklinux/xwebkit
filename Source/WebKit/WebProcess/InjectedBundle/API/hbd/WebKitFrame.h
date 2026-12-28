@@ -54,7 +54,7 @@
 #define WebKitFrame_h
 
 #include <JavaScriptCore/JSBase.h>
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <jsc/jsc.h>
 #include <webkit2/WebKitDefines.h>
 #include <webkit2/WebKitScriptWorld.h>

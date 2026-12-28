@@ -29,16 +29,14 @@
 #if USE(GLIB)
 
 #include <arpa/inet.h>
-#if !PLATFORM(HBD)
 #include <glib.h>
-#include <wtf/glib/GUniquePtr.h>
-#endif
 #include <wtf/URLParser.h>
+#include <wtf/glib/GUniquePtr.h>
 #include <wtf/text/CString.h>
 
 namespace WTF {
 
-#if HAVE(GURI) && !PLATFORM(HBD)
+#if HAVE(GURI)
 URL::URL(GUri* uri)
 {
     if (!uri) {

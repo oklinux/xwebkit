@@ -23,7 +23,7 @@
 #ifndef WebKitWebsiteDataAccessPermissionRequest_h
 #define WebKitWebsiteDataAccessPermissionRequest_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkit2/WebKitDefines.h>
 
 G_BEGIN_DECLS

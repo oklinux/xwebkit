@@ -34,45 +34,26 @@
 #include <wtf/MainThread.h>
 #include <wtf/RefCounted.h>
 #include <wtf/RunLoop.h>
-#include <wtf/Threading.h>
-#include <mutex>
 
 namespace WebKit {
 
 #if !PLATFORM(COCOA)
 
-static void initializeWebKit2Once(bool needsJavaScriptCore)
-{
-    static std::once_flag onceFlag;
-    std::call_once(onceFlag, [needsJavaScriptCore] {
-        if (needsJavaScriptCore)
-            JSC::initialize();
-        else
-            WTF::initialize();
-        WTF::initializeMainThread();
-        AtomString::init();
-
-        WTF::RefCountedBase::enableThreadingChecksGlobally();
-
-#if !LOG_DISABLED || !RELEASE_LOG_DISABLED
-        WTF::logChannels().initializeLogChannelsIfNecessary();
-        WebCore::logChannels().initializeLogChannelsIfNecessary();
-        WebKit::logChannels().initializeLogChannelsIfNecessary();
-#endif // !LOG_DISABLED || !RELEASE_LOG_DISABLED
-
-        if (needsJavaScriptCore)
-            WebCore::populateJITOperations();
-    });
-}
-
 void InitializeWebKit2()
 {
-    initializeWebKit2Once(false);
-}
+    JSC::initialize();
+    WTF::initializeMainThread();
+    AtomString::init();
 
-void InitializeWebKit2WithJavaScriptCore()
-{
-    initializeWebKit2Once(true);
+    WTF::RefCountedBase::enableThreadingChecksGlobally();
+
+#if !LOG_DISABLED || !RELEASE_LOG_DISABLED
+    WTF::logChannels().initializeLogChannelsIfNecessary();
+    WebCore::logChannels().initializeLogChannelsIfNecessary();
+    WebKit::logChannels().initializeLogChannelsIfNecessary();
+#endif // !LOG_DISABLED || !RELEASE_LOG_DISABLED
+
+    WebCore::populateJITOperations();
 }
 
 #endif // !PLATFORM(COCOA)

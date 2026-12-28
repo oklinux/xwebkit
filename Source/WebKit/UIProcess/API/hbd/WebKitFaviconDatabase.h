@@ -54,8 +54,8 @@
 #define WebKitFaviconDatabase_h
 
 #include <cairo.h>
-#include <webkit2/WebKitDefines.h>
-#include <webkit2/WebKitDefines.h>
+#include <gio/gio.h>
+#include <glib-object.h>
 #include <webkit2/WebKitDefines.h>
 
 G_BEGIN_DECLS

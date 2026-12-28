@@ -53,7 +53,7 @@
 #ifndef WebKitDOMHTMLCanvasElement_h
 #define WebKitDOMHTMLCanvasElement_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <webkitdom/WebKitDOMHTMLElement.h>
 #include <webkitdom/webkitdomdefines.h>
 

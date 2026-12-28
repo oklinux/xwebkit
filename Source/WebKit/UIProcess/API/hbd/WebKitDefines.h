@@ -53,60 +53,7 @@
 #ifndef WebKitDefines_h
 #define WebKitDefines_h
 
-/* HBD: self-contained GObject/GLib API declarations; no GLib headers required. */
-#ifdef __cplusplus
-#define G_BEGIN_DECLS extern "C" {
-#define G_END_DECLS }
-#else
-#define G_BEGIN_DECLS
-#define G_END_DECLS
-#endif
-typedef char gchar;
-typedef int gint;
-typedef unsigned int guint;
-typedef int gboolean;
-typedef void* gpointer;
-typedef unsigned long GType;
-typedef unsigned int GQuark;
-typedef long long GTimeSpan;
-typedef void (*GDestroyNotify)(gpointer);
-typedef void (*GCallback)(void);
-typedef struct _GAsyncResult GAsyncResult;
-typedef struct _GError GError;
-typedef struct _GCancellable GCancellable;
-typedef struct _GList GList;
-typedef struct _GVariant GVariant;
-typedef struct _GBytes GBytes;
-typedef struct _GClosure GClosure;
-typedef struct _GHashTable GHashTable;
-typedef struct _GParamSpec GParamSpec;
-typedef struct _GTypeInterface GTypeInterface;
-typedef struct _GDateTime GDateTime;
-typedef struct _GFile GFile;
-typedef struct _GAction GAction;
-typedef struct _GUnixFDList GUnixFDList;
-typedef struct _GTlsCertificate GTlsCertificate;
-typedef struct _GInputStream GInputStream;
-typedef struct _GObject { gpointer _hbd_reserved; } GObject;
-typedef struct _GObjectClass { gpointer _hbd_reserved; } GObjectClass;
-typedef struct _GInitiallyUnowned { GObject parent; } GInitiallyUnowned;
-typedef struct _GInitiallyUnownedClass { GObjectClass parent_class; } GInitiallyUnownedClass;
-typedef void (*GAsyncReadyCallback)(GObject*, GAsyncResult*, gpointer);
-#ifndef TRUE
-#define TRUE 1
-#define FALSE 0
-#endif
-#define G_TYPE_CHECK_INSTANCE_CAST(obj, type, ctype) ((ctype*)(obj))
-#define G_TYPE_CHECK_INSTANCE_TYPE(obj, type) ((obj) != nullptr)
-#define G_TYPE_CHECK_CLASS_CAST(klass, type, ctype) ((ctype*)(klass))
-#define G_TYPE_CHECK_CLASS_TYPE(klass, type) ((klass) != nullptr)
-#define G_TYPE_INSTANCE_GET_CLASS(obj, type, ctype) ((ctype*)nullptr)
-#define G_TYPE_INSTANCE_GET_INTERFACE(obj, type, ctype) ((ctype*)nullptr)
-#define G_DEFINE_AUTOPTR_CLEANUP_FUNC(Type, func) typedef Type* Type##_autoptr
-#define G_DEPRECATED
-#define G_DEPRECATED_FOR(f)
-#define G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-#define G_GNUC_END_IGNORE_DEPRECATIONS
+#include <glib.h>
 
 #ifdef G_OS_WIN32
 #    ifdef BUILDING_WEBKIT

@@ -974,7 +974,6 @@ void CanvasRenderingContext2DBase::setFillColor(float r, float g, float b, float
 void CanvasRenderingContext2DBase::beginPath()
 {
     m_path.clear();
-    m_singleCircle = false;
 }
 
 static bool validateRectForCanvas(double& x, double& y, double& width, double& height)
@@ -1258,17 +1257,6 @@ void CanvasRenderingContext2DBase::fillInternal(const Path& path, CanvasFillRule
     auto savedFillRule = c->fillRule();
     c->setFillRule(toWindRule(windingRule));
 
-#if PLATFORM(HBD)
-    if (&path == &m_path && m_singleCircle && state().clipIsDefault && state().globalComposite == CompositeOperator::SourceOver && state().globalBlend == BlendMode::Normal
-        && fillSolidCircleFast(*c, m_singleCircleCenter, m_singleCircleRadius)) {
-        if (isEntireBackingStoreDirty())
-            didDraw(std::nullopt);
-        else
-            didDraw(path.fastBoundingRect());
-        c->setFillRule(savedFillRule);
-        return;
-    }
-#endif
 
     bool repaintEntireCanvas = false;
     if (isFullCanvasCompositeMode(state().globalComposite)) {

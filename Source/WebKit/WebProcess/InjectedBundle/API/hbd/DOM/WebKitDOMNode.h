@@ -53,7 +53,7 @@
 #ifndef WebKitDOMNode_h
 #define WebKitDOMNode_h
 
-#include <webkit2/WebKitDefines.h>
+#include <glib-object.h>
 #include <jsc/jsc.h>
 #include <webkitdom/WebKitDOMObject.h>
 #include <webkitdom/webkitdomdefines.h>
