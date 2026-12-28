@@ -1049,10 +1049,17 @@ struct MaskPixel {
     uint8_t alpha;
 };
 
+struct MaskSpan {
+    int16_t dy;
+    int16_t dxStart;
+    int16_t dxEnd;
+};
+
 struct CircleMask {
     int half;
     int dim;
-    std::vector<MaskPixel> pixels;
+    std::vector<MaskSpan> opaqueSpans;
+    std::vector<MaskPixel> edgePixels;
 };
 
 const CircleMask* circleMaskForKey(int key)
@@ -1076,6 +1083,8 @@ const CircleMask* circleMaskForKey(int key)
     constexpr int samples = 8;
     float r2 = r * r;
     for (int y = -mask->half; y <= mask->half; ++y) {
+        bool inSpan = false;
+        int spanStart = 0;
         for (int x = -mask->half; x <= mask->half; ++x) {
             int covered = 0;
             for (int sy = 0; sy < samples; ++sy) {
@@ -1086,11 +1095,29 @@ const CircleMask* circleMaskForKey(int key)
                         ++covered;
                 }
             }
-            if (covered) {
-                uint8_t alpha = static_cast<uint8_t>((covered * 255 + samples * samples / 2) / (samples * samples));
-                mask->pixels.push_back({ static_cast<int16_t>(x), static_cast<int16_t>(y), alpha });
+            if (!covered) {
+                if (inSpan) {
+                    mask->opaqueSpans.push_back({ static_cast<int16_t>(y), static_cast<int16_t>(spanStart), static_cast<int16_t>(x) });
+                    inSpan = false;
+                }
+                continue;
             }
+            uint8_t alpha = static_cast<uint8_t>((covered * 255 + samples * samples / 2) / (samples * samples));
+            if (alpha == 255) {
+                if (!inSpan) {
+                    spanStart = x;
+                    inSpan = true;
+                }
+                continue;
+            }
+            if (inSpan) {
+                mask->opaqueSpans.push_back({ static_cast<int16_t>(y), static_cast<int16_t>(spanStart), static_cast<int16_t>(x) });
+                inSpan = false;
+            }
+            mask->edgePixels.push_back({ static_cast<int16_t>(x), static_cast<int16_t>(y), alpha });
         }
+        if (inSpan)
+            mask->opaqueSpans.push_back({ static_cast<int16_t>(y), static_cast<int16_t>(spanStart), static_cast<int16_t>(mask->half + 1) });
     }
     const CircleMask* result = mask.get();
     cache.emplace(key, WTFMove(mask));
@@ -1170,32 +1197,40 @@ bool fillSolidCircleFast(GraphicsContext& context, FloatPoint center, float radi
     bool fullyInside = cx - mask->half >= 0 && cx + mask->half < surfaceWidth && cy - mask->half >= 0 && cy + mask->half < surfaceHeight;
     if (fullyInside) {
         unsigned char* center = base + static_cast<size_t>(cy) * stride + static_cast<size_t>(cx) * 4;
+        for (const MaskSpan& span : mask->opaqueSpans) {
+            uint32_t* dst = reinterpret_cast<uint32_t*>(center + static_cast<ptrdiff_t>(span.dy) * stride) + span.dxStart;
+            int count = span.dxEnd - span.dxStart;
+            for (int i = 0; i < count; ++i)
+                dst[i] = solidPixel;
+        }
         unsigned char* row = nullptr;
         int lastDy = 1000000;
-        for (const MaskPixel& pixel : mask->pixels) {
+        for (const MaskPixel& pixel : mask->edgePixels) {
             if (pixel.dy != lastDy) {
                 lastDy = pixel.dy;
                 row = center + static_cast<ptrdiff_t>(pixel.dy) * stride;
             }
-            unsigned char* dstPtr = row + static_cast<ptrdiff_t>(pixel.dx) * 4;
-            if (pixel.alpha == 255) {
-                memcpy(dstPtr, &solidPixel, 4);
-                continue;
-            }
-            blendCirclePixel(dstPtr, sr, sg, sb, pixel.alpha);
+            blendCirclePixel(row + static_cast<ptrdiff_t>(pixel.dx) * 4, sr, sg, sb, pixel.alpha);
         }
     } else {
-        for (const MaskPixel& pixel : mask->pixels) {
+        for (const MaskSpan& span : mask->opaqueSpans) {
+            int py = cy + span.dy;
+            if (py < 0 || py >= surfaceHeight)
+                continue;
+            int x0 = std::max(0, cx + span.dxStart);
+            int x1 = std::min(surfaceWidth, cx + span.dxEnd);
+            if (x0 >= x1)
+                continue;
+            uint32_t* dst = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(py) * stride) + x0;
+            for (int px = x0; px < x1; ++px)
+                *dst++ = solidPixel;
+        }
+        for (const MaskPixel& pixel : mask->edgePixels) {
             int px = cx + pixel.dx;
             int py = cy + pixel.dy;
             if (px < 0 || px >= surfaceWidth || py < 0 || py >= surfaceHeight)
                 continue;
-            unsigned char* dstPtr = base + static_cast<size_t>(py) * stride + static_cast<size_t>(px) * 4;
-            if (pixel.alpha == 255) {
-                memcpy(dstPtr, &solidPixel, 4);
-                continue;
-            }
-            blendCirclePixel(dstPtr, sr, sg, sb, pixel.alpha);
+            blendCirclePixel(base + static_cast<size_t>(py) * stride + static_cast<size_t>(px) * 4, sr, sg, sb, pixel.alpha);
         }
     }
     cairo_surface_mark_dirty_rectangle(surface, cx - mask->half, cy - mask->half, mask->dim, mask->dim);
