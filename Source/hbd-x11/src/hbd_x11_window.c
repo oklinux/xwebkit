@@ -365,6 +365,7 @@ void mg_clear_window_visible(struct MgWindow *w, const RECT *area, gal_pixel col
     int n;
     if (!w || !w->backbuf || !area)
         return;
+    w->opaque_hint_valid = 0;
     n = mg_window_visible_rects(w, area, rects, 128);
     uint32_t c = (uint32_t)color;
     for (int i = 0; i < n; i++) {
@@ -453,6 +454,7 @@ static void clear_rect(struct MgWindow *w, const RECT *r, gal_pixel color)
     int y;
     uint32_t c = (uint32_t)color;
     int x0 = r->left, y0 = r->top, x1 = r->right, y1 = r->bottom;
+    w->opaque_hint_valid = 0;
     if (!w->backbuf)
         return;
     if (x0 < 0) x0 = 0;

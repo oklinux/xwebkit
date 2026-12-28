@@ -256,6 +256,12 @@ static int mg_rect_is_opaque(const uint32_t *base, int stride, int rx, int ry, i
 #endif
 }
 
+static int mg_rect_contains(const RECT *outer, const RECT *inner)
+{
+    return inner->left >= outer->left && inner->top >= outer->top &&
+           inner->right <= outer->right && inner->bottom <= outer->bottom;
+}
+
 static void mg_blit_rect(struct MgWindow *w, const RECT *rc, Display *dpy, Visual *vis, int depth, int fast_format)
 {
     int rx = rc->left, ry = rc->top;
@@ -265,7 +271,8 @@ static void mg_blit_rect(struct MgWindow *w, const RECT *rc, Display *dpy, Visua
         return;
     n = (size_t)rw * (size_t)rh;
     if (fast_format) {
-        if (mg_rect_is_opaque(w->backbuf, w->w, rx, ry, rw, rh)) {
+        int opaque = w->opaque_hint_valid && mg_rect_contains(&w->opaque_hint_rect, rc);
+        if (opaque || mg_rect_is_opaque(w->backbuf, w->w, rx, ry, rw, rh)) {
             if (w->backbuf_is_shm && w->shm_img && w->shm_attached) {
                 g_shm_put_image(dpy, w->xwin, DefaultGC(dpy, DefaultScreen(dpy)), w->shm_img,
                                 rx, ry, rx, ry, (unsigned)rw, (unsigned)rh, False);
@@ -337,6 +344,7 @@ void mg_blit_window_rect(struct MgWindow *w, const RECT *area)
     nrect = mg_window_visible_rects(w, area, rects, 128);
     for (int i = 0; i < nrect; i++)
         mg_blit_rect(w, &rects[i], dpy, vis, depth, fast_format);
+    w->opaque_hint_valid = 0;
     if (w->backbuf_is_shm && w->shm_img && w->shm_attached)
         XSync(dpy, False);
 }
@@ -383,6 +391,7 @@ uint32_t *HBDX11GetWindowBackBuffer(HWND hWnd, int *width, int *height, int *str
     struct MgWindow *w = mg_find_window(hWnd);
     if (!w)
         return NULL;
+    w->opaque_hint_valid = 0;
     mg_ensure_backbuf(w);
     if (!w->backbuf || w->w <= 0 || w->h <= 0)
         return NULL;
@@ -393,6 +402,22 @@ uint32_t *HBDX11GetWindowBackBuffer(HWND hWnd, int *width, int *height, int *str
     if (stride)
         *stride = w->w;
     return w->backbuf;
+}
+
+void HBDX11SetWindowBackBufferOpaqueRect(HWND hWnd, int x, int y, int w, int h)
+{
+    struct MgWindow *win = mg_find_window(hWnd);
+    if (!win)
+        return;
+    if (w <= 0 || h <= 0) {
+        win->opaque_hint_valid = 0;
+        return;
+    }
+    win->opaque_hint_rect.left = x;
+    win->opaque_hint_rect.top = y;
+    win->opaque_hint_rect.right = x + w;
+    win->opaque_hint_rect.bottom = y + h;
+    win->opaque_hint_valid = 1;
 }
 
 HDC BeginPaint(HWND hWnd)

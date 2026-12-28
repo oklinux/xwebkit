@@ -97,6 +97,8 @@ typedef struct MgWindow {
     XShmSegmentInfo shm_info;
     int shm_attached;
     int paint_flushed;
+    int opaque_hint_valid;
+    RECT opaque_hint_rect;
     struct MgDC *paint_dc;
     MgTimer *timers;
     int n_timers;

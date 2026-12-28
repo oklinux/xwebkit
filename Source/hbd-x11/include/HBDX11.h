@@ -646,6 +646,9 @@ HDC BeginPaint(HWND hWnd);
 void EndPaint(HWND hWnd, HDC hdc);
 /* Return the window's ARGB32 back buffer (BGRA in memory) so callers can render into it directly. */
 uint32_t *HBDX11GetWindowBackBuffer(HWND hWnd, int *width, int *height, int *stride);
+/* Tell HBDX11 that a rectangle in the back buffer contains only opaque pixels.
+   The hint is consumed by the next blit and is cleared by any other drawing. */
+void HBDX11SetWindowBackBufferOpaqueRect(HWND hWnd, int x, int y, int w, int h);
 HDC GetDC(HWND hWnd);
 void ReleaseDC(HWND hWnd, HDC hdc);
 HDC CreateMemDCFromMyBitmap(const MYBITMAP *bmp, const void *palette);
