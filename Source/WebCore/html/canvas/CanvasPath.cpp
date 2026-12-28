@@ -180,9 +180,19 @@ ExceptionOr<void> CanvasPath::arc(float x, float y, float radius, float startAng
     }
 
     bool wasEmpty = m_path.isEmpty();
-    m_path.addArc(FloatPoint(x, y), radius, startAngle, endAngle, anticlockwise);
     float sweep = endAngle - startAngle;
-    if (wasEmpty && fabsf(sweep) >= 2 * piFloat - 0.002f) {
+    bool fullCircle = wasEmpty && fabsf(sweep) >= 2 * piFloat - 0.002f;
+    if (fullCircle && startAngle == 0 && !anticlockwise) {
+        float cx = x, cy = y, r = radius;
+        float k = 0.5522847498307936f * r;
+        m_path.moveTo(FloatPoint(cx + r, cy));
+        m_path.addBezierCurveTo(FloatPoint(cx + r, cy + k), FloatPoint(cx + k, cy + r), FloatPoint(cx, cy + r));
+        m_path.addBezierCurveTo(FloatPoint(cx - k, cy + r), FloatPoint(cx - r, cy + k), FloatPoint(cx - r, cy));
+        m_path.addBezierCurveTo(FloatPoint(cx - r, cy - k), FloatPoint(cx - k, cy - r), FloatPoint(cx, cy - r));
+        m_path.addBezierCurveTo(FloatPoint(cx + k, cy - r), FloatPoint(cx + r, cy - k), FloatPoint(cx + r, cy));
+    } else
+        m_path.addArc(FloatPoint(x, y), radius, startAngle, endAngle, anticlockwise);
+    if (fullCircle) {
         m_singleCircle = true;
         m_singleCircleCenter = FloatPoint(x, y);
         m_singleCircleRadius = radius;

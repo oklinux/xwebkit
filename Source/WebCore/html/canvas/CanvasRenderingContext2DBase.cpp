@@ -1142,32 +1142,66 @@ bool fillSolidCircleFast(GraphicsContext& context, FloatPoint center, float radi
     unsigned sr = srgba->red, sg = srgba->green, sb = srgba->blue;
     uint32_t solidPixel = 0xff000000u | (sr << 16) | (sg << 8) | sb;
     cairo_surface_flush(surface);
-    for (const MaskPixel& pixel : mask->pixels) {
-        int px = cx + pixel.dx;
-        int py = cy + pixel.dy;
-        if (px < 0 || px >= surfaceWidth || py < 0 || py >= surfaceHeight)
-            continue;
-        unsigned char* dstPtr = base + static_cast<size_t>(py) * stride + static_cast<size_t>(px) * 4;
-        if (pixel.alpha == 255) {
-            memcpy(dstPtr, &solidPixel, 4);
-            continue;
+    bool fullyInside = cx - mask->half >= 0 && cx + mask->half < surfaceWidth && cy - mask->half >= 0 && cy + mask->half < surfaceHeight;
+    if (fullyInside) {
+        unsigned char* center = base + static_cast<size_t>(cy) * stride + static_cast<size_t>(cx) * 4;
+        unsigned char* row = nullptr;
+        int lastDy = 1000000;
+        for (const MaskPixel& pixel : mask->pixels) {
+            if (pixel.dy != lastDy) {
+                lastDy = pixel.dy;
+                row = center + static_cast<ptrdiff_t>(pixel.dy) * stride;
+            }
+            unsigned char* dstPtr = row + static_cast<ptrdiff_t>(pixel.dx) * 4;
+            if (pixel.alpha == 255) {
+                memcpy(dstPtr, &solidPixel, 4);
+                continue;
+            }
+            unsigned a = pixel.alpha;
+            uint32_t dst;
+            memcpy(&dst, dstPtr, 4);
+            unsigned inv = 255 - a;
+            unsigned da = (dst >> 24) & 255;
+            unsigned dr = (dst >> 16) & 255;
+            unsigned dg = (dst >> 8) & 255;
+            unsigned db = dst & 255;
+            unsigned nr = (sr * a + dr * inv + 127) / 255;
+            unsigned ng = (sg * a + dg * inv + 127) / 255;
+            unsigned nb = (sb * a + db * inv + 127) / 255;
+            unsigned na = a + (da * inv + 127) / 255;
+            if (na > 255)
+                na = 255;
+            uint32_t out = (na << 24) | (nr << 16) | (ng << 8) | nb;
+            memcpy(dstPtr, &out, 4);
         }
-        unsigned a = pixel.alpha;
-        uint32_t dst;
-        memcpy(&dst, dstPtr, 4);
-        unsigned inv = 255 - a;
-        unsigned da = (dst >> 24) & 255;
-        unsigned dr = (dst >> 16) & 255;
-        unsigned dg = (dst >> 8) & 255;
-        unsigned db = dst & 255;
-        unsigned nr = (sr * a + dr * inv + 127) / 255;
-        unsigned ng = (sg * a + dg * inv + 127) / 255;
-        unsigned nb = (sb * a + db * inv + 127) / 255;
-        unsigned na = a + (da * inv + 127) / 255;
-        if (na > 255)
-            na = 255;
-        uint32_t out = (na << 24) | (nr << 16) | (ng << 8) | nb;
-        memcpy(dstPtr, &out, 4);
+    } else {
+        for (const MaskPixel& pixel : mask->pixels) {
+            int px = cx + pixel.dx;
+            int py = cy + pixel.dy;
+            if (px < 0 || px >= surfaceWidth || py < 0 || py >= surfaceHeight)
+                continue;
+            unsigned char* dstPtr = base + static_cast<size_t>(py) * stride + static_cast<size_t>(px) * 4;
+            if (pixel.alpha == 255) {
+                memcpy(dstPtr, &solidPixel, 4);
+                continue;
+            }
+            unsigned a = pixel.alpha;
+            uint32_t dst;
+            memcpy(&dst, dstPtr, 4);
+            unsigned inv = 255 - a;
+            unsigned da = (dst >> 24) & 255;
+            unsigned dr = (dst >> 16) & 255;
+            unsigned dg = (dst >> 8) & 255;
+            unsigned db = dst & 255;
+            unsigned nr = (sr * a + dr * inv + 127) / 255;
+            unsigned ng = (sg * a + dg * inv + 127) / 255;
+            unsigned nb = (sb * a + db * inv + 127) / 255;
+            unsigned na = a + (da * inv + 127) / 255;
+            if (na > 255)
+                na = 255;
+            uint32_t out = (na << 24) | (nr << 16) | (ng << 8) | nb;
+            memcpy(dstPtr, &out, 4);
+        }
     }
     cairo_surface_mark_dirty_rectangle(surface, cx - mask->half, cy - mask->half, mask->dim, mask->dim);
     return true;
