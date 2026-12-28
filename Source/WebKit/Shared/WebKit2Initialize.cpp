@@ -28,32 +28,64 @@
 
 #include "LogInitialization.h"
 #include <JavaScriptCore/InitializeThreading.h>
+#include <JavaScriptCore/Options.h>
 #include <WebCore/LogInitialization.h>
 #include <WebCore/WebCoreJITOperations.h>
 #include <wtf/LogInitialization.h>
 #include <wtf/MainThread.h>
 #include <wtf/RefCounted.h>
 #include <wtf/RunLoop.h>
+#include <wtf/Threading.h>
+#include <mutex>
 
 namespace WebKit {
 
 #if !PLATFORM(COCOA)
 
-void InitializeWebKit2()
+static void initializeWebKit2Once(bool needsJavaScriptCore)
 {
-    JSC::initialize();
-    WTF::initializeMainThread();
-    AtomString::init();
+    static std::once_flag onceFlag;
+    std::call_once(onceFlag, [needsJavaScriptCore] {
+        if (needsJavaScriptCore)
+            JSC::initialize();
+#if PLATFORM(HBD)
+        if (needsJavaScriptCore) {
+            // HBD_LOW_MEMORY_HEAP_GROWTH: keep JSC heaps compact under HBD memory limits.
+            // Explicit JSC_* environment overrides keep precedence.
+            if (!getenv("JSC_smallHeapGrowthFactor"))
+                JSC::Options::smallHeapGrowthFactor() = 1.1;
+            if (!getenv("JSC_mediumHeapGrowthFactor"))
+                JSC::Options::mediumHeapGrowthFactor() = 1.1;
+            if (!getenv("JSC_largeHeapGrowthFactor"))
+                JSC::Options::largeHeapGrowthFactor() = 1.05;
+        }
+#endif
+        else
+            WTF::initialize();
+        WTF::initializeMainThread();
+        AtomString::init();
 
-    WTF::RefCountedBase::enableThreadingChecksGlobally();
+        WTF::RefCountedBase::enableThreadingChecksGlobally();
 
 #if !LOG_DISABLED || !RELEASE_LOG_DISABLED
-    WTF::logChannels().initializeLogChannelsIfNecessary();
-    WebCore::logChannels().initializeLogChannelsIfNecessary();
-    WebKit::logChannels().initializeLogChannelsIfNecessary();
+        WTF::logChannels().initializeLogChannelsIfNecessary();
+        WebCore::logChannels().initializeLogChannelsIfNecessary();
+        WebKit::logChannels().initializeLogChannelsIfNecessary();
 #endif // !LOG_DISABLED || !RELEASE_LOG_DISABLED
 
-    WebCore::populateJITOperations();
+        if (needsJavaScriptCore)
+            WebCore::populateJITOperations();
+    });
+}
+
+void InitializeWebKit2()
+{
+    initializeWebKit2Once(false);
+}
+
+void InitializeWebKit2WithJavaScriptCore()
+{
+    initializeWebKit2Once(true);
 }
 
 #endif // !PLATFORM(COCOA)

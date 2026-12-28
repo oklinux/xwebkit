@@ -33,6 +33,7 @@
 #include <wtf/Logging.h>
 #include <wtf/MainThread.h>
 #include <wtf/MemoryFootprint.h>
+#include <wtf/RunLoop.h>
 #include <wtf/text/WTFString.h>
 
 #if OS(LINUX)
@@ -84,6 +85,14 @@ void MemoryPressureHandler::install()
         return;
 
     m_installed = true;
+#if OS(LINUX) && PLATFORM(HBD)
+    // Reclaim caches, JIT code, and unused heap pages once after process startup.
+    RunLoop::main().dispatchAfter(Seconds { 10 }, [this] {
+        if (!m_installed)
+            return;
+        releaseMemory(Critical::Yes, Synchronous::No);
+    });
+#endif
 }
 
 void MemoryPressureHandler::uninstall()
