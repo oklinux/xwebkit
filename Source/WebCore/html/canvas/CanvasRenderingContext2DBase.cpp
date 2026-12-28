@@ -1055,13 +1055,19 @@ struct CircleMask {
     std::vector<MaskPixel> pixels;
 };
 
-const CircleMask* circleMaskForRadius(float radius)
+const CircleMask* circleMaskForKey(int key)
 {
     static std::unordered_map<int, std::unique_ptr<CircleMask>> cache;
-    int key = static_cast<int>(std::lround(radius * 16.0));
+    static thread_local int lastKey = -1;
+    static thread_local const CircleMask* lastMask = nullptr;
+    if (key == lastKey)
+        return lastMask;
     auto it = cache.find(key);
-    if (it != cache.end())
-        return it->second.get();
+    if (it != cache.end()) {
+        lastKey = key;
+        lastMask = it->second.get();
+        return lastMask;
+    }
 
     float r = key / 16.0f;
     auto mask = std::make_unique<CircleMask>();
@@ -1088,7 +1094,28 @@ const CircleMask* circleMaskForRadius(float radius)
     }
     const CircleMask* result = mask.get();
     cache.emplace(key, WTFMove(mask));
+    lastKey = key;
+    lastMask = result;
     return result;
+}
+
+inline void blendCirclePixel(unsigned char* dstPtr, unsigned sr, unsigned sg, unsigned sb, unsigned a)
+{
+    uint32_t dst;
+    memcpy(&dst, dstPtr, 4);
+    unsigned inv = 255 - a;
+    unsigned da = (dst >> 24) & 255;
+    unsigned dr = (dst >> 16) & 255;
+    unsigned dg = (dst >> 8) & 255;
+    unsigned db = dst & 255;
+    unsigned nr = (sr * a + dr * inv + 127) / 255;
+    unsigned ng = (sg * a + dg * inv + 127) / 255;
+    unsigned nb = (sb * a + db * inv + 127) / 255;
+    unsigned na = a + (da * inv + 127) / 255;
+    if (na > 255)
+        na = 255;
+    uint32_t out = (na << 24) | (nr << 16) | (ng << 8) | nb;
+    memcpy(dstPtr, &out, 4);
 }
 
 bool fillSolidCircleFast(GraphicsContext& context, FloatPoint center, float radius)
@@ -1098,6 +1125,7 @@ bool fillSolidCircleFast(GraphicsContext& context, FloatPoint center, float radi
     float scaledRadius = radius * 16.0f;
     if (std::fabs(scaledRadius - std::round(scaledRadius)) > 0.01f)
         return false;
+    int radiusKey = static_cast<int>(std::lround(scaledRadius));
     if (context.alpha() != 1.0f || context.compositeOperation() != CompositeOperator::SourceOver)
         return false;
     if (context.hasShadow() || context.fillGradient() || context.fillPattern())
@@ -1133,7 +1161,7 @@ bool fillSolidCircleFast(GraphicsContext& context, FloatPoint center, float radi
     cairo_clip_extents(cr, &clipX1, &clipY1, &clipX2, &clipY2);
     if (clipX1 > 0 || clipY1 > 0 || clipX2 < surfaceWidth || clipY2 < surfaceHeight)
         return false;
-    const CircleMask* mask = circleMaskForRadius(radius);
+    const CircleMask* mask = circleMaskForKey(radiusKey);
     if (!mask)
         return false;
     unsigned sr = srgba->red, sg = srgba->green, sb = srgba->blue;
@@ -1154,22 +1182,7 @@ bool fillSolidCircleFast(GraphicsContext& context, FloatPoint center, float radi
                 memcpy(dstPtr, &solidPixel, 4);
                 continue;
             }
-            unsigned a = pixel.alpha;
-            uint32_t dst;
-            memcpy(&dst, dstPtr, 4);
-            unsigned inv = 255 - a;
-            unsigned da = (dst >> 24) & 255;
-            unsigned dr = (dst >> 16) & 255;
-            unsigned dg = (dst >> 8) & 255;
-            unsigned db = dst & 255;
-            unsigned nr = (sr * a + dr * inv + 127) / 255;
-            unsigned ng = (sg * a + dg * inv + 127) / 255;
-            unsigned nb = (sb * a + db * inv + 127) / 255;
-            unsigned na = a + (da * inv + 127) / 255;
-            if (na > 255)
-                na = 255;
-            uint32_t out = (na << 24) | (nr << 16) | (ng << 8) | nb;
-            memcpy(dstPtr, &out, 4);
+            blendCirclePixel(dstPtr, sr, sg, sb, pixel.alpha);
         }
     } else {
         for (const MaskPixel& pixel : mask->pixels) {
@@ -1182,22 +1195,7 @@ bool fillSolidCircleFast(GraphicsContext& context, FloatPoint center, float radi
                 memcpy(dstPtr, &solidPixel, 4);
                 continue;
             }
-            unsigned a = pixel.alpha;
-            uint32_t dst;
-            memcpy(&dst, dstPtr, 4);
-            unsigned inv = 255 - a;
-            unsigned da = (dst >> 24) & 255;
-            unsigned dr = (dst >> 16) & 255;
-            unsigned dg = (dst >> 8) & 255;
-            unsigned db = dst & 255;
-            unsigned nr = (sr * a + dr * inv + 127) / 255;
-            unsigned ng = (sg * a + dg * inv + 127) / 255;
-            unsigned nb = (sb * a + db * inv + 127) / 255;
-            unsigned na = a + (da * inv + 127) / 255;
-            if (na > 255)
-                na = 255;
-            uint32_t out = (na << 24) | (nr << 16) | (ng << 8) | nb;
-            memcpy(dstPtr, &out, 4);
+            blendCirclePixel(dstPtr, sr, sg, sb, pixel.alpha);
         }
     }
     cairo_surface_mark_dirty_rectangle(surface, cx - mask->half, cy - mask->half, mask->dim, mask->dim);

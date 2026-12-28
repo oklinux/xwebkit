@@ -195,9 +195,9 @@ static bool haveAVX2()
 }
 #endif
 
+#if PLATFORM(HBD) && (defined(__x86_64__) || defined(__i386__))
 static bool fillRectOpaqueDirect(cairo_t* cr, const FloatRect& rect, const Color& color)
 {
-#if PLATFORM(HBD) && (defined(__x86_64__) || defined(__i386__))
     if (cairo_get_operator(cr) != CAIRO_OPERATOR_OVER || !color.isOpaque())
         return false;
     auto srgba = color.tryGetAsSRGBABytes();
@@ -251,13 +251,13 @@ static bool fillRectOpaqueDirect(cairo_t* cr, const FloatRect& rect, const Color
     fillOpaqueRectAVX2(base, stride, x0, y0, x1 - x0, y1 - y0, pixel);
     cairo_surface_mark_dirty_rectangle(surface, x0, y0, x1 - x0, y1 - y0);
     return true;
-#else
-    UNUSED_PARAM(cr);
-    UNUSED_PARAM(rect);
-    UNUSED_PARAM(color);
-    return false;
-#endif
 }
+#else
+static bool fillRectOpaqueDirect(cairo_t*, const FloatRect&, const Color&)
+{
+    return false;
+}
+#endif
 
 static inline void fillRectWithColor(cairo_t* cr, const FloatRect& rect, const Color& color)
 {
