@@ -77,6 +77,15 @@
 #include <wtf/text/StringBuilder.h>
 #include <wtf/text/TextStream.h>
 
+#if PLATFORM(HBD)
+#include "GraphicsContextCairo.h"
+#include <cairo.h>
+#include <cmath>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+#endif
+
 namespace WebCore {
 
 using namespace HTMLNames;
@@ -964,6 +973,7 @@ void CanvasRenderingContext2DBase::setFillColor(float r, float g, float b, float
 void CanvasRenderingContext2DBase::beginPath()
 {
     m_path.clear();
+    m_singleCircle = false;
 }
 
 static bool validateRectForCanvas(double& x, double& y, double& width, double& height)
@@ -1030,6 +1040,141 @@ void CanvasRenderingContext2DBase::clip(Path2D& path, CanvasFillRule windingRule
     clipInternal(path.path(), windingRule);
 }
 
+#if PLATFORM(HBD)
+namespace {
+struct MaskPixel {
+    int16_t dx;
+    int16_t dy;
+    uint8_t alpha;
+};
+
+struct CircleMask {
+    int half;
+    int dim;
+    std::vector<MaskPixel> pixels;
+};
+
+const CircleMask* circleMaskForRadius(float radius)
+{
+    static std::unordered_map<int, std::unique_ptr<CircleMask>> cache;
+    int key = static_cast<int>(std::lround(radius * 16.0));
+    auto it = cache.find(key);
+    if (it != cache.end())
+        return it->second.get();
+
+    float r = key / 16.0f;
+    auto mask = std::make_unique<CircleMask>();
+    mask->half = static_cast<int>(std::ceil(r));
+    mask->dim = mask->half * 2 + 1;
+    constexpr int samples = 8;
+    float r2 = r * r;
+    for (int y = -mask->half; y <= mask->half; ++y) {
+        for (int x = -mask->half; x <= mask->half; ++x) {
+            int covered = 0;
+            for (int sy = 0; sy < samples; ++sy) {
+                float py = y + (sy + 0.5f) / samples;
+                for (int sx = 0; sx < samples; ++sx) {
+                    float px = x + (sx + 0.5f) / samples;
+                    if (px * px + py * py <= r2)
+                        ++covered;
+                }
+            }
+            if (covered) {
+                uint8_t alpha = static_cast<uint8_t>((covered * 255 + samples * samples / 2) / (samples * samples));
+                mask->pixels.push_back({ static_cast<int16_t>(x), static_cast<int16_t>(y), alpha });
+            }
+        }
+    }
+    const CircleMask* result = mask.get();
+    cache.emplace(key, WTFMove(mask));
+    return result;
+}
+
+bool fillSolidCircleFast(GraphicsContext& context, FloatPoint center, float radius)
+{
+    if (!(radius > 0) || radius > 4096)
+        return false;
+    float scaledRadius = radius * 16.0f;
+    if (std::fabs(scaledRadius - std::round(scaledRadius)) > 0.01f)
+        return false;
+    if (context.alpha() != 1.0f || context.compositeOperation() != CompositeOperator::SourceOver)
+        return false;
+    if (context.hasShadow() || context.fillGradient() || context.fillPattern())
+        return false;
+    Color color = context.fillColor();
+    if (!color.isOpaque())
+        return false;
+    auto srgba = color.tryGetAsSRGBABytes();
+    if (!srgba || srgba->alpha != 255)
+        return false;
+    int cx = static_cast<int>(std::lround(center.x()));
+    int cy = static_cast<int>(std::lround(center.y()));
+    if (std::fabs(center.x() - cx) > 0.001f || std::fabs(center.y() - cy) > 0.001f)
+        return false;
+    GraphicsContextCairo* cairoContext = context.platformContext();
+    if (!cairoContext)
+        return false;
+    cairo_t* cr = cairoContext->cr();
+    cairo_matrix_t matrix;
+    cairo_get_matrix(cr, &matrix);
+    if (matrix.xx != 1 || matrix.yy != 1 || matrix.xy != 0 || matrix.yx != 0 || matrix.x0 != 0 || matrix.y0 != 0)
+        return false;
+    cairo_surface_t* surface = cairo_get_target(cr);
+    if (cairo_surface_get_type(surface) != CAIRO_SURFACE_TYPE_IMAGE || cairo_image_surface_get_format(surface) != CAIRO_FORMAT_ARGB32)
+        return false;
+    unsigned char* base = cairo_image_surface_get_data(surface);
+    if (!base)
+        return false;
+    int surfaceWidth = cairo_image_surface_get_width(surface);
+    int surfaceHeight = cairo_image_surface_get_height(surface);
+    int stride = cairo_image_surface_get_stride(surface);
+    cairo_rectangle_list_t* clip = cairo_copy_clip_rectangle_list(cr);
+    bool unclipped = clip && clip->status == CAIRO_STATUS_SUCCESS && clip->num_rectangles == 1
+        && clip->rectangles[0].x == 0 && clip->rectangles[0].y == 0
+        && clip->rectangles[0].width == surfaceWidth && clip->rectangles[0].height == surfaceHeight;
+    if (clip)
+        cairo_rectangle_list_destroy(clip);
+    if (!unclipped)
+        return false;
+    const CircleMask* mask = circleMaskForRadius(radius);
+    if (!mask)
+        return false;
+    unsigned sr = srgba->red, sg = srgba->green, sb = srgba->blue;
+    uint32_t solidPixel = 0xff000000u | (sr << 16) | (sg << 8) | sb;
+    cairo_surface_flush(surface);
+    for (const MaskPixel& pixel : mask->pixels) {
+        int px = cx + pixel.dx;
+        int py = cy + pixel.dy;
+        if (px < 0 || px >= surfaceWidth || py < 0 || py >= surfaceHeight)
+            continue;
+        unsigned char* dstPtr = base + static_cast<size_t>(py) * stride + static_cast<size_t>(px) * 4;
+        if (pixel.alpha == 255) {
+            memcpy(dstPtr, &solidPixel, 4);
+            continue;
+        }
+        unsigned a = pixel.alpha;
+        uint32_t dst;
+        memcpy(&dst, dstPtr, 4);
+        unsigned inv = 255 - a;
+        unsigned da = (dst >> 24) & 255;
+        unsigned dr = (dst >> 16) & 255;
+        unsigned dg = (dst >> 8) & 255;
+        unsigned db = dst & 255;
+        unsigned nr = (sr * a + dr * inv + 127) / 255;
+        unsigned ng = (sg * a + dg * inv + 127) / 255;
+        unsigned nb = (sb * a + db * inv + 127) / 255;
+        unsigned na = a + (da * inv + 127) / 255;
+        if (na > 255)
+            na = 255;
+        uint32_t out = (na << 24) | (nr << 16) | (ng << 8) | nb;
+        memcpy(dstPtr, &out, 4);
+    }
+    cairo_surface_mark_dirty_rectangle(surface, cx - mask->half, cy - mask->half, mask->dim, mask->dim);
+    return true;
+}
+} // namespace
+#endif
+
 void CanvasRenderingContext2DBase::fillInternal(const Path& path, CanvasFillRule windingRule)
 {
     auto* c = drawingContext();
@@ -1048,6 +1193,18 @@ void CanvasRenderingContext2DBase::fillInternal(const Path& path, CanvasFillRule
 
     auto savedFillRule = c->fillRule();
     c->setFillRule(toWindRule(windingRule));
+
+#if PLATFORM(HBD)
+    if (&path == &m_path && m_singleCircle && state().globalComposite == CompositeOperator::SourceOver && state().globalBlend == BlendMode::Normal
+        && fillSolidCircleFast(*c, m_singleCircleCenter, m_singleCircleRadius)) {
+        if (isEntireBackingStoreDirty())
+            didDraw(std::nullopt);
+        else
+            didDraw(path.fastBoundingRect());
+        c->setFillRule(savedFillRule);
+        return;
+    }
+#endif
 
     bool repaintEntireCanvas = false;
     if (isFullCanvasCompositeMode(state().globalComposite)) {
