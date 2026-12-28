@@ -38,6 +38,51 @@
 
 namespace WebCore {
 
+struct CirclePathData {
+    bool singleCircle { false };
+    FloatPoint center;
+    float radius { 0 };
+};
+
+static cairo_user_data_key_t circlePathKey;
+
+static CirclePathData* circlePathData(cairo_t* cr)
+{
+    return cr ? static_cast<CirclePathData*>(cairo_get_user_data(cr, &circlePathKey)) : nullptr;
+}
+
+void Path::setSingleCircle(const FloatPoint& center, float radius)
+{
+    if (!m_path)
+        return;
+    CirclePathData* data = circlePathData(m_path.get());
+    if (!data) {
+        data = new CirclePathData;
+        cairo_set_user_data(m_path.get(), &circlePathKey, data, [](void* pointer) {
+            delete static_cast<CirclePathData*>(pointer);
+        });
+    }
+    data->singleCircle = true;
+    data->center = center;
+    data->radius = radius;
+}
+
+void Path::clearSingleCircle()
+{
+    if (auto* data = circlePathData(m_path.get()))
+        data->singleCircle = false;
+}
+
+bool Path::getSingleCircle(FloatPoint& center, float& radius) const
+{
+    auto* data = circlePathData(m_path.get());
+    if (!data || !data->singleCircle)
+        return false;
+    center = data->center;
+    radius = data->radius;
+    return true;
+}
+
 Path::Path()
     : m_elements(Vector<PathElement>())
 {
@@ -103,6 +148,7 @@ Path& Path::operator=(const Path& other)
 
 void Path::clear()
 {
+    clearSingleCircle();
     if (isNull())
         return;
 
@@ -127,6 +173,7 @@ FloatPoint Path::currentPointSlowCase() const
 
 void Path::translate(const FloatSize& p)
 {
+    clearSingleCircle();
     cairo_translate(ensureCairoPath(), -p.width(), -p.height());
 
     if (!m_elements)
@@ -179,6 +226,7 @@ void Path::appendElement(PathElement::Type type, Vector<FloatPoint, 3>&& points)
 
 void Path::moveToSlowCase(const FloatPoint& p)
 {
+    clearSingleCircle();
     cairo_move_to(ensureCairoPath(), p.x(), p.y());
     if (m_elements)
         appendElement(PathElement::Type::MoveToPoint, { p });
@@ -186,6 +234,7 @@ void Path::moveToSlowCase(const FloatPoint& p)
 
 void Path::addLineToSlowCase(const FloatPoint& p)
 {
+    clearSingleCircle();
     cairo_line_to(ensureCairoPath(), p.x(), p.y());
     if (m_elements)
         appendElement(PathElement::Type::AddLineToPoint, { p });
@@ -193,6 +242,7 @@ void Path::addLineToSlowCase(const FloatPoint& p)
 
 void Path::addRect(const FloatRect& rect)
 {
+    clearSingleCircle();
     cairo_rectangle(ensureCairoPath(), rect.x(), rect.y(), rect.width(), rect.height());
 
     if (!m_elements)
@@ -213,6 +263,7 @@ void Path::addRect(const FloatRect& rect)
 
 void Path::addQuadCurveToSlowCase(const FloatPoint& controlPoint, const FloatPoint& point)
 {
+    clearSingleCircle();
     double x, y;
     double x1 = controlPoint.x();
     double y1 = controlPoint.y();
@@ -230,6 +281,7 @@ void Path::addQuadCurveToSlowCase(const FloatPoint& controlPoint, const FloatPoi
 
 void Path::addBezierCurveToSlowCase(const FloatPoint& controlPoint1, const FloatPoint& controlPoint2, const FloatPoint& controlPoint3)
 {
+    clearSingleCircle();
     cairo_curve_to(ensureCairoPath(), controlPoint1.x(), controlPoint1.y(),
         controlPoint2.x(), controlPoint2.y(), controlPoint3.x(), controlPoint3.y());
     if (m_elements)
@@ -238,10 +290,22 @@ void Path::addBezierCurveToSlowCase(const FloatPoint& controlPoint1, const Float
 
 void Path::addArcSlowCase(const FloatPoint& p, float r, float startAngle, float endAngle, bool anticlockwise)
 {
+    clearSingleCircle();
     m_elements = std::nullopt;
     cairo_t* cr = ensureCairoPath();
     float sweep = endAngle - startAngle;
     const float twoPI = 2 * piFloat;
+    if (!anticlockwise && startAngle == 0 && sweep >= twoPI - 0.002f) {
+        float cx = p.x();
+        float cy = p.y();
+        float k = 0.5522847498307936f * r;
+        cairo_move_to(cr, cx + r, cy);
+        cairo_curve_to(cr, cx + r, cy + k, cx + k, cy + r, cx, cy + r);
+        cairo_curve_to(cr, cx - k, cy + r, cx - r, cy + k, cx - r, cy);
+        cairo_curve_to(cr, cx - r, cy - k, cx - k, cy - r, cx, cy - r);
+        cairo_curve_to(cr, cx + k, cy - r, cx + r, cy - k, cx + r, cy);
+        return;
+    }
     if ((sweep <= -twoPI || sweep >= twoPI)
         && ((anticlockwise && (endAngle < startAngle)) || (!anticlockwise && (startAngle < endAngle)))) {
         if (anticlockwise)
@@ -265,6 +329,7 @@ static inline float areaOfTriangleFormedByPoints(const FloatPoint& p1, const Flo
 
 void Path::addArcTo(const FloatPoint& p1, const FloatPoint& p2, float radius)
 {
+    clearSingleCircle();
     // FIXME: Why do we return if the path is empty? Can't a path start with an arc?
     if (isEmpty())
         return;
@@ -350,6 +415,7 @@ void Path::addArcTo(const FloatPoint& p1, const FloatPoint& p2, float radius)
 
 void Path::addEllipse(FloatPoint point, float radiusX, float radiusY, float rotation, float startAngle, float endAngle, bool anticlockwise)
 {
+    clearSingleCircle();
     m_elements = std::nullopt;
     cairo_t* cr = ensureCairoPath();
     cairo_save(cr);
@@ -367,6 +433,7 @@ void Path::addEllipse(FloatPoint point, float radiusX, float radiusY, float rota
 
 void Path::addEllipse(const FloatRect& rect)
 {
+    clearSingleCircle();
     m_elements = std::nullopt;
     cairo_t* cr = ensureCairoPath();
     cairo_save(cr);
@@ -380,6 +447,7 @@ void Path::addEllipse(const FloatRect& rect)
 
 void Path::addPath(const Path& path, const AffineTransform& transform)
 {
+    clearSingleCircle();
     if (path.isNull())
         return;
 
@@ -399,6 +467,7 @@ void Path::addPath(const Path& path, const AffineTransform& transform)
 
 void Path::closeSubpath()
 {
+    clearSingleCircle();
     cairo_close_path(ensureCairoPath());
     if (m_elements) {
         appendElement(PathElement::Type::CloseSubpath, { });
@@ -508,6 +577,7 @@ FloatRect Path::fastBoundingRectSlowCase() const
 
 void Path::transform(const AffineTransform& transform)
 {
+    clearSingleCircle();
     cairo_matrix_t matrix = toCairoMatrix(transform);
     cairo_matrix_invert(&matrix);
     cairo_transform(ensureCairoPath(), &matrix);

@@ -168,6 +168,11 @@ public:
     WEBCORE_EXPORT void closeSubpath();
 
     void addArc(const FloatPoint&, float radius, float startAngle, float endAngle, bool anticlockwise);
+#if USE(CAIRO)
+    void setSingleCircle(const FloatPoint&, float);
+    void clearSingleCircle();
+    bool getSingleCircle(FloatPoint&, float&) const;
+#endif
     WEBCORE_EXPORT void addRect(const FloatRect&);
     void addEllipse(FloatPoint, float radiusX, float radiusY, float rotation, float startAngle, float endAngle, bool anticlockwise);
     void addEllipse(const FloatRect&);

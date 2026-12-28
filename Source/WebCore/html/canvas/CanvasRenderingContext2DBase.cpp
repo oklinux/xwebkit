@@ -1257,6 +1257,20 @@ void CanvasRenderingContext2DBase::fillInternal(const Path& path, CanvasFillRule
     auto savedFillRule = c->fillRule();
     c->setFillRule(toWindRule(windingRule));
 
+#if PLATFORM(HBD)
+    FloatPoint circleCenter;
+    float circleRadius = 0;
+    if (&path == &m_path && state().clipIsDefault && state().globalComposite == CompositeOperator::SourceOver && state().globalBlend == BlendMode::Normal
+        && path.getSingleCircle(circleCenter, circleRadius) && fillSolidCircleFast(*c, circleCenter, circleRadius)) {
+        if (isEntireBackingStoreDirty())
+            didDraw(std::nullopt);
+        else
+            didDraw(path.fastBoundingRect());
+        c->setFillRule(savedFillRule);
+        return;
+    }
+#endif
+
 
     bool repaintEntireCanvas = false;
     if (isFullCanvasCompositeMode(state().globalComposite)) {
