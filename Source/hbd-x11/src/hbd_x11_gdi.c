@@ -5,6 +5,9 @@
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 /* ---------------------------------------------------------------------- */
 /* Optional MIT-SHM transport (libXext loaded lazily)                     */
@@ -177,25 +180,68 @@ uint32_t mg_pixel_to_x11_pixel(Display *dpy, uint32_t argb)
                       ((b * bmax / 255) << bshift));
 }
 
-/* Check whether every pixel in the rect has an opaque alpha byte. */
-static int mg_rect_is_opaque(const uint32_t *base, int stride, int rx, int ry, int rw, int rh)
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("avx2")))
+static int mg_rect_is_opaque_avx2(const uint32_t *base, int stride, int rx, int ry, int rw, int rh)
 {
-#if defined(__SSE2__)
-    const __m128i full = _mm_set1_epi32((int)0xff000000u);
-    __m128i acc = full;
+    const __m256i full = _mm256_set1_epi32((int)0xff000000u);
+    __m256i a0 = full, a1 = full, a2 = full, a3 = full;
     for (int y = 0; y < rh; y++) {
         const uint32_t *row = base + (size_t)(ry + y) * (size_t)stride + rx;
         int x = 0;
-        for (; x + 4 <= rw; x += 4) {
-            __m128i v;
-            memcpy(&v, row + x, sizeof(v));
-            acc = _mm_and_si128(acc, v);
+        for (; x + 32 <= rw; x += 32) {
+            a0 = _mm256_and_si256(a0, _mm256_loadu_si256((const __m256i *)(const void *)(row + x)));
+            a1 = _mm256_and_si256(a1, _mm256_loadu_si256((const __m256i *)(const void *)(row + x + 8)));
+            a2 = _mm256_and_si256(a2, _mm256_loadu_si256((const __m256i *)(const void *)(row + x + 16)));
+            a3 = _mm256_and_si256(a3, _mm256_loadu_si256((const __m256i *)(const void *)(row + x + 24)));
         }
+        for (; x + 8 <= rw; x += 8)
+            a0 = _mm256_and_si256(a0, _mm256_loadu_si256((const __m256i *)(const void *)(row + x)));
         for (; x < rw; x++) {
             if ((row[x] >> 24) != 0xff)
                 return 0;
         }
     }
+    __m256i acc = _mm256_and_si256(_mm256_and_si256(a0, a1), _mm256_and_si256(a2, a3));
+    uint32_t lanes[8];
+    _mm256_storeu_si256((__m256i *)(void *)lanes, acc);
+    uint32_t all = lanes[0] & lanes[1] & lanes[2] & lanes[3] & lanes[4] & lanes[5] & lanes[6] & lanes[7];
+    return (all & 0xff000000u) == 0xff000000u;
+}
+#endif
+
+/* Check whether every pixel in the rect has an opaque alpha byte. */
+static int mg_rect_is_opaque(const uint32_t *base, int stride, int rx, int ry, int rw, int rh)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    static int haveAVX2 = -1;
+    if (haveAVX2 < 0) {
+        __builtin_cpu_init();
+        haveAVX2 = __builtin_cpu_supports("avx2") ? 1 : 0;
+    }
+    if (haveAVX2)
+        return mg_rect_is_opaque_avx2(base, stride, rx, ry, rw, rh);
+#endif
+#if defined(__SSE2__)
+    const __m128i full = _mm_set1_epi32((int)0xff000000u);
+    __m128i a0 = full, a1 = full, a2 = full, a3 = full;
+    for (int y = 0; y < rh; y++) {
+        const uint32_t *row = base + (size_t)(ry + y) * (size_t)stride + rx;
+        int x = 0;
+        for (; x + 16 <= rw; x += 16) {
+            a0 = _mm_and_si128(a0, _mm_loadu_si128((const __m128i *)(const void *)(row + x)));
+            a1 = _mm_and_si128(a1, _mm_loadu_si128((const __m128i *)(const void *)(row + x + 4)));
+            a2 = _mm_and_si128(a2, _mm_loadu_si128((const __m128i *)(const void *)(row + x + 8)));
+            a3 = _mm_and_si128(a3, _mm_loadu_si128((const __m128i *)(const void *)(row + x + 12)));
+        }
+        for (; x + 4 <= rw; x += 4)
+            a0 = _mm_and_si128(a0, _mm_loadu_si128((const __m128i *)(const void *)(row + x)));
+        for (; x < rw; x++) {
+            if ((row[x] >> 24) != 0xff)
+                return 0;
+        }
+    }
+    __m128i acc = _mm_and_si128(_mm_and_si128(a0, a1), _mm_and_si128(a2, a3));
     uint32_t lanes[4];
     _mm_storeu_si128((__m128i *)(void *)lanes, acc);
     return ((lanes[0] & lanes[1] & lanes[2] & lanes[3]) & 0xff000000u) == 0xff000000u;

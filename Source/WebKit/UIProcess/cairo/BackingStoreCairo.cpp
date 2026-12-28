@@ -175,6 +175,50 @@ void BackingStore::incorporateUpdate(ShareableBitmap* bitmap, const UpdateInfo& 
 
     // Paint all update rects.
     IntPoint updateRectLocation = updateInfo.updateRectBounds.location();
+#if PLATFORM(HBD)
+    if (m_hbdDirect && m_deviceScaleFactor == 1 && bitmap->data()) {
+        cairo_surface_t* surface = m_backend->surface();
+        int surfaceWidth = cairo_image_surface_get_width(surface);
+        int surfaceHeight = cairo_image_surface_get_height(surface);
+        IntRect surfaceBounds(IntPoint(), IntSize(surfaceWidth, surfaceHeight));
+        bool canCopyDirectly = cairo_image_surface_get_format(surface) == CAIRO_FORMAT_ARGB32;
+        if (canCopyDirectly) {
+            for (const auto& updateRect : updateInfo.updateRects) {
+                IntRect srcRect = updateRect;
+                srcRect.move(-updateRectLocation.x(), -updateRectLocation.y());
+                if (!surfaceBounds.contains(srcRect) || !surfaceBounds.contains(updateRect)) {
+                    canCopyDirectly = false;
+                    break;
+                }
+            }
+        }
+        if (canCopyDirectly) {
+            cairo_surface_flush(surface);
+            const unsigned char* srcBase = static_cast<const unsigned char*>(bitmap->data());
+            size_t srcStride = bitmap->bytesPerRow();
+            unsigned char* dstBase = cairo_image_surface_get_data(surface);
+            int dstStride = cairo_image_surface_get_stride(surface);
+            for (const auto& updateRect : updateInfo.updateRects) {
+                IntRect srcRect = updateRect;
+                srcRect.move(-updateRectLocation.x(), -updateRectLocation.y());
+                const unsigned char* src = srcBase + static_cast<size_t>(srcRect.y()) * srcStride + static_cast<size_t>(srcRect.x()) * 4;
+                unsigned char* dst = dstBase + static_cast<size_t>(updateRect.y()) * dstStride + static_cast<size_t>(updateRect.x()) * 4;
+                if (srcRect.x() == 0 && updateRect.x() == 0 && srcRect.width() == surfaceWidth && srcStride == static_cast<size_t>(dstStride)) {
+                    memcpy(dst, src, static_cast<size_t>(srcRect.height()) * dstStride);
+                    continue;
+                }
+                size_t rowBytes = static_cast<size_t>(srcRect.width()) * 4;
+                for (int y = 0; y < srcRect.height(); ++y) {
+                    memcpy(dst, src, rowBytes);
+                    src += srcStride;
+                    dst += dstStride;
+                }
+            }
+            cairo_surface_mark_dirty(surface);
+            return;
+        }
+    }
+#endif
     GraphicsContextCairo graphicsContext(m_backend->surface());
 
     // When m_webPageProxy.drawsBackground() is false, bitmap contains transparent parts as a background of the webpage.
