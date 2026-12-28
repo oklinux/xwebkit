@@ -1,4 +1,156 @@
 #include "hbd_x11_internal.h"
+#include <dlfcn.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
+/* ---------------------------------------------------------------------- */
+/* Optional MIT-SHM transport (libXext loaded lazily)                     */
+/* ---------------------------------------------------------------------- */
+typedef Bool (*PFN_XShmQueryExtension)(Display *);
+typedef XImage *(*PFN_XShmCreateImage)(Display *, Visual *, unsigned int, int, char *, XShmSegmentInfo *, unsigned int, unsigned int);
+typedef Bool (*PFN_XShmAttach)(Display *, XShmSegmentInfo *);
+typedef Bool (*PFN_XShmDetach)(Display *, XShmSegmentInfo *);
+typedef Bool (*PFN_XShmPutImage)(Display *, Drawable, GC, XImage *, int, int, int, int, unsigned int, unsigned int, Bool);
+
+static void *g_xext_handle;
+static PFN_XShmQueryExtension g_shm_query;
+static PFN_XShmCreateImage g_shm_create_image;
+static PFN_XShmAttach g_shm_attach;
+static PFN_XShmDetach g_shm_detach;
+static PFN_XShmPutImage g_shm_put_image;
+static int g_shm_probed;
+static int g_shm_ok;
+
+static void mg_shm_probe(Display *dpy)
+{
+    if (g_shm_probed)
+        return;
+    g_shm_probed = 1;
+    g_xext_handle = dlopen("libXext.so.6", RTLD_LAZY | RTLD_LOCAL);
+    if (!g_xext_handle)
+        g_xext_handle = dlopen("libXext.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!g_xext_handle)
+        return;
+    g_shm_query = (PFN_XShmQueryExtension)(void *)dlsym(g_xext_handle, "XShmQueryExtension");
+    g_shm_create_image = (PFN_XShmCreateImage)(void *)dlsym(g_xext_handle, "XShmCreateImage");
+    g_shm_attach = (PFN_XShmAttach)(void *)dlsym(g_xext_handle, "XShmAttach");
+    g_shm_detach = (PFN_XShmDetach)(void *)dlsym(g_xext_handle, "XShmDetach");
+    g_shm_put_image = (PFN_XShmPutImage)(void *)dlsym(g_xext_handle, "XShmPutImage");
+    if (!g_shm_query || !g_shm_create_image || !g_shm_attach || !g_shm_detach || !g_shm_put_image)
+        return;
+    if (dpy && g_shm_query(dpy))
+        g_shm_ok = 1;
+}
+
+static int mg_shm_format_ok(Display *dpy)
+{
+    Visual *vis = DefaultVisual(dpy, DefaultScreen(dpy));
+    int depth = DefaultDepth(dpy, DefaultScreen(dpy));
+    return (depth == 24 || depth == 32) && ImageByteOrder(dpy) == LSBFirst &&
+           vis->red_mask == 0xff0000 && vis->green_mask == 0xff00 && vis->blue_mask == 0xff;
+}
+
+void mg_shm_destroy_backbuf(struct MgWindow *w)
+{
+    if (!w || (!w->backbuf_is_shm && !w->shm_img))
+        return;
+    if (w->shm_img) {
+        Display *dpy = mg_display();
+        if (w->shm_attached && dpy && g_shm_detach)
+            g_shm_detach(dpy, &w->shm_info);
+        w->shm_attached = 0;
+        w->shm_img->data = NULL;
+        XDestroyImage(w->shm_img);
+        w->shm_img = NULL;
+    }
+    if (w->shm_info.shmaddr && w->shm_info.shmaddr != (char *)-1)
+        shmdt(w->shm_info.shmaddr);
+    memset(&w->shm_info, 0, sizeof(w->shm_info));
+    if (w->backbuf_is_shm) {
+        w->backbuf = NULL;
+        w->backbuf_cap = 0;
+    }
+    w->backbuf_is_shm = 0;
+}
+
+int mg_shm_ensure_backbuf(struct MgWindow *w)
+{
+    Display *dpy;
+    Visual *vis;
+    int depth;
+    XImage *img;
+    size_t bytes;
+    int shmid;
+    char *addr;
+    if (!w || w->w <= 0 || w->h <= 0)
+        return 0;
+    dpy = mg_display();
+    if (!dpy || !w->xwin) {
+        if (w->backbuf_is_shm)
+            mg_shm_destroy_backbuf(w);
+        return 0;
+    }
+    mg_shm_probe(dpy);
+    if (!g_shm_ok || !mg_shm_format_ok(dpy)) {
+        if (w->backbuf_is_shm)
+            mg_shm_destroy_backbuf(w);
+        return 0;
+    }
+    if (w->backbuf_is_shm && w->shm_img && w->shm_attached && w->backbuf &&
+        (int)w->shm_img->width == w->w && (int)w->shm_img->height == w->h &&
+        w->shm_info.shmaddr == (char *)w->backbuf)
+        return 1;
+    if (w->backbuf_is_shm) {
+        mg_shm_destroy_backbuf(w);
+    } else if (w->backbuf) {
+        free(w->backbuf);
+        w->backbuf = NULL;
+        w->backbuf_cap = 0;
+    }
+    memset(&w->shm_info, 0, sizeof(w->shm_info));
+    vis = DefaultVisual(dpy, DefaultScreen(dpy));
+    depth = DefaultDepth(dpy, DefaultScreen(dpy));
+    /* XShmCreateImage keeps the XShmSegmentInfo pointer in image->obdata, so it
+       must live in the window (not on this stack) for XShmPutImage to use it. */
+    img = g_shm_create_image(dpy, vis, (unsigned)depth, ZPixmap, NULL, &w->shm_info, (unsigned)w->w, (unsigned)w->h);
+    if (!img)
+        return 0;
+    bytes = (size_t)img->bytes_per_line * (size_t)img->height;
+    shmid = shmget(IPC_PRIVATE, bytes, IPC_CREAT | 0600);
+    if (shmid < 0) {
+        XDestroyImage(img);
+        return 0;
+    }
+    addr = (char *)shmat(shmid, NULL, 0);
+    if (addr == (char *)-1) {
+        shmctl(shmid, IPC_RMID, NULL);
+        XDestroyImage(img);
+        return 0;
+    }
+    w->shm_info.shmid = shmid;
+    w->shm_info.shmaddr = addr;
+    w->shm_info.readOnly = False;
+    img->data = addr;
+    if (!g_shm_attach(dpy, &w->shm_info)) {
+        shmdt(addr);
+        shmctl(shmid, IPC_RMID, NULL);
+        img->data = NULL;
+        XDestroyImage(img);
+        memset(&w->shm_info, 0, sizeof(w->shm_info));
+        return 0;
+    }
+    /* The segment stays alive while attached; the X server owns the last ref. */
+    shmctl(shmid, IPC_RMID, NULL);
+    w->shm_img = img;
+    w->shm_attached = 1;
+    w->backbuf_is_shm = 1;
+    w->backbuf = (uint32_t *)addr;
+    w->backbuf_cap = bytes / sizeof(uint32_t);
+    return 1;
+}
 
 /* Convert an ARGB32 pixel to the X11 TrueColor pixel value. */
 uint32_t mg_pixel_to_x11_pixel(Display *dpy, uint32_t argb)
@@ -25,6 +177,39 @@ uint32_t mg_pixel_to_x11_pixel(Display *dpy, uint32_t argb)
                       ((b * bmax / 255) << bshift));
 }
 
+/* Check whether every pixel in the rect has an opaque alpha byte. */
+static int mg_rect_is_opaque(const uint32_t *base, int stride, int rx, int ry, int rw, int rh)
+{
+#if defined(__SSE2__)
+    const __m128i full = _mm_set1_epi32((int)0xff000000u);
+    __m128i acc = full;
+    for (int y = 0; y < rh; y++) {
+        const uint32_t *row = base + (size_t)(ry + y) * (size_t)stride + rx;
+        int x = 0;
+        for (; x + 4 <= rw; x += 4) {
+            __m128i v;
+            memcpy(&v, row + x, sizeof(v));
+            acc = _mm_and_si128(acc, v);
+        }
+        for (; x < rw; x++) {
+            if ((row[x] >> 24) != 0xff)
+                return 0;
+        }
+    }
+    uint32_t lanes[4];
+    _mm_storeu_si128((__m128i *)(void *)lanes, acc);
+    return ((lanes[0] & lanes[1] & lanes[2] & lanes[3]) & 0xff000000u) == 0xff000000u;
+#else
+    uint32_t acc = 0xff000000u;
+    for (int y = 0; y < rh; y++) {
+        const uint32_t *row = base + (size_t)(ry + y) * (size_t)stride + rx;
+        for (int x = 0; x < rw; x++)
+            acc &= row[x];
+    }
+    return (acc & 0xff000000u) == 0xff000000u;
+#endif
+}
+
 static void mg_blit_rect(struct MgWindow *w, const RECT *rc, Display *dpy, Visual *vis, int depth, int fast_format)
 {
     int rx = rc->left, ry = rc->top;
@@ -34,17 +219,12 @@ static void mg_blit_rect(struct MgWindow *w, const RECT *rc, Display *dpy, Visua
         return;
     n = (size_t)rw * (size_t)rh;
     if (fast_format) {
-        int opaque = 1;
-        for (int y = 0; y < rh && opaque; y++) {
-            const uint32_t *row = w->backbuf + (size_t)(ry + y) * (size_t)w->w + rx;
-            for (int x = 0; x < rw; x++) {
-                if ((row[x] >> 24) != 0xff) {
-                    opaque = 0;
-                    break;
-                }
+        if (mg_rect_is_opaque(w->backbuf, w->w, rx, ry, rw, rh)) {
+            if (w->backbuf_is_shm && w->shm_img && w->shm_attached) {
+                g_shm_put_image(dpy, w->xwin, DefaultGC(dpy, DefaultScreen(dpy)), w->shm_img,
+                                rx, ry, rx, ry, (unsigned)rw, (unsigned)rh, False);
+                return;
             }
-        }
-        if (opaque) {
             XImage *img = XCreateImage(dpy, vis, (unsigned)depth, ZPixmap, 0, (char *)w->backbuf,
                                        (unsigned)w->w, (unsigned)w->h, 32, w->w * 4);
             if (!img)
@@ -94,25 +274,38 @@ static void mg_blit_rect(struct MgWindow *w, const RECT *rc, Display *dpy, Visua
     XDestroyImage(img);
 }
 
-void mg_blit_window(struct MgWindow *w)
+void mg_blit_window_rect(struct MgWindow *w, const RECT *area)
 {
     Display *dpy = mg_display();
     Visual *vis;
     int depth;
     int fast_format;
-    RECT full;
     RECT rects[128];
     int nrect;
-    if (!dpy || !w || w->dead || !w->xwin || !w->backbuf || w->w <= 0 || w->h <= 0)
+    if (!dpy || !w || w->dead || !w->xwin || !w->backbuf || w->w <= 0 || w->h <= 0 || !area)
         return;
     vis = DefaultVisual(dpy, DefaultScreen(dpy));
     depth = DefaultDepth(dpy, DefaultScreen(dpy));
     fast_format = (depth == 24 || depth == 32) && ImageByteOrder(dpy) == LSBFirst &&
                   vis->red_mask == 0xff0000 && vis->green_mask == 0xff00 && vis->blue_mask == 0xff;
-    full.left = 0; full.top = 0; full.right = w->w; full.bottom = w->h;
-    nrect = mg_window_visible_rects(w, &full, rects, 128);
+    nrect = mg_window_visible_rects(w, area, rects, 128);
     for (int i = 0; i < nrect; i++)
         mg_blit_rect(w, &rects[i], dpy, vis, depth, fast_format);
+    if (w->backbuf_is_shm && w->shm_img && w->shm_attached)
+        XSync(dpy, False);
+}
+
+void mg_blit_window(struct MgWindow *w)
+{
+    RECT area;
+    if (!w)
+        return;
+    if (w->has_update) {
+        area = w->update_rect;
+    } else {
+        area.left = 0; area.top = 0; area.right = w->w; area.bottom = w->h;
+    }
+    mg_blit_window_rect(w, &area);
 }
 
 /* ---------------------------------------------------------------------- */

@@ -1,7 +1,12 @@
 include(GNUInstallDirs)
 # Allow the WebKit shared library to keep on-demand FFmpeg/ALSA references
 # unresolved until the media backend dlopen()s them.
-add_link_options(-Wl,-Bsymbolic-functions -Wl,--as-needed -Wl,--unresolved-symbols=ignore-all -Wl,--icf=all)
+set(HBD_LINK_OPTIONS -Wl,-Bsymbolic-functions -Wl,--as-needed -Wl,--unresolved-symbols=ignore-all)
+# GNU gold/LLD ICF; GNU bfd (used by the MIPS64/LoongArch cross toolchains) rejects --icf.
+if (NOT (WTF_CPU_MIPS64 OR WTF_CPU_LOONGARCH64))
+    list(APPEND HBD_LINK_OPTIONS -Wl,--icf=all)
+endif ()
+add_link_options(${HBD_LINK_OPTIONS})
 include(VersioningUtils)
 
 WEBKIT_OPTION_BEGIN()

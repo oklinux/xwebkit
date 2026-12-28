@@ -6,6 +6,7 @@
 #include <X11/keysym.h>
 #include <X11/Xutil.h>
 #include <X11/cursorfont.h>
+#include <X11/extensions/XShm.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,6 +92,11 @@ typedef struct MgWindow {
     size_t backbuf_cap;
     uint32_t *blit_buf;
     size_t blit_cap;
+    int backbuf_is_shm;
+    XImage *shm_img;
+    XShmSegmentInfo shm_info;
+    int shm_attached;
+    int paint_flushed;
     struct MgDC *paint_dc;
     MgTimer *timers;
     int n_timers;
@@ -120,6 +126,9 @@ void mg_pump_events(int block);
 /* mg_gdi.c */
 uint32_t mg_pixel_to_x11_pixel(Display *dpy, uint32_t argb);
 void mg_blit_window(struct MgWindow *w);
+void mg_blit_window_rect(struct MgWindow *w, const RECT *area);
+int mg_shm_ensure_backbuf(struct MgWindow *w);
+void mg_shm_destroy_backbuf(struct MgWindow *w);
 
 /* mg_misc.c */
 const char *mg_get_etc(const char *section, const char *key, char *buf, size_t len);

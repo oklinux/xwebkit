@@ -16,6 +16,7 @@ target_include_directories(HBDX11 PRIVATE
 
 target_link_libraries(HBDX11 PUBLIC
     ${X11_LIBRARIES}
+    ${CMAKE_DL_LIBS}
 )
 
 target_compile_definitions(HBDX11 PRIVATE _POSIX_C_SOURCE=200809L)

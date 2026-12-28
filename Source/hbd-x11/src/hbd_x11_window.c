@@ -382,6 +382,15 @@ void mg_ensure_backbuf(struct MgWindow *w)
     if (!w || w->w <= 0 || w->h <= 0)
         return;
     need = (size_t)w->w * (size_t)w->h;
+    if (mg_shm_ensure_backbuf(w)) {
+        if (w->paint_dc) {
+            w->paint_dc->pixels = w->backbuf;
+            w->paint_dc->width = w->w;
+            w->paint_dc->height = w->h;
+            w->paint_dc->stride = w->w;
+        }
+        return;
+    }
     if (need > w->backbuf_cap) {
         uint32_t *nb = (uint32_t *)realloc(w->backbuf, need * sizeof(uint32_t));
         if (!nb)
@@ -492,21 +501,24 @@ void mg_send_paint(struct MgWindow *w)
     h = w->handle;
     w->paint_queued = 0;
     w->in_paint = 1;
+    w->paint_flushed = 0;
     mg_ensure_backbuf(w);
     mg_update_paint_dc(w);
     if (w->erase_pending)
         clear_rect(w, &w->update_rect, w->bkcolor);
     w->proc(h, MSG_PAINT, 0, 0);
     w->in_paint = 0;
-    w->has_update = 0;
     w->erase_pending = 0;
-    mg_flush_window(w);
+    if (!w->paint_flushed)
+        mg_flush_window(w);
+    w->has_update = 0;
 }
 
 void mg_flush_window(struct MgWindow *w)
 {
     if (!w || w->dead)
         return;
+    w->paint_flushed = 1;
     mg_blit_window(w);
     if (g_dpy)
         XFlush(g_dpy);
@@ -514,8 +526,14 @@ void mg_flush_window(struct MgWindow *w)
 
 void mg_flush_window_rect(struct MgWindow *w, int x, int y1, int w1, int h1)
 {
-    (void)x; (void)y1; (void)w1; (void)h1;
-    mg_flush_window(w);
+    RECT r;
+    r.left = x; r.top = y1; r.right = x + w1; r.bottom = y1 + h1;
+    if (!w || w->dead)
+        return;
+    w->paint_flushed = 1;
+    mg_blit_window_rect(w, &r);
+    if (g_dpy)
+        XFlush(g_dpy);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1149,15 +1167,17 @@ LRESULT DispatchMessage(const MSG *pMsg)
             w->has_update = 1;
         }
         w->in_paint = 1;
+        w->paint_flushed = 0;
         mg_ensure_backbuf(w);
         mg_update_paint_dc(w);
         if (w->erase_pending)
             mg_clear_window_visible(w, &w->update_rect, w->bkcolor);
         r = w->proc(pMsg->hwnd, pMsg->message, pMsg->wParam, pMsg->lParam);
         w->in_paint = 0;
-        w->has_update = 0;
         w->erase_pending = 0;
-        mg_flush_window(w);
+        if (!w->paint_flushed)
+            mg_flush_window(w);
+        w->has_update = 0;
         return r;
     }
     return w->proc(pMsg->hwnd, pMsg->message, pMsg->wParam, pMsg->lParam);
@@ -1476,6 +1496,12 @@ static void destroy_one(struct MgWindow *w)
     free(w->blit_buf);
     w->blit_buf = NULL;
     w->blit_cap = 0;
+    mg_shm_destroy_backbuf(w);
+    if (w->backbuf) {
+        free(w->backbuf);
+        w->backbuf = NULL;
+    }
+    w->backbuf_cap = 0;
     w->dead = 1;
     w->magic = 0;
     /* unlink from global list */
