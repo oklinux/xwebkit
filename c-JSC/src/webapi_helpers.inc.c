@@ -3405,6 +3405,373 @@ static int ed_sign_verify_op(VM *vm, Obj *p, int isverify, int argc, Value *argv
     promise_settle(vm, p, 1, v_bool(ok)); return 1;
 }
 
+/* ---------- w226: WebCrypto X25519 (Montgomery Curve25519, RFC 7748, pure C) ---------- */
+typedef struct {
+    RBig p, pm2, a24m, r2, rmont, one;
+    uint32_t inv;
+} XCtx;
+
+static void xw_fmul(XCtx *c, const RBig *a, const RBig *b, RBig *out) { rb_mont_mul(a, b, &c->p, c->inv, out); }
+static void xw_fadd(XCtx *c, const RBig *a, const RBig *b, RBig *out) {
+    RBig t = *a; rb_add(&t, b); if (rb_cmp(&t, &c->p) >= 0) rb_sub(&t, &c->p); *out = t;
+}
+static void xw_fsub(XCtx *c, const RBig *a, const RBig *b, RBig *out) {
+    RBig t = *a;
+    if (rb_cmp(&t, b) >= 0) rb_sub(&t, b);
+    else { rb_add(&t, &c->p); rb_sub(&t, b); }
+    *out = t;
+}
+static void xw_to_mont(XCtx *c, const RBig *a, RBig *out) { rb_mont_mul(a, &c->r2, &c->p, c->inv, out); }
+static void xw_from_mont(XCtx *c, const RBig *a, RBig *out) { rb_mont_mul(a, &c->one, &c->p, c->inv, out); }
+static void xw_fpow(XCtx *c, const RBig *base, const RBig *exp, RBig *out) {
+    RBig acc = c->rmont, b = *base;
+    int bl = rb_bitlen(exp);
+    for (int i = bl - 1; i >= 0; i--) {
+        xw_fmul(c, &acc, &acc, &acc);
+        if (rb_getbit(exp, i)) xw_fmul(c, &acc, &b, &acc);
+    }
+    *out = acc;
+}
+static void xw_ctx_init(XCtx *c) {
+    memset(c, 0, sizeof(*c));
+    rb_from_hex(&c->p, "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed");
+    c->pm2 = c->p; rb_sub_small(&c->pm2, 2);
+    rb_from_u32(&c->one, 1);
+    c->inv = ec_mont_inv32(c->p.d[0]);
+    rb_pow2mod(&c->rmont, 32 * c->p.n, &c->p);
+    rb_pow2mod(&c->r2, 64 * c->p.n, &c->p);
+    RBig a24; rb_from_u32(&a24, 121665);
+    xw_to_mont(c, &a24, &c->a24m);
+}
+static void xw_cswap(RBig *a, RBig *b, int swap) {
+    if (swap) { RBig t = *a; *a = *b; *b = t; }
+}
+static int xw_scalar_mult(XCtx *c, unsigned char out[32], const unsigned char scalar[32], const unsigned char point[32]) {
+    unsigned char kb[32], ub[32];
+    memcpy(kb, scalar, 32); kb[0] &= 248; kb[31] &= 127; kb[31] |= 64;
+    RBig k; rb_from_le(&k, kb, 32);
+    memcpy(ub, point, 32); ub[31] &= 127;
+    RBig u; rb_from_le(&u, ub, 32);
+    while (rb_cmp(&u, &c->p) >= 0) rb_sub(&u, &c->p);
+    RBig x1, x2, z2, x3, z3;
+    xw_to_mont(c, &u, &x1);
+    x2 = c->rmont; rb_zero(&z2); x3 = x1; z3 = c->rmont;
+    int swap = 0;
+    for (int t = 254; t >= 0; t--) {
+        int kt = rb_getbit(&k, t);
+        swap ^= kt;
+        xw_cswap(&x2, &x3, swap); xw_cswap(&z2, &z3, swap);
+        swap = kt;
+        RBig A, AA, B, BB, E, C, D, DA, CB, t1, t2;
+        xw_fadd(c, &x2, &z2, &A);
+        xw_fmul(c, &A, &A, &AA);
+        xw_fsub(c, &x2, &z2, &B);
+        xw_fmul(c, &B, &B, &BB);
+        xw_fsub(c, &AA, &BB, &E);
+        xw_fadd(c, &x3, &z3, &C);
+        xw_fsub(c, &x3, &z3, &D);
+        xw_fmul(c, &D, &A, &DA);
+        xw_fmul(c, &C, &B, &CB);
+        xw_fadd(c, &DA, &CB, &t1);
+        xw_fmul(c, &t1, &t1, &x3);
+        xw_fsub(c, &DA, &CB, &t2);
+        xw_fmul(c, &t2, &t2, &t1);
+        xw_fmul(c, &x1, &t1, &z3);
+        xw_fmul(c, &AA, &BB, &t1);
+        x2 = t1;
+        xw_fmul(c, &c->a24m, &E, &t1);
+        xw_fadd(c, &AA, &t1, &t2);
+        xw_fmul(c, &E, &t2, &z2);
+    }
+    xw_cswap(&x2, &x3, swap); xw_cswap(&z2, &z3, swap);
+    RBig zi, resM, res;
+    xw_fpow(c, &z2, &c->pm2, &zi);
+    xw_fmul(c, &x2, &zi, &resM);
+    xw_from_mont(c, &resM, &res);
+    rb_to_le(&res, out, 32);
+    int nz = 0; for (int i = 0; i < 32; i++) nz |= out[i];
+    return nz != 0;
+}
+static int xw_public_from_priv(XCtx *c, const unsigned char d[32], unsigned char pub[32]) {
+    static const unsigned char base[32] = { 9 };
+    return xw_scalar_mult(c, pub, d, base);
+}
+static int xw_parse_usages(VM *vm, Value uv, int is_priv, int is_gen, Value *out, const char **ename, const char **emsg) {
+    if (uv.t != V_OBJ || !uv.u.o || uv.u.o->type != OBJ_ARRAY) {
+        *ename = "TypeError"; *emsg = "Usages must be a sequence of key usages"; return 0;
+    }
+    int have_db = 0, have_dk = 0;
+    for (int i = 0; i < uv.u.o->len; i++) {
+        char *u = value_to_cstring(vm, uv.u.o->items[i]);
+        if (vm_stopped(vm)) { free(u); *ename = "TypeError"; *emsg = "Invalid key usage value"; return 0; }
+        if (!u) continue;
+        if (!strcmp(u, "deriveBits")) have_db = 1;
+        else if (!strcmp(u, "deriveKey")) have_dk = 1;
+        else { free(u); *ename = "SyntaxError"; *emsg = "Unsupported key usage for X25519 key"; return 0; }
+        free(u);
+    }
+    if (!is_priv) {
+        if (have_db || have_dk) { *ename = "SyntaxError"; *emsg = "Unsupported key usage for X25519 key"; return 0; }
+        *out = v_obj(obj_new(OBJ_ARRAY)); return 1;
+    }
+    if (!have_db && !have_dk) {
+        *ename = "SyntaxError";
+        *emsg = is_gen ? "Usages cannot be empty when creating a key." : "Usages cannot be empty when importing a private key.";
+        return 0;
+    }
+    Obj *a = obj_new(OBJ_ARRAY);
+    if (have_dk) array_push_raw(a, v_str("deriveKey"));
+    if (have_db) array_push_raw(a, v_str("deriveBits"));
+    *out = v_obj(a); return 1;
+}
+static int x25519_key_info(VM *vm, Value key, int *is_priv) {
+    if (!crypto_key_valid(key)) return 0;
+    Value av = get_property(vm, key, "algorithm");
+    if (av.t != V_OBJ) return 0;
+    char *nm = value_to_cstring(vm, get_property(vm, av, "name"));
+    if (!nm) return 0;
+    ec_upper(nm); int ok = !strcmp(nm, "X25519"); free(nm);
+    if (!ok) return 0;
+    char *tp = value_to_cstring(vm, obj_get(key.u.o, "type"));
+    *is_priv = tp && !strcmp(tp, "private");
+    free(tp);
+    return 1;
+}
+static int x25519_hidden32(Obj *key, const char *name, unsigned char out[32]) {
+    Value v = obj_get(key, name);
+    if (v.t != V_STR || !v.u.s) return 0;
+    size_t n = 0; unsigned char *b = rsa_b64url_dec(v.u.s, &n);
+    if (!b || n != 32) { free(b); return 0; }
+    memcpy(out, b, 32); free(b); return 1;
+}
+static Obj *x25519_make_key(VM *vm, int is_priv, int extractable, Value usages, const unsigned char xb[32], const unsigned char db[32]) {
+    Obj *k = crypto_new_key(vm, is_priv ? "private" : "public", "X25519", -1, -1, xb, 32, extractable, usages);
+    char *xs = rsa_b64url_enc(xb, 32); obj_set(k, "__x", v_str(xs)); free(xs);
+    if (db) { char *ds = rsa_b64url_enc(db, 32); obj_set(k, "__d", v_str(ds)); free(ds); }
+    return k;
+}
+static int x25519_generate_key(VM *vm, Obj *p, int argc, Value *argv, char *alg) {
+    free(alg);
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!xw_parse_usages(vm, argv[2], 1, 1, &usages, &ename, &emsg)) return crypto_reject(vm, p, ename, emsg), 1;
+    unsigned char seed[32], pub[32];
+    crypto_random_bytes(seed, 32);
+    XCtx c; xw_ctx_init(&c);
+    xw_public_from_priv(&c, seed, pub);
+    int ext = value_to_bool(argv[1]);
+    Obj *pubk = x25519_make_key(vm, 0, 1, v_obj(obj_new(OBJ_ARRAY)), pub, NULL);
+    Obj *privk = x25519_make_key(vm, 1, ext, usages, pub, seed);
+    Obj *pair = obj_new(OBJ_OBJECT);
+    obj_set(pair, "publicKey", v_obj(pubk)); obj_set(pair, "privateKey", v_obj(privk));
+    promise_settle(vm, p, 1, v_obj(pair)); return 1;
+}
+static int x25519_import_jwk(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char *alg) {
+    free(fmt); free(alg);
+    if (argv[1].t != V_OBJ || !argv[1].u.o) return crypto_reject(vm, p, "TypeError", "JWK keyData must be an object"), 1;
+    Obj *jwk = argv[1].u.o;
+    char *kty = rsa_prop_str(vm, jwk, "kty");
+    if (!kty || strcmp(kty, "OKP")) { free(kty); return crypto_reject(vm, p, "DataError", "Invalid JWK \"kty\" Parameter"), 1; }
+    free(kty);
+    char *crv = rsa_prop_str(vm, jwk, "crv");
+    if (!crv || strcmp(crv, "X25519")) { free(crv); return crypto_reject(vm, p, "DataError", "JWK \"crv\" Parameter and algorithm name mismatch"), 1; }
+    free(crv);
+    int has_d = obj_get(jwk, "d").t != V_UNDEF;
+    if (has_d) {
+        Value uv = get_property(vm, v_obj(jwk), "use");
+        if (uv.t != V_UNDEF && uv.t != V_NULL && (uv.t != V_STR || strcmp(uv.u.s, "enc")))
+            return crypto_reject(vm, p, "DataError", "Invalid JWK \"use\" Parameter"), 1;
+    }
+    Value kov = get_property(vm, v_obj(jwk), "key_ops");
+    if (kov.t != V_UNDEF && kov.t != V_NULL && (kov.t != V_OBJ || !kov.u.o || kov.u.o->type != OBJ_ARRAY))
+        return crypto_reject(vm, p, "TypeError", "Failed to execute 'importKey' on 'SubtleCrypto': key_ops in 2nd argument cannot be converted to sequence."), 1;
+    unsigned char xb[32], db[32];
+    if (!ed_b64_exact(jwk, "x", xb)) return crypto_reject(vm, p, "DataError", "Invalid keyData"), 1;
+    if (has_d) {
+        if (!ed_b64_exact(jwk, "d", db)) return crypto_reject(vm, p, "DataError", "Invalid keyData"), 1;
+        unsigned char pub2[32]; XCtx c; xw_ctx_init(&c); xw_public_from_priv(&c, db, pub2);
+        if (memcmp(pub2, xb, 32) != 0) return crypto_reject(vm, p, "DataError", "Invalid keyData"), 1;
+    }
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!xw_parse_usages(vm, argv[4], has_d, 0, &usages, &ename, &emsg)) return crypto_reject(vm, p, ename, emsg), 1;
+    int ext = value_to_bool(argv[3]);
+    Value extv = get_property(vm, v_obj(jwk), "ext");
+    if (extv.t != V_UNDEF && extv.t != V_NULL && !value_to_bool(extv) && ext)
+        return crypto_reject(vm, p, "DataError", "JWK \"ext\" Parameter and extractable mismatch"), 1;
+    if (kov.t == V_OBJ && kov.u.o && usages.t == V_OBJ) {
+        for (int i = 0; i < usages.u.o->len; i++) {
+            char *u = value_to_cstring(vm, usages.u.o->items[i]); int found = 0;
+            for (int j = 0; j < kov.u.o->len; j++) {
+                char *v = value_to_cstring(vm, kov.u.o->items[j]);
+                if (u && v && !strcmp(u, v)) found = 1;
+                free(v);
+            }
+            free(u);
+            if (!found) return crypto_reject(vm, p, "DataError", "Key operations and usage mismatch"), 1;
+        }
+    }
+    Obj *k = x25519_make_key(vm, has_d, ext, usages, xb, has_d ? db : NULL);
+    promise_settle(vm, p, 1, v_obj(k)); return 1;
+}
+static const unsigned char x25519_spki_prefix[] = {0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x6e,0x03,0x21,0x00};
+static const unsigned char x25519_pkcs8_prefix[] = {0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x6e,0x04,0x22,0x04,0x20};
+static int x25519_import_der(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char *alg) {
+    int is_priv = !strcmp(fmt, "pkcs8"); free(fmt); free(alg);
+    size_t dn = 0; unsigned char *der = crypto_bs_copy(argv[1], &dn);
+    if (!der) return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'"), 1;
+    unsigned char xb[32], db[32];
+    if (!is_priv) {
+        if (dn != sizeof(x25519_spki_prefix) + 32 || memcmp(der, x25519_spki_prefix, sizeof(x25519_spki_prefix)) != 0) { free(der); return crypto_reject(vm, p, "DataError", "Invalid keyData"), 1; }
+        memcpy(xb, der + sizeof(x25519_spki_prefix), 32);
+    } else {
+        if (dn != sizeof(x25519_pkcs8_prefix) + 32 || memcmp(der, x25519_pkcs8_prefix, sizeof(x25519_pkcs8_prefix)) != 0) { free(der); return crypto_reject(vm, p, "DataError", "Invalid keyData"), 1; }
+        memcpy(db, der + sizeof(x25519_pkcs8_prefix), 32);
+        XCtx c; xw_ctx_init(&c); xw_public_from_priv(&c, db, xb);
+    }
+    free(der);
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!xw_parse_usages(vm, argv[4], is_priv, 0, &usages, &ename, &emsg)) return crypto_reject(vm, p, ename, emsg), 1;
+    Obj *k = x25519_make_key(vm, is_priv, value_to_bool(argv[3]), usages, xb, is_priv ? db : NULL);
+    promise_settle(vm, p, 1, v_obj(k)); return 1;
+}
+static int x25519_import_raw(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char *alg) {
+    free(fmt); free(alg);
+    size_t dn = 0; unsigned char *raw = crypto_bs_copy(argv[1], &dn);
+    if (!raw) return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'"), 1;
+    if (dn != 32) { free(raw); return crypto_reject(vm, p, "DataError", "Invalid keyData"), 1; }
+    unsigned char xb[32]; memcpy(xb, raw, 32); free(raw);
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!xw_parse_usages(vm, argv[4], 0, 0, &usages, &ename, &emsg)) return crypto_reject(vm, p, ename, emsg), 1;
+    Obj *k = x25519_make_key(vm, 0, value_to_bool(argv[3]), usages, xb, NULL);
+    promise_settle(vm, p, 1, v_obj(k)); return 1;
+}
+static int x25519_import_any(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char *alg) {
+    if (!strcmp(fmt, "jwk")) return x25519_import_jwk(vm, p, argc, argv, fmt, alg);
+    if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8")) return x25519_import_der(vm, p, argc, argv, fmt, alg);
+    return x25519_import_raw(vm, p, argc, argv, fmt, alg);
+}
+static int x25519_export_jwk(VM *vm, Obj *p, Value keyv, char *fmt) {
+    free(fmt);
+    int is_priv;
+    if (!crypto_key_valid(keyv) || !x25519_key_info(vm, keyv, &is_priv)) return 0;
+    if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    Obj *jwk = obj_new(OBJ_OBJECT);
+    obj_set(jwk, "key_ops", get_property(vm, keyv, "usages"));
+    obj_set(jwk, "ext", v_bool(1));
+    obj_set(jwk, "kty", v_str("OKP"));
+    obj_set(jwk, "crv", v_str("X25519"));
+    Value xv = obj_get(keyv.u.o, "__x"); if (xv.t == V_STR) obj_set(jwk, "x", v_str(xv.u.s));
+    if (is_priv) { Value dv = obj_get(keyv.u.o, "__d"); if (dv.t == V_STR) obj_set(jwk, "d", v_str(dv.u.s)); }
+    promise_settle(vm, p, 1, v_obj(jwk)); return 1;
+}
+static int x25519_export_der(VM *vm, Obj *p, Value keyv, char *fmt) {
+    int is_priv = !strcmp(fmt, "pkcs8"); free(fmt);
+    int is_priv_key;
+    if (!crypto_key_valid(keyv) || !x25519_key_info(vm, keyv, &is_priv_key)) return 0;
+    if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    if (!is_priv && is_priv_key) return crypto_reject(vm, p, "InvalidAccessError", "Key must be a public key"), 1;
+    if (is_priv && !is_priv_key) return crypto_reject(vm, p, "InvalidAccessError", "Key must be a private key"), 1;
+    unsigned char der[64]; size_t n = 0;
+    unsigned char b[32];
+    if (!x25519_hidden32(keyv.u.o, is_priv ? "__d" : "__x", b)) return crypto_reject(vm, p, "OperationError", "Invalid X25519 key"), 1;
+    if (!is_priv) {
+        n = sizeof(x25519_spki_prefix) + 32; memcpy(der, x25519_spki_prefix, sizeof(x25519_spki_prefix));
+    } else {
+        n = sizeof(x25519_pkcs8_prefix) + 32; memcpy(der, x25519_pkcs8_prefix, sizeof(x25519_pkcs8_prefix));
+    }
+    memcpy(der + (n - 32), b, 32);
+    Value res = ab_from_bytes(vm, (const char *)der, (int)n);
+    promise_settle(vm, p, 1, res); return 1;
+}
+static int x25519_export_raw(VM *vm, Obj *p, Value keyv, char *fmt) {
+    free(fmt);
+    int is_priv;
+    if (!crypto_key_valid(keyv) || !x25519_key_info(vm, keyv, &is_priv)) return 0;
+    if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    if (is_priv) return crypto_reject(vm, p, "InvalidAccessError", "Key must be a public key"), 1;
+    size_t n = 0; unsigned char *raw = crypto_key_raw_copy(keyv, &n);
+    if (!raw) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    Value res = ab_from_bytes(vm, (const char *)raw, (int)n); free(raw);
+    promise_settle(vm, p, 1, res); return 1;
+}
+static int x25519_derive_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, char *alg) {
+    free(alg);
+    if (argv[0].t != V_OBJ || !argv[0].u.o) return crypto_reject(vm, p, "TypeError", "X25519 algorithm parameters are required"), 1;
+    Value pubv = get_property(vm, argv[0], "public");
+    if (pubv.t == V_UNDEF || pubv.t == V_NULL) return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: passed algorithm cannot be converted to 'EcdhKeyDeriveParams' because 'public' is required in 'EcdhKeyDeriveParams'."), 1;
+    if (!crypto_key_valid(pubv)) return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: public in passed algorithm is not of type CryptoKey."), 1;
+    int priv1 = 0, priv2 = 0;
+    if (!x25519_key_info(vm, argv[1], &priv1)) return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"), 1;
+    if (!crypto_key_has_usage(vm, argv[1], iskey ? "deriveKey" : "deriveBits")) return crypto_reject(vm, p, "InvalidAccessError", iskey ? "baseKey does not have deriveKey usage" : "baseKey does not have deriveBits usage"), 1;
+    if (!priv1) return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"), 1;
+    if (!x25519_key_info(vm, pubv, &priv2) || priv2) return crypto_reject(vm, p, "InvalidAccessError", "algorithm.public must be a public key"), 1;
+    unsigned char d[32], x[32], sec[32];
+    if (!x25519_hidden32(argv[1].u.o, "__d", d)) return crypto_reject(vm, p, "OperationError", "Invalid X25519 private key"), 1;
+    if (!x25519_hidden32(pubv.u.o, "__x", x)) return crypto_reject(vm, p, "OperationError", "Invalid X25519 public key"), 1;
+    XCtx c; xw_ctx_init(&c);
+    if (!xw_scalar_mult(&c, sec, d, x)) return crypto_reject(vm, p, "OperationError", "The operation failed for an operation-specific reason"), 1;
+    int outbits = 0;
+    static const char *const xw_hmac_usage[] = {"sign", "verify", NULL};
+    static const char *const xw_aes_usage[] = {"encrypt", "decrypt", "wrapKey", "unwrapKey", NULL};
+    char canon[16]; char dalg[16] = ""; int derived_hash = -1; Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!iskey) {
+        if (argc > 2 && argv[2].t != V_UNDEF && argv[2].t != V_NULL) {
+            double ld = value_to_number(argv[2]);
+            if (!(ld >= 0) || ld != (double)(long long)ld || ((long long)ld % 8) != 0) return crypto_reject(vm, p, "OperationError", "length must be a multiple of 8"), 1;
+            outbits = (int)ld;
+        } else outbits = 256;
+        if (outbits > 256) return crypto_reject(vm, p, "OperationError", "derived bit length is too small"), 1;
+    } else {
+        Value dv = argv[2];
+        char *dalg_up = crypto_alg_upper(vm, dv);
+        if (!strcmp(dalg_up, "HMAC")) {
+            Value dhv = dv.t == V_OBJ ? get_property(vm, dv, "hash") : v_undef();
+            if (dhv.t == V_UNDEF) { free(dalg_up); return crypto_reject(vm, p, "TypeError", "HmacKeyParams.hash is required"), 1; }
+            derived_hash = crypto_hash_from_value(vm, dhv, canon);
+            if (derived_hash < 0) { free(dalg_up); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"), 1; }
+            outbits = crypto_hash_block_bits(derived_hash);
+            if (dv.t == V_OBJ) {
+                Value lv = get_property(vm, dv, "length");
+                if (lv.t != V_UNDEF && lv.t != V_NULL) {
+                    double ld = value_to_number(lv);
+                    if (!(ld > 0) || ld != (double)(int)ld) { free(dalg_up); return crypto_reject(vm, p, "OperationError", "HmacKeyParams.length is invalid"), 1; }
+                    outbits = (int)ld;
+                }
+            }
+            if (!crypto_parse_usages(vm, argv[4], xw_hmac_usage, 0, &usages, &ename, &emsg)) { free(dalg_up); return crypto_reject(vm, p, ename, emsg), 1; }
+            strcpy(dalg, "HMAC");
+        } else if (!strcmp(dalg_up, "AES-GCM") || !strcmp(dalg_up, "AES-CBC") || !strcmp(dalg_up, "AES-CTR")) {
+            Value lv = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
+            if (lv.t == V_UNDEF) { free(dalg_up); return crypto_reject(vm, p, "TypeError", "AesDerivedKeyParams.length is required"), 1; }
+            int bits = (int)value_to_number(lv);
+            if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256 bits"), 1; }
+            outbits = bits;
+            if (!crypto_parse_usages(vm, argv[4], xw_aes_usage, 0, &usages, &ename, &emsg)) { free(dalg_up); return crypto_reject(vm, p, ename, emsg), 1; }
+            strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+        } else { free(dalg_up); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"), 1; }
+        free(dalg_up);
+        if (outbits > 256) return crypto_reject(vm, p, "OperationError", "derived bit length is too small"), 1;
+    }
+    size_t outlen = (size_t)(outbits / 8);
+    unsigned char *out = (unsigned char *)malloc(outlen ? outlen : 1);
+    for (size_t i = 0; i < outlen; i++) out[i] = i < 32 ? sec[i] : 0;
+    if (!iskey) {
+        Value res = ab_from_bytes(vm, (const char *)out, (int)outlen); free(out);
+        promise_settle(vm, p, 1, res); return 1;
+    }
+    Obj *nk = crypto_new_key(vm, "secret", dalg, derived_hash, outbits, out, outlen, value_to_bool(argv[3]), usages);
+    free(out);
+    if (!strcmp(dalg, "HMAC") && derived_hash >= 0) {
+        Obj *al = obj_new(OBJ_OBJECT);
+        obj_set(al, "name", v_str("HMAC"));
+        obj_set(al, "length", v_num((double)outbits));
+        Obj *ho = obj_new(OBJ_OBJECT);
+        obj_set(ho, "name", v_str(crypto_hash_canon(derived_hash)));
+        obj_set(al, "hash", v_obj(ho));
+        obj_set(nk, "algorithm", v_obj(al));
+    }
+    promise_settle(vm, p, 1, v_obj(nk)); return 1;
+}
+
 static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
     Obj *p = promise_new(vm);
     if (!(thisv.t == V_OBJ && thisv.u.o && thisv.u.o->is_subtle)) return crypto_reject(vm, p, "TypeError", "Illegal invocation");
@@ -3470,6 +3837,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
             promise_settle(vm, p, 1, v_obj(k));
             return v_obj(p);
         }
+        if (!strcmp(alg, "X25519")) { if (x25519_generate_key(vm, p, argc, argv, alg)) return v_obj(p); }
         if (!strcmp(alg, "ED25519")) { if (ed_generate_key(vm, p, argc, argv, alg)) return v_obj(p); }
         if (!strcmp(alg, "ECDSA") || !strcmp(alg, "ECDH")) { if (ec_generate_key(vm, p, argc, argv, alg)) return v_obj(p); }
         if (rsa_alg_kind_upper(alg) >= 0) { if (rsa_generate_key(vm, p, argc, argv, alg)) return v_obj(p); }
@@ -3483,6 +3851,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         int extractable = value_to_bool(argv[3]);
         int fk = crypto_format_kind(fmt);
         if (fk == 0) { free(fmt); free(alg); return crypto_reject(vm, p, "TypeError", "Invalid KeyFormat enum value"); }
+        if (!strcmp(alg, "X25519")) { if (x25519_import_any(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
         if (!strcmp(alg, "ED25519")) { if (ed_import_any(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
         if (!strcmp(alg, "ECDSA") || !strcmp(alg, "ECDH")) { if (ec_import_any(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
         if (!strcmp(fmt, "jwk")) { if (rsa_import_jwk(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
@@ -3528,11 +3897,12 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         char *fmt = value_to_cstring(vm, argv[0]);
         int fk = crypto_format_kind(fmt);
         if (fk == 0) { free(fmt); return crypto_reject(vm, p, "TypeError", "Invalid KeyFormat enum value"); }
-        { int ek_, ec_, ep_, edp_; int isec_ = crypto_key_valid(argv[1]) && ec_key_info(vm, argv[1], &ek_, &ec_, &ep_);
+        { int ek_, ec_, ep_, edp_, exp_; int isec_ = crypto_key_valid(argv[1]) && ec_key_info(vm, argv[1], &ek_, &ec_, &ep_);
           int ised_ = crypto_key_valid(argv[1]) && ed_key_info(vm, argv[1], &edp_);
-          if (!strcmp(fmt, "jwk")) { if (ised_) { if (ed_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (isec_) { if (ec_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (rsa_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); }
-          if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8")) { if (ised_) { if (ed_export_der(vm, p, argv[1], fmt)) return v_obj(p); } else if (isec_) { if (ec_export_der(vm, p, argv[1], fmt)) return v_obj(p); } else if (rsa_export_der(vm, p, argv[1], fmt)) return v_obj(p); }
-          if (fk == 1) { char *fd_ = xstrdup(fmt); if (ised_ && ed_export_raw(vm, p, argv[1], fd_)) return v_obj(p); if (!ised_) { char *fd2_ = xstrdup(fmt); if (ec_export_raw(vm, p, argv[1], fd2_)) return v_obj(p); } }
+          int isx_ = crypto_key_valid(argv[1]) && x25519_key_info(vm, argv[1], &exp_);
+          if (!strcmp(fmt, "jwk")) { if (isx_) { if (x25519_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (ised_) { if (ed_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (isec_) { if (ec_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (rsa_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); }
+          if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8")) { if (isx_) { if (x25519_export_der(vm, p, argv[1], fmt)) return v_obj(p); } else if (ised_) { if (ed_export_der(vm, p, argv[1], fmt)) return v_obj(p); } else if (isec_) { if (ec_export_der(vm, p, argv[1], fmt)) return v_obj(p); } else if (rsa_export_der(vm, p, argv[1], fmt)) return v_obj(p); }
+          if (fk == 1) { char *fd_ = xstrdup(fmt); if (isx_ && x25519_export_raw(vm, p, argv[1], fd_)) return v_obj(p); if (ised_ && ed_export_raw(vm, p, argv[1], fd_)) return v_obj(p); if (!ised_ && !isx_) { char *fd2_ = xstrdup(fmt); if (ec_export_raw(vm, p, argv[1], fd2_)) return v_obj(p); } }
         }
         if (fk != 1) { free(fmt); return crypto_reject(vm, p, "NotSupportedError", "Unsupported key export format"); }
         free(fmt);
@@ -3644,6 +4014,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         int iskey = id == B_SUBTLE_DERIVEKEY;
         if (argc < (iskey ? 5 : 3)) return crypto_reject(vm, p, "TypeError", iskey ? "Failed to execute 'deriveKey' on 'SubtleCrypto': 5 arguments required" : "Failed to execute 'deriveBits' on 'SubtleCrypto': 3 arguments required");
         char *alg = crypto_alg_upper(vm, argv[0]);
+        if (!strcmp(alg, "X25519")) { if (x25519_derive_op(vm, p, iskey, argc, argv, alg)) return v_obj(p); }
         if (!strcmp(alg, "ECDH")) { if (ec_ecdh_op(vm, p, iskey, argc, argv, alg)) return v_obj(p); }
         if (strcmp(alg, "PBKDF2") && strcmp(alg, "HKDF")) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported key derivation algorithm"); }
         int is_hkdf = !strcmp(alg, "HKDF");
