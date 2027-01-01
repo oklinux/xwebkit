@@ -737,6 +737,7 @@ static Value modc_spawn_async(VM *vm, int argc, Value *argv, int is_exec, int al
     modc_argv_free(&ex); modc_opts_free(&o); free(command);
     return cpv;
 }
+static int mcl_kill_in_childproto(VM *vm, Value thisv, int argc, Value *argv);
 static Obj *modc_child_proto(VM *vm) {
     Value pv = env_get(vm->global, "\001child_process_proto");
     if (!vm_stopped(vm) && pv.t == V_OBJ && pv.u.o) return pv.u.o;
@@ -759,6 +760,8 @@ static Obj *modc_child_proto(VM *vm) {
 }
 static Value modc_cp_method(VM *vm, Value thisv, int argc, Value *argv, const char *name) {
     if (!strcmp(name, "kill")) {
+        if (thisv.t == V_OBJ && thisv.u.o && thisv.u.o->helper_items.t == V_NUM)
+            return v_bool(mcl_kill_in_childproto(vm, thisv, argc, argv));
         if (thisv.t == V_OBJ && thisv.u.o) obj_set(thisv.u.o, "killed", v_bool(0));
         return v_bool(0);
     }

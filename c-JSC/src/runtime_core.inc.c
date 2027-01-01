@@ -311,6 +311,7 @@ static Obj *gc_objects = NULL;
 static size_t gc_object_count = 0;
 static int obj_internal_hidden_key(Obj *o, const char *key) {
     if (!o || !key) return 0;
+    if (key[0] == '\001') return 1;
     if (o->is_arraybuffer && !strcmp(key, "__bytes")) return 1;
     if (o->is_formdata && !strcmp(key, "__fd_entries")) return 1;
     if (o->is_headers && !strcmp(key, "__headers")) return 1;

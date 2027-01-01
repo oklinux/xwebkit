@@ -43,6 +43,7 @@ static void modnet_gc_mark(void) {
 static Obj *modnet_socket_proto(VM *vm);
 static Obj *modnet_server_proto(VM *vm);
 static Value modnet_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static void mcl_worker_on_listen(VM *vm, const char *addr, int port, const char *path);
 
 static NetSock *net_find(VM *vm, Value thisv) {
     if (thisv.t != V_OBJ || !thisv.u.o) return NULL;
@@ -188,6 +189,20 @@ static Value net_make_socket_obj(VM *vm, NetSock **outns) {
 static void net_emit_task(VM *vm, const char *name, double mode, Value data) {
     Value fn = modx_fn(vm, name, mode, data);
     task_push_fn(vm, fn, 0, NULL);
+}
+static void modnet_cluster_close_servers(VM *vm) {
+    if (!vm) return;
+    for (int i = 0; i < net_sock_count; i++) {
+        NetSock *ns = net_socks[i];
+        if (!ns || ns->destroyed || !ns->is_server || !ns->listening) continue;
+        if (ns->fd >= 0) { close(ns->fd); ns->fd = -1; }
+        ns->listening = 0;
+        if (ns->obj) {
+            obj_set(ns->obj, "listening", v_bool(0));
+            net_emit_task(vm, "netServerClose", 12123, v_obj(ns->obj));
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); return; }
+        }
+    }
 }
 static void net_sock_do_connect(VM *vm, NetSock *ns, const char *host, int port, const char *path, int *err_out) {
     *err_out = 0;
@@ -515,6 +530,9 @@ static Value net_listen_impl(VM *vm, Value thisv, int argc, Value *argv) {
                 fd = socket(ai2->ai_family, ai2->ai_socktype, ai2->ai_protocol);
                 if (fd < 0) { err = errno; continue; }
                 int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+                if (getenv("CJSC_CLUSTER_REUSEPORT")) setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
                 if (bind(fd, ai2->ai_addr, ai2->ai_addrlen) != 0) { err = errno; close(fd); fd = -1; continue; }
                 if (listen(fd, backlog) != 0) { err = errno; close(fd); fd = -1; continue; }
                 break;
@@ -527,6 +545,7 @@ static Value net_listen_impl(VM *vm, Value thisv, int argc, Value *argv) {
     ns->fd = fd; ns->listening = 1; ns->destroyed = 0; ns->close_emitted = 0;
     obj_set(ns->obj, "listening", v_bool(1));
     net_sock_local_remote(ns);
+    mcl_worker_on_listen(vm, ns->local_addr, ns->local_port, ns->path);
     if (value_is_callable_value(cb)) {
         Value a[2] = { v_str("listening"), cb };
         modn_events_method(vm, v_obj(ns->obj), 2, a, 4001, "once");
