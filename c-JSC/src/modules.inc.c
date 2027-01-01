@@ -2279,6 +2279,8 @@ static Obj *mph_make_module(VM *vm);
 static Value mph_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *mdce_make_module(VM *vm);
 static Value mdce_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Obj *mahx_make_module(VM *vm);
+static Value mahx_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *modmore_make_tty(VM *vm);
 static Obj *modmore_make_domain(VM *vm);
 static Obj *modmore_make_stream_web(VM *vm);
@@ -6397,7 +6399,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     else if (!strcmp(name, "tty")) exp = modmore_make_tty(vm);
     else if (!strcmp(name, "domain")) exp = modmore_make_domain(vm);
     else if (!strcmp(name, "stream/web")) exp = modmore_make_stream_web(vm);
-    else if (!strcmp(name, "async_hooks")) exp = modmore_make_async_hooks(vm);
+    else if (!strcmp(name, "async_hooks")) exp = mahx_make_module(vm);
     else if (!strcmp(name, "console")) exp = mctr_make_console_module(vm);
     else if (!strcmp(name, "repl")) exp = mctr_make_repl_module(vm);
     else if (!strcmp(name, "test")) exp = mte2_finalize_test_module(vm, mctr_make_test_module(vm));
@@ -6731,6 +6733,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 16100 && mode < 16200) return mve2_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 16200 && mode < 16300) return mph_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 16300 && mode < 16400) return mdce_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 16400 && mode < 16500) return mahx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15300 && mode < 15400) return mnetx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12000 && mode < 12200) return modnet_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 11000 && mode < 11200) return modc_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7738,3 +7741,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_vm_extra.inc.c"
 #include "node_perf_hooks_extra.inc.c"
 #include "node_diagnostics_channel_extra.inc.c"
+#include "node_async_hooks_extra.inc.c"
