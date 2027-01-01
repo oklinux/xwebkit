@@ -4,6 +4,8 @@ static Value mctr_native(VM *vm, Value thisv, int argc, Value *argv, double mode
 static Obj *mctr_make_console_module(VM *vm);
 static Obj *mctr_make_repl_module(VM *vm);
 static Obj *mctr_make_test_module(VM *vm);
+static void mte2_augment_ctx(VM *vm, Obj *ctx);
+static void mte2_on_finish_ctx(VM *vm, Value ctx, Value err);
 
 static Value mctr_hidden(VM *vm, const char *key) {
     Value v = env_get(vm->global, key);
@@ -1268,6 +1270,7 @@ static Value mctr_test_make_ctx(VM *vm, Value st, Value op) {
     }
     obj_set(ctx, "assert", v_obj(ta));
     obj_set(ctx, "mock", mctr_test_mock_object(vm));
+    mte2_augment_ctx(vm, ctx);
     return v_obj(ctx);
 }
 static Value mctr_test_make_promise_resolved(VM *vm, Value val) {
@@ -1339,6 +1342,7 @@ static Value mctr_test_async_cb(VM *vm, Value thisv, int argc, Value *argv, doub
     return v_undef();
 }
 static void mctr_test_finish_current(VM *vm, Value st, Value op, Value ctx, Value err) {
+    mte2_on_finish_ctx(vm, ctx, err);
     /* run afterEach chain */
     Value ae = get_property(vm, op, "ae");
     if (vm_stopped(vm)) { mctr_take_ex(vm); ae = v_undef(); }

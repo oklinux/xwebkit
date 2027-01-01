@@ -179,6 +179,10 @@ static Value modmore_vm_compile_function(VM *vm, int argc, Value *argv) {
         vm_throw_type(vm, "compileFunction did not produce a function");
         return v_undef();
     }
+    if (r.t == V_OBJ && r.u.o) {
+        Prop *np = obj_find_prop(r.u.o, "name");
+        if (np) np->val = v_str("");
+    }
     return r;
 }
 static Value modmore_vm_promise_value(VM *vm, Value v) {
@@ -231,7 +235,16 @@ static Value modmore_vm_native(VM *vm, Value thisv, int argc, Value *argv, doubl
         if (proto.t == V_OBJ && proto.u.o) self->proto = proto.u.o;
         Value codev = argc > 0 ? argv[0] : v_undef();
         Value opts = argc > 1 ? argv[1] : v_undef();
-        if (codev.t != V_STR) { vm_throw_type(vm, "The \"code\" argument must be of type string"); return v_undef(); }
+        if (codev.t != V_STR) {
+            Value sv = value_to_string(vm, codev);
+            if (vm_stopped(vm)) return v_undef();
+            codev = sv.t == V_STR ? sv : v_str("");
+        }
+        if (opts.t == V_STR) {
+            Obj *no = obj_new(OBJ_OBJECT);
+            obj_set(no, "filename", opts);
+            opts = v_obj(no);
+        }
         {
             char *check = xstrdup(codev.u.s ? codev.u.s : "");
             Parser cp; memset(&cp, 0, sizeof(cp)); cp.src = check;
@@ -244,6 +257,18 @@ static Value modmore_vm_native(VM *vm, Value thisv, int argc, Value *argv, doubl
         if (vm_stopped(vm)) { free(fnm); return v_undef(); }
         obj_set(self, "\001filename", v_str(fnm ? fnm : "evalmachine.<anonymous>"));
         free(fnm);
+        Value srcu = v_undef(), mapu = v_undef();
+        if (opts.t == V_OBJ && opts.u.o) {
+            Value sv2 = get_property(vm, opts, "sourceURL");
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); } else if (sv2.t == V_STR) srcu = sv2;
+            Value mv2 = get_property(vm, opts, "sourceMapURL");
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); } else if (mv2.t == V_STR) mapu = mv2;
+            Value cdata = get_property(vm, opts, "cachedData");
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+            else if (cdata.t == V_OBJ && cdata.u.o) obj_set(self, "\001cached_rejected", v_bool(0));
+        }
+        obj_set(self, "sourceURL", srcu);
+        obj_set(self, "sourceMapURL", mapu);
         return v_obj(self);
     }
     if (mode >= 12610 && mode < 12620) {

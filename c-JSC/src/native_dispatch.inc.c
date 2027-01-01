@@ -21163,6 +21163,98 @@ double w = 0, h = 0; if (argc > 0 && argv[0].t == V_OBJ) { Value wv = get_proper
         o->entry_count--;
         return v_bool(1);
     }
+    case B_WEAKSET_UNION: case B_WEAKSET_INTERSECTION: case B_WEAKSET_DIFFERENCE:
+    case B_WEAKSET_ISSUBSET: case B_WEAKSET_ISSUPERSET: case B_WEAKSET_ISDISJOINT: {
+        int op = id == B_WEAKSET_UNION ? 0 : id == B_WEAKSET_INTERSECTION ? 1 : id == B_WEAKSET_DIFFERENCE ? 2 :
+                 id == B_WEAKSET_ISSUBSET ? 3 : id == B_WEAKSET_ISSUPERSET ? 4 : 5;
+        Obj *self = weak_collection_receiver(vm, thisv, 0, "union");
+        if (!self) return v_undef();
+        Value other = argc > 0 ? argv[0] : v_undef();
+        if (other.t != V_OBJ || !other.u.o || value_is_primitive_value(other)) {
+            vm_throw_type(vm, id == B_WEAKSET_UNION || id == B_WEAKSET_INTERSECTION || id == B_WEAKSET_DIFFERENCE ? "The \"other\" argument must be an object" : "The \"other\" argument must be a Set-like object");
+            return v_undef();
+        }
+        Value szv = get_property(vm, other, "size");
+        if (vm_stopped(vm)) return v_undef();
+        if (szv.t != V_NUM) { vm_throw_type(vm, "The \"other\" argument must be a Set-like object"); return v_undef(); }
+        double osize = szv.u.n;
+        Value hasf = get_property(vm, other, "has");
+        if (vm_stopped(vm)) return v_undef();
+        if (!value_is_callable_value(hasf)) { vm_throw_type(vm, "The \"other\" argument must be a Set-like object"); return v_undef(); }
+        if (id == B_WEAKSET_ISSUBSET && (double)self->entry_count > osize) return v_bool(0);
+        Obj *res = NULL;
+        if (op <= 2) { res = obj_new(OBJ_SET); res->proto = vm->set_proto; }
+        if (op == 4) {
+            /* superset: every key of other is in self; obtain other keys */
+            Value keysf = get_property(vm, other, "keys");
+            if (vm_stopped(vm)) return v_undef();
+            if (!value_is_callable_value(keysf)) { vm_throw_type(vm, "The \"other\" argument must be a Set-like object"); return v_undef(); }
+            Value it = call_value(vm, keysf, other, 0, NULL);
+            if (vm_stopped(vm)) return v_undef();
+            while (1) {
+                Value nx = get_property(vm, it, "next");
+                if (vm_stopped(vm)) return v_undef();
+                if (!value_is_callable_value(nx)) { vm_throw_type(vm, "Iterator is not an object"); return v_undef(); }
+                Value r = call_value(vm, nx, it, 0, NULL);
+                if (vm_stopped(vm)) return v_undef();
+                Value done = get_property(vm, r, "done");
+                if (vm_stopped(vm)) return v_undef();
+                if (done.t == V_BOOL && done.u.b) break;
+                Value v = get_property(vm, r, "value");
+                if (vm_stopped(vm)) return v_undef();
+                if (v.t != V_OBJ || !v.u.o || value_is_primitive_value(v)) return v_bool(0);
+                if (map_find(self, v) < 0) return v_bool(0);
+            }
+            return v_bool(1);
+        }
+        if (op == 5) {
+            for (int i = 0; i < self->entry_count; i++) {
+                Value v = self->keys[i];
+                Value a = v;
+                Value r = call_value(vm, hasf, other, 1, &a);
+                if (vm_stopped(vm)) return v_undef();
+                if (value_to_bool(r)) return v_bool(0);
+            }
+            return v_bool(1);
+        }
+        for (int i = 0; i < self->entry_count; i++) {
+            Value v = self->keys[i];
+            if (op == 0) { if (map_find(res, v) < 0) map_entry_push(res, v, v_bool(1)); }
+            else {
+                Value a = v;
+                Value r = call_value(vm, hasf, other, 1, &a);
+                if (vm_stopped(vm)) return v_undef();
+                int hasit = value_to_bool(r);
+                if (op == 1 && hasit) { if (map_find(res, v) < 0) map_entry_push(res, v, v_bool(1)); }
+                if (op == 2 && !hasit) { if (map_find(res, v) < 0) map_entry_push(res, v, v_bool(1)); }
+                if (op == 3 && !hasit) return v_bool(0);
+            }
+        }
+        if (op == 3) return v_bool(1);
+        if (op == 0) {
+            /* union also adds other's keys */
+            Value keysf = get_property(vm, other, "keys");
+            if (vm_stopped(vm)) return v_undef();
+            if (!value_is_callable_value(keysf)) { vm_throw_type(vm, "The \"other\" argument must be a Set-like object"); return v_undef(); }
+            Value it = call_value(vm, keysf, other, 0, NULL);
+            if (vm_stopped(vm)) return v_undef();
+            while (1) {
+                Value nx = get_property(vm, it, "next");
+                if (vm_stopped(vm)) return v_undef();
+                if (!value_is_callable_value(nx)) { vm_throw_type(vm, "Iterator is not an object"); return v_undef(); }
+                Value r = call_value(vm, nx, it, 0, NULL);
+                if (vm_stopped(vm)) return v_undef();
+                Value done = get_property(vm, r, "done");
+                if (vm_stopped(vm)) return v_undef();
+                if (done.t == V_BOOL && done.u.b) break;
+                Value v = get_property(vm, r, "value");
+                if (vm_stopped(vm)) return v_undef();
+                if (v.t != V_OBJ || !v.u.o || value_is_primitive_value(v)) { vm_throw_type(vm, "Invalid value used in weak set"); return v_undef(); }
+                if (map_find(res, v) < 0) map_entry_push(res, v, v_bool(1));
+            }
+        }
+        return v_obj(res);
+    }
     case B_WEAKSET_ADD: {
         Obj *o = weak_collection_receiver(vm, thisv, 0, "add");
         if (!o) return v_undef();

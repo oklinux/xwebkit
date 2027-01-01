@@ -235,6 +235,12 @@ static void init_builtins(VM *vm) {
     def_native(vm->weakset_proto, "add", B_WEAKSET_ADD);
     def_native(vm->weakset_proto, "has", B_WEAKSET_HAS);
     def_native(vm->weakset_proto, "delete", B_WEAKSET_DELETE);
+    def_native(vm->weakset_proto, "union", B_WEAKSET_UNION);
+    def_native(vm->weakset_proto, "intersection", B_WEAKSET_INTERSECTION);
+    def_native(vm->weakset_proto, "difference", B_WEAKSET_DIFFERENCE);
+    def_native(vm->weakset_proto, "isSubsetOf", B_WEAKSET_ISSUBSET);
+    def_native(vm->weakset_proto, "isSupersetOf", B_WEAKSET_ISSUPERSET);
+    def_native(vm->weakset_proto, "isDisjointFrom", B_WEAKSET_ISDISJOINT);
     def_native(vm->weakref_proto, "deref", B_WEAKREF_DEREF);
     obj_set(vm->weakref_proto, "Symbol.\037toStringTag", v_str("WeakRef"));
     { Prop *wp = obj_find_prop(vm->weakref_proto, "Symbol.\037toStringTag"); if (wp) { wp->writable = 0; wp->enumerable = 0; wp->configurable = 1; } }
