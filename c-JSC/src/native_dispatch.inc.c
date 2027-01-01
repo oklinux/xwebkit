@@ -15529,23 +15529,26 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
     }
     case B_T_INST_UNTIL: case B_T_INST_SINCE: case B_T_DATE_UNTIL: case B_T_DATE_SINCE: case B_T_TIME_UNTIL: case B_T_TIME_SINCE: case B_T_PDT_UNTIL: case B_T_PDT_SINCE: case B_T_ZDT_UNTIL: case B_T_ZDT_SINCE: case B_T_INST_EQUALS: case B_T_DATE_EQUALS: case B_T_TIME_EQUALS: case B_T_PDT_EQUALS: case B_T_ZDT_EQUALS: {
         if (thisv.t != V_OBJ || argc < 1) return v_undef();
-        int kind = (id == B_T_INST_UNTIL || id == B_T_INST_SINCE) ? 1 : (id == B_T_DATE_UNTIL || id == B_T_DATE_SINCE || id == B_T_DATE_EQUALS) ? 2 : (id == B_T_TIME_UNTIL || id == B_T_TIME_SINCE || id == B_T_TIME_EQUALS) ? 3 : (id == B_T_PDT_UNTIL || id == B_T_PDT_SINCE || id == B_T_PDT_EQUALS) ? 4 : (id == B_T_ZDT_UNTIL || id == B_T_ZDT_SINCE || id == B_T_ZDT_EQUALS) ? 5 : 1;
-        if (id == B_T_INST_EQUALS || id == B_T_DATE_EQUALS || id == B_T_TIME_EQUALS || id == B_T_PDT_EQUALS || id == B_T_ZDT_EQUALS) {
+        int kind = (id == B_T_INST_UNTIL || id == B_T_INST_SINCE || id == B_T_INST_EQUALS) ? 1 : (id == B_T_DATE_UNTIL || id == B_T_DATE_SINCE || id == B_T_DATE_EQUALS) ? 2 : (id == B_T_TIME_UNTIL || id == B_T_TIME_SINCE || id == B_T_TIME_EQUALS) ? 3 : (id == B_T_PDT_UNTIL || id == B_T_PDT_SINCE || id == B_T_PDT_EQUALS) ? 4 : 5;
+        if (id == B_T_ZDT_EQUALS) {
+            Value o = t_coerce_t(vm, argv[0], 5);
+            if (vm_stopped(vm) || o.t != V_OBJ) return v_bool(0);
+            char *tz1 = value_to_cstring(vm, get_property(vm, thisv, "timeZoneId"));
+            char *tz2 = value_to_cstring(vm, get_property(vm, o, "timeZoneId"));
+            int eqtz = !strcmp(tz1, tz2); free(tz1); free(tz2);
+            return v_bool(eqtz && value_to_number(get_property(vm, thisv, "epochMilliseconds")) == value_to_number(get_property(vm, o, "epochMilliseconds")));
+        }
+        if (id == B_T_INST_EQUALS || id == B_T_DATE_EQUALS || id == B_T_TIME_EQUALS || id == B_T_PDT_EQUALS) {
             Value o = t_diff_obj(vm, thisv, argv[0], kind, 0);
             Value ems = get_property(vm, o, "days"), h = get_property(vm,o,"hours"), mi=get_property(vm,o,"minutes"), se=get_property(vm,o,"seconds"), ms=get_property(vm,o,"milliseconds");
             return v_bool(value_to_number(ems)==0 && value_to_number(h)==0 && value_to_number(mi)==0 && value_to_number(se)==0 && value_to_number(ms)==0);
         }
         int neg = id == B_T_INST_UNTIL || id == B_T_DATE_UNTIL || id == B_T_TIME_UNTIL || id == B_T_PDT_UNTIL || id == B_T_ZDT_UNTIL;
-        if (kind == 2 && argc > 1 && argv[1].t == V_OBJ) {
-            Value lu = get_property(vm, argv[1], "largestUnit");
-            if (lu.t != V_UNDEF && lu.t != V_NULL) {
-                char *us = value_to_cstring(vm, lu);
-                int r = !strcmp(us, "auto") ? 3 : t_unit_rank_str(us); free(us);
-                if (r < 0 || r > 3) { vm_throw_named(vm, "RangeError", "Invalid unit"); return v_undef(); }
-                return t_diff_pdate_units(vm, thisv, argv[0], neg, r);
-            }
-        }
-        return t_diff_obj(vm, thisv, argv[0], kind, neg);
+        Value optv = argc > 1 ? argv[1] : v_undef();
+        if (kind == 1) return t_diff_instant_opt(vm, thisv, argv[0], neg, optv);
+        if (kind == 2) return t_diff_pdate_opt(vm, thisv, argv[0], neg, optv);
+        if (kind == 3) return t_diff_ptime_opt(vm, thisv, argv[0], neg, optv);
+        return t_diff_pdt_opt(vm, thisv, argv[0], neg, optv, kind);
     }
     case B_T_INST_ROUND: {
         if (thisv.t != V_OBJ) return v_undef();
@@ -15649,7 +15652,7 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
         else if (id == B_T_DUR_WITH && argc>0 && argv[0].t==V_OBJ) for(int i=0;i<10;i++){ Value v=get_property(vm,argv[0],names[i]); if(v.t!=V_UNDEF) f[i]=value_to_number(v); }
         return v_obj(t_make_dur(f));
     }
-    case B_T_DUR_TOTAL: { if (thisv.t != V_OBJ) return v_num(0); double f[10]; const char *names[10]={"years","months","weeks","days","hours","minutes","seconds","milliseconds","microseconds","nanoseconds"}; for(int i=0;i<10;i++) f[i]=value_to_number(get_property(vm,thisv,names[i])); double ms=((f[0]*365.0+f[1]*30.0+f[2]*7.0+f[3])*86400000.0)+f[4]*3600000.0+f[5]*60000.0+f[6]*1000.0+f[7]+f[8]/1000.0+f[9]/1e6; Value uv = argc ? argv[0] : v_undef(); if (uv.t == V_OBJ) uv = get_property(vm, uv, "unit"); char *u = (uv.t != V_UNDEF && uv.t != V_NULL) ? value_to_cstring(vm, uv) : xstrdup("millisecond"); double r = strstr(u,"year")?ms/(365.0*86400000.0):strstr(u,"month")?ms/(30.0*86400000.0):strstr(u,"week")?ms/(7.0*86400000.0):strstr(u,"day")?ms/86400000.0:strstr(u,"hour")?ms/3600000.0:strstr(u,"minute")?ms/60000.0:strstr(u,"second")?ms/1000.0:ms; free(u); return v_num(r); }
+    case B_T_DUR_TOTAL: { if (thisv.t != V_OBJ) return v_num(0); return t_dur_total_fn(vm, thisv, argc ? argv[0] : v_undef()); }
     case B_T_NOW_INST: return v_obj(t_make_instant(vm, (double)time(NULL) * 1000.0));
     case B_T_NOW_TZ: return v_str("UTC");
     case B_T_NOW_DATE: { time_t tt=time(NULL); struct tm tm; gmtime_r(&tt,&tm); return v_obj(t_make_pdate(tm.tm_year+1900,tm.tm_mon+1,tm.tm_mday)); }
@@ -15733,6 +15736,53 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
     case B_T_CAL_MDF: { int rj = t_overflow_reject(vm, argc > 1 ? argv[1] : v_undef()); if (vm_stopped(vm)) return v_undef(); return v_obj(t_parse_md_ov(vm, argc ? argv[0] : v_undef(), rj)); }
     case B_T_CAL_ADD: { Obj *o = t_add_obj(vm, argc ? argv[0] : v_undef(), argc > 1 ? argv[1] : v_undef(), 1, 2); return v_obj(o); }
     case B_T_CAL_UNTIL: { return t_diff_obj(vm, argc > 1 ? argv[1] : v_undef(), argc ? argv[0] : v_undef(), 2, 0); }
+    case B_T_WITH_CAL: {
+        if (thisv.t != V_OBJ) return v_undef();
+        char *cal = NULL;
+        if (argc > 0) {
+            if (argv[0].t == V_STR) cal = value_to_cstring(vm, argv[0]);
+            else if (argv[0].t == V_OBJ) { Value idv = get_property(vm, argv[0], "id"); if (idv.t == V_STR) cal = value_to_cstring(vm, idv); }
+        }
+        if (!cal || strcmp(cal, "iso8601")) { free(cal); vm_throw_named(vm, "RangeError", "Invalid calendar"); return v_undef(); }
+        free(cal);
+        char *ty = value_to_cstring(vm, get_property(vm, thisv, "__t"));
+        if (!strcmp(ty, "pdate")) { free(ty); return v_obj(t_make_pdate((int)value_to_number(get_property(vm,thisv,"year")), (int)value_to_number(get_property(vm,thisv,"month")), (int)value_to_number(get_property(vm,thisv,"day")))); }
+        if (!strcmp(ty, "pdt")) { free(ty); double tv[6] = { value_to_number(get_property(vm,thisv,"hour")), value_to_number(get_property(vm,thisv,"minute")), value_to_number(get_property(vm,thisv,"second")), value_to_number(get_property(vm,thisv,"millisecond")), value_to_number(get_property(vm,thisv,"microsecond")), value_to_number(get_property(vm,thisv,"nanosecond")) }; return v_obj(t_make_pdt((int)value_to_number(get_property(vm,thisv,"year")), (int)value_to_number(get_property(vm,thisv,"month")), (int)value_to_number(get_property(vm,thisv,"day")), tv)); }
+        if (!strcmp(ty, "zdt")) { free(ty); char *tz = value_to_cstring(vm, get_property(vm, thisv, "timeZoneId")); double off = value_to_number(get_property(vm, thisv, "offsetNanoseconds")); double ms = value_to_number(get_property(vm, thisv, "epochMilliseconds")); Obj *o = t_make_zdt_off(vm, ms, tz, off); free(tz); return v_obj(o); }
+        free(ty); return thisv;
+    }
+    case B_T_WITH_PT: {
+        if (thisv.t != V_OBJ) return v_undef();
+        char *ty = value_to_cstring(vm, get_property(vm, thisv, "__t"));
+        double tv[6] = {0,0,0,0,0,0};
+        if (argc > 0 && argv[0].t != V_UNDEF && argv[0].t != V_NULL) { t_obj_time(vm, argv[0], tv); }
+        if (!t_validate_time(vm, tv, 1)) { free(ty); return v_undef(); }
+        int y = (int)value_to_number(get_property(vm, thisv, "year")), m = (int)value_to_number(get_property(vm, thisv, "month")), d = (int)value_to_number(get_property(vm, thisv, "day"));
+        if (!strcmp(ty, "pdt")) { free(ty); return v_obj(t_make_pdt(y, m, d, tv)); }
+        if (!strcmp(ty, "zdt")) {
+            free(ty);
+            char *tz = value_to_cstring(vm, get_property(vm, thisv, "timeZoneId")); double off = value_to_number(get_property(vm, thisv, "offsetNanoseconds"));
+            Obj *o = t_make_zdt_off(vm, t_pdt_ms(y, m, d, tv) - off / 1000000.0, tz, off); free(tz); return v_obj(o);
+        }
+        free(ty); return v_undef();
+    }
+    case B_T_ZDT_WITH_TZ: {
+        if (thisv.t != V_OBJ) return v_undef();
+        char *tz = NULL;
+        if (argc > 0) { if (argv[0].t == V_STR) tz = value_to_cstring(vm, argv[0]); else if (argv[0].t == V_OBJ) { Value idv = get_property(vm, argv[0], "id"); if (idv.t == V_STR) tz = value_to_cstring(vm, idv); } }
+        if (!tz || !*tz) { free(tz); vm_throw_named(vm, "RangeError", "Invalid time zone"); return v_undef(); }
+        double ms = value_to_number(get_property(vm, thisv, "epochMilliseconds")); double off = t_tz_offset_ns_of_id(tz);
+        Obj *o = t_make_zdt_off(vm, ms, tz, off); free(tz); return v_obj(o);
+    }
+    case B_T_ZDT_START: {
+        if (thisv.t != V_OBJ) return v_undef();
+        int y = (int)value_to_number(get_property(vm, thisv, "year")), m = (int)value_to_number(get_property(vm, thisv, "month")), d = (int)value_to_number(get_property(vm, thisv, "day"));
+        double tv[6] = {0,0,0,0,0,0}; char *tz = value_to_cstring(vm, get_property(vm, thisv, "timeZoneId")); double off = value_to_number(get_property(vm, thisv, "offsetNanoseconds"));
+        Obj *o = t_make_zdt_off(vm, t_pdt_ms(y, m, d, tv) - off / 1000000.0, tz, off); free(tz); return v_obj(o);
+    }
+    case B_T_ZDT_TRANS: return v_null();
+    case B_T_DATE_TO_YM: return v_obj(t_make_ym((int)value_to_number(get_property(vm,thisv,"year")), (int)value_to_number(get_property(vm,thisv,"month"))));
+    case B_T_DATE_TO_MD: return v_obj(t_make_md((int)value_to_number(get_property(vm,thisv,"month")), (int)value_to_number(get_property(vm,thisv,"day"))));
     case B_FORM_VALIDATE: {
         if (thisv.t != V_OBJ) return v_bool(1);
         Value vv = get_property(vm, thisv, "validity"); if (vv.t == V_OBJ) { const char *vf[] = { "valueMissing","typeMismatch","patternMismatch","tooLong","tooShort","rangeUnderflow","rangeOverflow","stepMismatch","badInput","customError" }; for (size_t vi = 0; vi < sizeof(vf)/sizeof(vf[0]); vi++) obj_set(vv.u.o, vf[vi], v_bool(0)); }
