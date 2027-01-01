@@ -2183,6 +2183,13 @@ static Value moddg_native(VM *vm, Value thisv, int argc, Value *argv, double mod
 static Obj *moddn_make_module(VM *vm);
 static Obj *moddn_make_promises_module(VM *vm);
 static Value moddn_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Obj *modmore_make_vm(VM *vm);
+static Obj *modmore_make_v8(VM *vm);
+static Obj *modmore_make_tty(VM *vm);
+static Obj *modmore_make_domain(VM *vm);
+static Obj *modmore_make_stream_web(VM *vm);
+static Obj *modmore_make_async_hooks(VM *vm);
+static Value modmore_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 /* ---------- module factory ---------- */
 static Obj *modn_get_builtin_map(VM *vm) {
     Obj *cache = mod_cjs_cache_get(vm, 1);
@@ -2195,7 +2202,7 @@ static Obj *modn_get_builtin_map(VM *vm) {
 static const char *mod_node_builtin_name(const char *spec) {
     if (!spec) return NULL;
     if (!strncmp(spec, "node:", 5)) spec += 5;
-    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises",NULL};
+    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","path/posix","path/win32","assert/strict",NULL};
     for (int i = 0; names[i]; i++) if (!strcmp(spec, names[i])) return names[i];
     return NULL;
 }
@@ -2254,7 +2261,7 @@ static Obj *modn_make_os(VM *vm) {
 static Obj *modn_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     Obj *names = obj_new(OBJ_ARRAY);
-    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises",NULL};
+    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","path/posix","path/win32","assert/strict",NULL};
     for (int i = 0; bnames[i]; i++) array_push_raw(names, v_str(bnames[i]));
     obj_set(m, "builtinModules", v_obj(names));
     modn_def(m, "isBuiltin", 0);
@@ -6119,6 +6126,22 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     else if (!strcmp(name, "dgram")) exp = moddg_make_module(vm);
     else if (!strcmp(name, "dns")) exp = moddn_make_module(vm);
     else if (!strcmp(name, "dns/promises")) exp = moddn_make_promises_module(vm);
+    else if (!strcmp(name, "vm")) exp = modmore_make_vm(vm);
+    else if (!strcmp(name, "v8")) exp = modmore_make_v8(vm);
+    else if (!strcmp(name, "tty")) exp = modmore_make_tty(vm);
+    else if (!strcmp(name, "domain")) exp = modmore_make_domain(vm);
+    else if (!strcmp(name, "stream/web")) exp = modmore_make_stream_web(vm);
+    else if (!strcmp(name, "async_hooks")) exp = modmore_make_async_hooks(vm);
+    else if (!strcmp(name, "path/posix")) exp = modn_make_path(vm, 0);
+    else if (!strcmp(name, "path/win32")) exp = modn_make_path(vm, 1);
+    else if (!strcmp(name, "assert/strict")) {
+        Value av = mod_node_builtin_exports(vm, "assert");
+        if (av.t == V_OBJ && av.u.o) {
+            Value sv = get_property(vm, av, "strict");
+            if (!vm_stopped(vm) && sv.t == V_OBJ && sv.u.o) exp = sv.u.o;
+            else if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+        }
+    }
     else if (!strcmp(name, "url")) {
         exp = obj_new(OBJ_OBJECT);
         exp->proto = vm->object_proto;
@@ -6260,6 +6283,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         return v_bool(k == want);
     }
     /* extra Node modules (timers/readline/punycode/diagnostics_channel/perf_hooks) */
+    if (mode >= 12600 && mode < 12800) return modmore_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12500 && mode < 12600) return moddn_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12400 && mode < 12500) return moddg_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12200 && mode < 12400) return modhttp_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7159,3 +7183,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_http.inc.c"
 #include "node_dgram.inc.c"
 #include "node_dns.inc.c"
+#include "node_more.inc.c"

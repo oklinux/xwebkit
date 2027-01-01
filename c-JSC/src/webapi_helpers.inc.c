@@ -7298,7 +7298,8 @@ static void ws_send_frame(VM *vm, Value thisv, const char *data, size_t len, int
 static Obj *ws_sockets[64];
 static void modnet_gc_mark(void);
 static void moddg_gc_mark(void);
-static void gc_mark_extra_roots(void) { for (int i = 0; i < 64; i++) if (ws_sockets[i]) gc_mark_obj(ws_sockets[i]); modnet_gc_mark(); moddg_gc_mark(); }
+static void modmore_gc_mark(void);
+static void gc_mark_extra_roots(void) { for (int i = 0; i < 64; i++) if (ws_sockets[i]) gc_mark_obj(ws_sockets[i]); modnet_gc_mark(); moddg_gc_mark(); modmore_gc_mark(); }
 static char *ws_rbuf[64];
 static size_t ws_rlen[64];
 static int ws_count = 0;
