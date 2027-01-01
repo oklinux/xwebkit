@@ -2198,6 +2198,10 @@ static Value modcm_native(VM *vm, Value thisv, int argc, Value *argv, double mod
 static Obj *ncko_proto(VM *vm);
 static Value modko_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value modcc_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value ncea_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value ncea_ecdh_make_ctor(VM *vm);
+static Value ncea_dh_make_ctor(VM *vm);
+static Value ncea_dhg_make_ctor(VM *vm);
 static Obj *modmore_make_v8(VM *vm);
 static Obj *modmore_make_tty(VM *vm);
 static Obj *modmore_make_domain(VM *vm);
@@ -6109,8 +6113,22 @@ static Obj *modn_make_crypto(VM *vm) {
         obj_set(m, "webcrypto", wc);
         Value sv = get_property(vm, wc, "subtle");
         if (sv.t == V_OBJ && sv.u.o) obj_set(m, "subtle", sv);
-        modn_def(m, "getRandomValues", 13306);
+            modn_def(m, "getRandomValues", 13306);
     }
+    modn_def(m, "checkPrimeSync", 13730);
+    modn_def(m, "checkPrime", 13731);
+    modn_def(m, "generatePrimeSync", 13732);
+    modn_def(m, "generatePrime", 13733);
+    modn_def(m, "createECDH", 13700);
+    obj_set(m, "ECDH", ncea_ecdh_make_ctor(vm));
+    modn_def(m, "createDiffieHellman", 13710);
+    {
+        Value getdh = modn_new_fn("getDiffieHellman", 13712);
+        obj_set(m, "getDiffieHellman", getdh);
+        obj_set(m, "createDiffieHellmanGroup", getdh);
+    }
+    obj_set(m, "DiffieHellman", ncea_dh_make_ctor(vm));
+    obj_set(m, "DiffieHellmanGroup", ncea_dhg_make_ctor(vm));
     return m;
 }
 static Value mod_node_builtin_exports(VM *vm, const char *spec) {
@@ -6346,6 +6364,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         return v_bool(k == want);
     }
     /* extra Node modules (timers/readline/punycode/diagnostics_channel/perf_hooks) */
+    if (mode >= 13700 && mode < 13800) return ncea_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13500 && mode < 13700) return modfs_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13300 && mode < 13400) return modko_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13200 && mode < 13300) return modcc_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7265,3 +7284,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_crypto_keyobject.inc.c"
 #include "node_crypto_cipher.inc.c"
 #include "node_fs_extra.inc.c"
+#include "node_crypto_asym.inc.c"

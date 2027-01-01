@@ -1985,7 +1985,7 @@ static int crypto_format_kind(const char *fmt) {
     return 0;
 }
 /* ---------- w223: WebCrypto RSA bigint + JWK import/export + PKCS1/PSS/OAEP ---------- */
-#define RB_MAX 140
+#define RB_MAX 260
 typedef struct { uint32_t d[RB_MAX]; int n; } RBig;
 static void rb_norm(RBig *a) { while (a->n > 0 && a->d[a->n - 1] == 0) a->n--; }
 static void rb_zero(RBig *a) { memset(a, 0, sizeof(*a)); }
