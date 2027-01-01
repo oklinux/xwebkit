@@ -2183,7 +2183,7 @@ static Obj *modn_get_builtin_map(VM *vm) {
 static const char *mod_node_builtin_name(const char *spec) {
     if (!spec) return NULL;
     if (!strncmp(spec, "node:", 5)) spec += 5;
-    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer",NULL};
+    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises",NULL};
     for (int i = 0; names[i]; i++) if (!strcmp(spec, names[i])) return names[i];
     return NULL;
 }
@@ -2242,7 +2242,7 @@ static Obj *modn_make_os(VM *vm) {
 static Obj *modn_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     Obj *names = obj_new(OBJ_ARRAY);
-    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer",NULL};
+    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises",NULL};
     for (int i = 0; bnames[i]; i++) array_push_raw(names, v_str(bnames[i]));
     obj_set(m, "builtinModules", v_obj(names));
     modn_def(m, "isBuiltin", 0);
@@ -3632,6 +3632,1183 @@ static Obj *modb_make_buffer_module(VM *vm) {
     return mod;
 }
 
+/* ===================== Node stream (Readable/Writable/Duplex/Transform/PassThrough) ===================== */
+enum {
+    MODS_K_READABLE = 1, MODS_K_WRITABLE = 2, MODS_K_DUPLEX = 3, MODS_K_TRANSFORM = 4, MODS_K_PASSTHROUGH = 5
+};
+static const char *mods_ev_help = NULL;
+static Obj *mods_state_new(VM *vm, Value self, int kind) {
+    Obj *st = obj_new(OBJ_OBJECT);
+    obj_set(st, "\001kind", v_num(kind));
+    obj_set(st, "\001chunks", v_obj(obj_new(OBJ_ARRAY)));
+    obj_set(st, "\001endedIn", v_bool(0));
+    obj_set(st, "\001eof", v_bool(0));
+    obj_set(st, "\001endedOut", v_bool(0));
+    obj_set(st, "\001finished", v_bool(0));
+    obj_set(st, "\001closed", v_bool(0));
+    obj_set(st, "\001destroyed", v_bool(0));
+    obj_set(st, "\001flowing", v_bool(0));
+    obj_set(st, "\001objMode", v_bool(0));
+    obj_set(st, "\001fromSource", v_bool(0));
+    obj_set(st, "\001reading", v_bool(0));
+    obj_set(st, "\001inPump", v_bool(0));
+    obj_set(st, "\001pumpScheduled", v_bool(0));
+    obj_set(st, "\001finishScheduled", v_bool(0));
+    obj_set(st, "\001endScheduled", v_bool(0));
+    obj_set(st, "\001encoding", v_str(""));
+    obj_set(st, "\001encId", v_num(0));
+    obj_set(st, "\001highWaterMark", v_num(16384));
+    obj_set(st, "\001pipes", v_obj(obj_new(OBJ_ARRAY)));
+    obj_set(st, "\001defaultEncoding", v_str("utf8"));
+    if (self.t == V_OBJ && self.u.o)
+        obj_define_data(self.u.o, "\001stream_state", v_obj(st), 1, 0, 1);
+    return st;
+}
+static Obj *mods_state(VM *vm, Value self) {
+    if (self.t != V_OBJ || !self.u.o) return NULL;
+    Value sv = get_property(vm, self, "\001stream_state");
+    if (!vm_stopped(vm) && sv.t == V_OBJ && sv.u.o) return sv.u.o;
+    if (vm_stopped(vm) && vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; }
+    return NULL;
+}
+static int mods_geti(VM *vm, Obj *st, const char *k, int def) {
+    Value v = get_property(vm, v_obj(st), k);
+    if (vm_stopped(vm)) return def;
+    if (v.t == V_BOOL) return v.u.b ? 1 : 0;
+    if (v.t == V_NUM) return (int)v.u.n;
+    if (v.t == V_STR && v.u.s) return 1;
+    return def;
+}
+static double mods_getn(VM *vm, Obj *st, const char *k, double def) {
+    Value v = get_property(vm, v_obj(st), k);
+    if (vm_stopped(vm)) return def;
+    if (v.t == V_NUM) return v.u.n;
+    return def;
+}
+static void mods_seti(VM *vm, Obj *st, const char *k, int x) { obj_set(st, k, v_bool(x)); }
+static Obj *mods_chunks(VM *vm, Obj *st) {
+    Value cv = get_property(vm, v_obj(st), "\001chunks");
+    if (!vm_stopped(vm) && cv.t == V_OBJ && cv.u.o && cv.u.o->type == OBJ_ARRAY) return cv.u.o;
+    Obj *a = obj_new(OBJ_ARRAY); obj_set(st, "\001chunks", v_obj(a)); return a;
+}
+static Value mods_shift(Obj *arr) {
+    if (!arr || arr->len <= 0) return v_undef();
+    Value out = arr->items[0];
+    for (int i = 0; i + 1 < arr->len; i++) { arr->items[i] = arr->items[i + 1]; if (arr->present) arr->present[i] = arr->present[i + 1]; }
+    arr->len--;
+    return out;
+}
+static void mods_unshift(Obj *arr, Value v) {
+    array_reserve(arr, arr->len + 1);
+    if (arr->present) arr->present = xrealloc(arr->present, (size_t)(arr->len + 1) * sizeof(unsigned char));
+    for (int i = arr->len; i > 0; i--) { arr->items[i] = arr->items[i - 1]; if (arr->present) arr->present[i] = arr->present[i - 1]; }
+    arr->items[0] = v;
+    if (arr->present) arr->present[0] = 1;
+    arr->len++;
+}
+static int mods_pending_bytes(VM *vm, Obj *st) {
+    int objMode = mods_geti(vm, st, "\001objMode", 0);
+    Obj *arr = mods_chunks(vm, st);
+    if (objMode) return arr->len;
+    int total = 0;
+    for (int i = 0; i < arr->len; i++) {
+        Value c = arr->items[i];
+        if (c.t == V_STR) total += (int)strlen(c.u.s ? c.u.s : "");
+        else if (c.t == V_OBJ && c.u.o) total += c.u.o->ta_length;
+    }
+    return total;
+}
+static void mods_sync_props(VM *vm, Value self, Obj *st) {
+    if (self.t != V_OBJ || !self.u.o || !st) return;
+    int kind = mods_geti(vm, st, "\001kind", 0);
+    int isR = kind == MODS_K_READABLE || kind == MODS_K_DUPLEX || kind == MODS_K_TRANSFORM || kind == MODS_K_PASSTHROUGH;
+    int isW = kind == MODS_K_WRITABLE || kind == MODS_K_DUPLEX || kind == MODS_K_TRANSFORM || kind == MODS_K_PASSTHROUGH;
+    Obj *o = self.u.o;
+    obj_set(o, "readable", v_bool(isR));
+    obj_set(o, "writable", v_bool(isW));
+    obj_set(o, "destroyed", v_bool(mods_geti(vm, st, "\001destroyed", 0)));
+    obj_set(o, "readableEnded", v_bool(mods_geti(vm, st, "\001endedOut", 0)));
+    obj_set(o, "writableEnded", v_bool(mods_geti(vm, st, "\001endedIn", 0)));
+    obj_set(o, "writableFinished", v_bool(mods_geti(vm, st, "\001finished", 0)));
+    obj_set(o, "readableFlowing", v_num(mods_geti(vm, st, "\001flowing", 0) ? 1 : 0));
+    obj_set(o, "readableLength", v_num(mods_pending_bytes(vm, st)));
+    obj_set(o, "writableLength", v_num(0));
+    obj_set(o, "closed", v_bool(mods_geti(vm, st, "\001closed", 0)));
+    double hwm = mods_getn(vm, st, "\001highWaterMark", 16384);
+    obj_set(o, "readableHighWaterMark", v_num(hwm));
+    obj_set(o, "writableHighWaterMark", v_num(hwm));
+    int om = mods_geti(vm, st, "\001objMode", 0);
+    obj_set(o, "readableObjectMode", v_bool(om));
+    obj_set(o, "writableObjectMode", v_bool(om));
+    Value ev = get_property(vm, v_obj(st), "\001encoding");
+    obj_set(o, "readableEncoding", (ev.t == V_STR && ev.u.s && *ev.u.s) ? ev : v_null());
+}
+static Value mods_emit_argv(VM *vm, Value self, int argc, Value *argv) {
+    if (vm_stopped(vm)) return v_undef();
+    return modn_events_method(vm, self, argc, argv, 4001, "emit");
+}
+static Value mods_emit0(VM *vm, Value self, const char *name) {
+    Value a = v_str(name);
+    return mods_emit_argv(vm, self, 1, &a);
+}
+static int mods_has_listener(VM *vm, Value self, const char *name) {
+    Value a = v_str(name);
+    Value n = modn_events_method(vm, self, 1, &a, 4001, "listenerCount");
+    return n.t == V_NUM && n.u.n > 0;
+}
+static Value mods_bytes_buf(VM *vm, const unsigned char *p, int n) {
+    Value out = modb_alloc_raw(vm, n);
+    Obj *o = out.t == V_OBJ ? out.u.o : NULL;
+    if (o) for (int i = 0; i < n; i++) modb_byte_set(o, i, p ? p[i] : 0);
+    return out;
+}
+static Value mods_bytes_value(VM *vm, const unsigned char *p, int n, int enc) {
+    if (enc) {
+        Buf b; buf_init(&b);
+        modb_dec_bytes(p, n, enc, &b);
+        char *s = buf_take(&b);
+        Value out = v_str(s ? s : "");
+        free(s);
+        return out;
+    }
+    return mods_bytes_buf(vm, p, n);
+}
+static Value mods_str_to_buf(VM *vm, Value sv, int enc) {
+    Buf b; buf_init(&b);
+    modb_enc_str((sv.t == V_STR && sv.u.s) ? sv.u.s : "", enc ? enc : MODB_ENC_UTF8, &b);
+    Value out = mods_bytes_buf(vm, (const unsigned char *)b.data, (int)b.len);
+    free(b.data);
+    return out;
+}
+static int mods_chunk_to_bytes(VM *vm, Value c, Buf *out) {
+    if (c.t == V_STR) { modb_enc_str(c.u.s ? c.u.s : "", MODB_ENC_UTF8, out); return 1; }
+    if (c.t == V_OBJ && c.u.o) {
+        unsigned char *p = NULL; int n = 0;
+        if (modb_get_ta_bytes(vm, c, &p, &n)) {
+            for (int i = 0; i < n; i++) buf_putc(out, (char)p[i]);
+            free(p); return 1;
+        }
+    }
+    Value s = value_to_string(vm, c);
+    if (vm_stopped(vm)) return 0;
+    char *cs = value_to_cstring(vm, s);
+    modb_enc_str(cs ? cs : "", MODB_ENC_UTF8, out);
+    free(cs);
+    return 1;
+}
+static Value mods_normalize_chunk(VM *vm, Value v, int encId, int objMode) {
+    if (objMode) return v;
+    if (v.t == V_STR) return mods_str_to_buf(vm, v, encId ? encId : MODB_ENC_UTF8);
+    if (v.t == V_OBJ && v.u.o) {
+        if (modb_is_buf_value(v)) return v;
+        if (v.u.o->ta_kind > 0 || v.u.o->is_dataview || v.u.o->is_arraybuffer) {
+            Value out = modb_from_value(vm, v, 0, NULL);
+            return out;
+        }
+        if (v.u.o->type == OBJ_ARRAY) return modb_from_value(vm, v, 0, NULL);
+    }
+    vm_throw_type(vm, "The \"chunk\" argument must be of type string or an instance of Buffer, TypedArray, or DataView");
+    return v_undef();
+}
+static void mods_call_read(VM *vm, Value self, Obj *st) {
+    if (mods_geti(vm, st, "\001eof", 0) || mods_geti(vm, st, "\001fromSource", 0)) return;
+    if (mods_geti(vm, st, "\001reading", 0)) return;
+    Value rv = get_property(vm, self, "_read");
+    if (vm_stopped(vm)) return;
+    if (!value_is_callable_value(rv)) return;
+    mods_seti(vm, st, "\001reading", 1);
+    double hwm = mods_getn(vm, st, "\001highWaterMark", 16384);
+    Value sz = v_num(hwm);
+    call_value(vm, rv, self, 1, &sz);
+    mods_seti(vm, st, "\001reading", 0);
+}
+static void mods_close_once(VM *vm, Value self, Obj *st) {
+    if (!st || mods_geti(vm, st, "\001closed", 0) || vm_stopped(vm)) return;
+    mods_seti(vm, st, "\001closed", 1);
+    mods_sync_props(vm, self, st);
+    mods_emit0(vm, self, "close");
+}
+static void mods_finish_readable(VM *vm, Value self, Obj *st) {
+    if (!st || mods_geti(vm, st, "\001endedOut", 0) || vm_stopped(vm)) return;
+    mods_seti(vm, st, "\001endedOut", 1);
+    mods_sync_props(vm, self, st);
+    mods_emit0(vm, self, "end");
+    if (vm_stopped(vm)) return;
+    int kind = mods_geti(vm, st, "\001kind", 0);
+    if (!(kind == MODS_K_WRITABLE || kind == MODS_K_DUPLEX || kind == MODS_K_TRANSFORM || kind == MODS_K_PASSTHROUGH) || mods_geti(vm, st, "\001finished", 0))
+        mods_close_once(vm, self, st);
+    else if (kind == MODS_K_DUPLEX || kind == MODS_K_TRANSFORM || kind == MODS_K_PASSTHROUGH) {
+        /* close only once both sides finished */
+        if (mods_geti(vm, st, "\001finished", 0)) mods_close_once(vm, self, st);
+    }
+}
+static Value mods_deliver_chunk(VM *vm, Value self, Obj *st, Value chunk) {
+    int enc = (int)mods_getn(vm, st, "\001encId", 0);
+    if (enc && !(chunk.t == V_STR)) {
+        Buf b; buf_init(&b);
+        if (mods_chunk_to_bytes(vm, chunk, &b)) {
+            Buf out; buf_init(&out);
+            modb_dec_bytes((const unsigned char *)b.data, (int)b.len, enc, &out);
+            char *s = buf_take(&out);
+            Value sv = v_str(s ? s : "");
+            free(s);
+            free(b.data);
+            chunk = sv;
+        } else free(b.data);
+    }
+    Value args[2]; args[0] = v_str("data"); args[1] = chunk;
+    mods_emit_argv(vm, self, 2, args);
+    return chunk;
+}
+static Value mods_make_helper(const char *name, double mode, Obj **out_h);
+static void mods_schedule_pump(VM *vm, Value self, Obj *st) {
+    if (!st || mods_geti(vm, st, "\001pumpScheduled", 0)) return;
+    mods_seti(vm, st, "\001pumpScheduled", 1);
+    Obj *h = NULL;
+    Value fn = mods_make_helper("streamPumpTask", 4370, &h);
+    obj_set(h, "\001self", self);
+    task_push_fn(vm, fn, 0, NULL);
+}
+static void mods_schedule_finish(VM *vm, Value self, Obj *st, Value cb) {
+    if (!st || mods_geti(vm, st, "\001finishScheduled", 0)) return;
+    mods_seti(vm, st, "\001finishScheduled", 1);
+    Obj *h = NULL;
+    Value fn = mods_make_helper("streamFinishTask", 4371, &h);
+    obj_set(h, "\001self", self);
+    obj_set(h, "\001cb", cb);
+    task_push_fn(vm, fn, 0, NULL);
+}
+static void mods_schedule_end(VM *vm, Value self, Obj *st) {
+    if (!st || mods_geti(vm, st, "\001endScheduled", 0) || mods_geti(vm, st, "\001endedOut", 0)) return;
+    mods_seti(vm, st, "\001endScheduled", 1);
+    Obj *h = NULL;
+    Value fn = mods_make_helper("streamEndTask", 4372, &h);
+    obj_set(h, "\001self", self);
+    task_push_fn(vm, fn, 0, NULL);
+}
+static void mods_schedule_cb(VM *vm, Value cb, int hasErr, Value err) {
+    if (!value_is_callable_value(cb)) return;
+    Obj *h = NULL;
+    Value fn = mods_make_helper("streamWriteCbTask", 4373, &h);
+    obj_set(h, "\001cb", cb);
+    obj_set(h, "\001hasErr", v_bool(hasErr));
+    obj_set(h, "\001err", err);
+    task_push_fn(vm, fn, 0, NULL);
+}
+static void mods_pump(VM *vm, Value self, Obj *st) {
+    if (!st || vm_stopped(vm)) return;
+    if (mods_geti(vm, st, "\001inPump", 0)) return;
+    mods_seti(vm, st, "\001inPump", 1);
+    Obj *arr = mods_chunks(vm, st);
+    while (!vm_stopped(vm) && mods_geti(vm, st, "\001flowing", 0) && mods_has_listener(vm, self, "data")) {
+        if (vm_stopped(vm)) break;
+        if (arr->len == 0) {
+            if (!mods_geti(vm, st, "\001eof", 0) && !mods_geti(vm, st, "\001fromSource", 0)) {
+                mods_call_read(vm, self, st);
+                if (vm_stopped(vm)) break;
+                if (arr->len == 0) break;
+            } else break;
+        }
+        Value chunk = mods_shift(arr);
+        mods_sync_props(vm, self, st);
+        mods_deliver_chunk(vm, self, st, chunk);
+        if (vm_stopped(vm)) break;
+    }
+    if (!vm_stopped(vm) && mods_geti(vm, st, "\001eof", 0) && arr->len == 0 && !mods_geti(vm, st, "\001endedOut", 0) && mods_geti(vm, st, "\001flowing", 0))
+        mods_finish_readable(vm, self, st);
+    if (st) mods_seti(vm, st, "\001inPump", 0);
+    if (st) mods_sync_props(vm, self, st);
+}
+static Value mods_push_value(VM *vm, Value self, Obj *st, Value chunk) {
+    if (!st) return v_bool(0);
+    if (chunk.t == V_NULL || chunk.t == V_UNDEF) {
+        mods_seti(vm, st, "\001eof", 1);
+        mods_sync_props(vm, self, st);
+        Obj *arr = mods_chunks(vm, st);
+        if (mods_geti(vm, st, "\001flowing", 0)) mods_schedule_pump(vm, self, st);
+        (void)arr;
+        return v_bool(0);
+    }
+    int objMode = mods_geti(vm, st, "\001objMode", 0);
+    chunk = mods_normalize_chunk(vm, chunk, MODB_ENC_UTF8, objMode);
+    if (vm_stopped(vm)) return v_bool(0);
+    Obj *arr = mods_chunks(vm, st);
+    array_push_raw(arr, chunk);
+    mods_sync_props(vm, self, st);
+    if (mods_geti(vm, st, "\001flowing", 0)) mods_pump(vm, self, st);
+    return v_bool(1);
+}
+static Value mods_make_helper(const char *name, double mode, Obj **out_h) {
+    Value fv = modn_new_fn(name, mode);
+    Obj *h = obj_new(OBJ_OBJECT);
+    obj_set(h, "\001mode", v_num(mode));
+    if (fv.t == V_OBJ && fv.u.o) fv.u.o->helper_items = v_obj(h);
+    if (out_h) *out_h = h;
+    return fv;
+}
+static Value mods_ctx_get(VM *vm, Obj *fn, const char *k) {
+    if (!fn || fn->helper_items.t != V_OBJ || !fn->helper_items.u.o) return v_undef();
+    Value v = get_property(vm, fn->helper_items, k);
+    if (vm_stopped(vm) && vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; }
+    return v;
+}
+static Value mods_ctx_obj(VM *vm, Obj *fn, const char *k) {
+    Value v = mods_ctx_get(vm, fn, k);
+    return (v.t == V_OBJ && v.u.o) ? v_obj(v.u.o) : v_undef();
+}
+static void mods_call_cb(VM *vm, Value cb, int argc, Value *argv) {
+    if (vm_stopped(vm)) return;
+    if (value_is_callable_value(cb)) call_value(vm, cb, v_undef(), argc, argv);
+}
+static void mods_do_finish(VM *vm, Value self, Obj *st) {
+    if (!st || mods_geti(vm, st, "\001finished", 0) || vm_stopped(vm)) return;
+    mods_seti(vm, st, "\001finished", 1);
+    mods_sync_props(vm, self, st);
+    mods_emit0(vm, self, "finish");
+    if (vm_stopped(vm)) return;
+    int kind = mods_geti(vm, st, "\001kind", 0);
+    if (kind == MODS_K_WRITABLE) mods_close_once(vm, self, st);
+    else if (mods_geti(vm, st, "\001endedOut", 0)) mods_close_once(vm, self, st);
+}
+static Value mods_ctor_value(VM *vm, Value thisv, int kind, int argc, Value *argv) {
+    Obj *fn = vm->active_native;
+    Value proto;
+    if (thisv.t == V_OBJ && thisv.u.o && vm->native_constructing) {
+        proto = v_obj(thisv.u.o);
+    } else {
+        proto = fn ? get_property(vm, v_obj(fn), "prototype") : v_undef();
+        if (vm_stopped(vm) && vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; proto = v_undef(); }
+    }
+    Value selfv;
+    if (thisv.t == V_OBJ && thisv.u.o && vm->native_constructing) selfv = thisv;
+    else {
+        Obj *o = obj_new(OBJ_OBJECT);
+        if (proto.t == V_OBJ && proto.u.o) o->proto = proto.u.o;
+        selfv = v_obj(o);
+    }
+    Obj *st = mods_state_new(vm, selfv, kind);
+    if (argc > 0 && argv[0].t == V_OBJ && argv[0].u.o) {
+        Obj *opts = argv[0].u.o;
+        Value ov = get_property(vm, argv[0], "objectMode"); if (vm_stopped(vm)) return v_undef();
+        if (ov.t == V_BOOL ? ov.u.b : (ov.t != V_UNDEF && ov.t != V_NULL)) mods_seti(vm, st, "\001objMode", 1);
+        Value hwm = get_property(vm, argv[0], "highWaterMark");
+                if (!vm_stopped(vm) && hwm.t == V_NUM && hwm.u.n > 0) obj_set(st, "\001highWaterMark", hwm);
+        Value rdv = get_property(vm, argv[0], "readableObjectMode");
+        if (!vm_stopped(vm) && (rdv.t == V_BOOL ? rdv.u.b : (rdv.t != V_UNDEF && rdv.t != V_NULL))) {
+            if (kind == MODS_K_READABLE) mods_seti(vm, st, "\001objMode", 1);
+        }
+        Value wrv = get_property(vm, argv[0], "writableObjectMode");
+        if (!vm_stopped(vm) && (wrv.t == V_BOOL ? wrv.u.b : (wrv.t != V_UNDEF && wrv.t != V_NULL))) {
+            if (kind == MODS_K_WRITABLE) mods_seti(vm, st, "\001objMode", 1);
+        }
+        Value dec = get_property(vm, argv[0], "decodeStrings");
+        (void)dec;
+        if (selfv.t == V_OBJ && selfv.u.o) {
+            const char *optmap[][2] = {{"read","_read"},{"write","_write"},{"final","_final"},{"transform","_transform"},{"flush","_flush"},{"destroy","_destroy"},{"writev","_writev"},NULL};
+            for (int i = 0; optmap[i][0]; i++) {
+                Value fv = get_property(vm, v_obj(opts), optmap[i][0]);
+                if (vm_stopped(vm)) return v_undef();
+                if (value_is_callable_value(fv)) obj_set(selfv.u.o, optmap[i][1], fv);
+            }
+            Value encv = get_property(vm, v_obj(opts), "encoding");
+            if (!vm_stopped(vm) && encv.t == V_STR && encv.u.s && *encv.u.s) {
+                int encid = modb_enc_id(encv.u.s);
+                if (encid) { obj_set(st, "\001encId", v_num(encid)); obj_set(st, "\001encoding", encv); }
+            }
+        }
+    }
+    mods_sync_props(vm, selfv, st);
+    return selfv;
+}
+static Value mods_read_impl(VM *vm, Value self, int argc, Value *argv) {
+    Obj *st = mods_state(vm, self);
+    if (!st) return v_null();
+    if (mods_geti(vm, st, "\001destroyed", 0)) return v_null();
+    Obj *arr = mods_chunks(vm, st);
+    if (arr->len == 0 && !mods_geti(vm, st, "\001eof", 0) && !mods_geti(vm, st, "\001fromSource", 0)) {
+        mods_call_read(vm, self, st);
+        if (vm_stopped(vm)) return v_undef();
+    }
+    if (arr->len == 0) {
+        if (mods_geti(vm, st, "\001eof", 0)) mods_schedule_end(vm, self, st);
+        mods_sync_props(vm, self, st);
+        return v_null();
+    }
+    int objMode = mods_geti(vm, st, "\001objMode", 0);
+    int enc = (int)mods_getn(vm, st, "\001encId", 0);
+    if (objMode) {
+        Value c = mods_shift(arr);
+        mods_sync_props(vm, self, st);
+        if (arr->len == 0 && mods_geti(vm, st, "\001eof", 0)) mods_schedule_end(vm, self, st);
+        return c;
+    }
+    double n = -1;
+    if (argc > 0 && argv[0].t != V_UNDEF) {
+        n = value_to_number(argv[0]);
+        if (isnan(n)) n = -1;
+        if (n == 0) return v_null();
+    }
+    if (n < 0) {
+        Buf all; buf_init(&all);
+        while (arr->len > 0) {
+            Value c = mods_shift(arr);
+            if (!mods_chunk_to_bytes(vm, c, &all)) { free(all.data); return v_undef(); }
+        }
+        Value out = mods_bytes_value(vm, (const unsigned char *)all.data, (int)all.len, enc);
+        free(all.data);
+        mods_sync_props(vm, self, st);
+        if (mods_geti(vm, st, "\001eof", 0)) mods_schedule_end(vm, self, st);
+        return out;
+    }
+    int want = n > 100000000.0 ? 100000000 : (int)n;
+    Buf all; buf_init(&all);
+    int firstlen = 0;
+    if (arr->len > 0) {
+        Value c0 = arr->items[0];
+        if (c0.t == V_OBJ && c0.u.o) firstlen = c0.u.o->ta_length;
+        else if (c0.t == V_STR) firstlen = (int)strlen(c0.u.s ? c0.u.s : "");
+    }
+    int take = 0;
+    if (firstlen >= want) {
+        Value c = arr->items[0];
+        unsigned char *p = NULL; int pn = 0;
+        if (c.t == V_OBJ && modb_get_ta_bytes(vm, c, &p, &pn)) {
+            take = want;
+            Value out = mods_bytes_value(vm, p, take, enc);
+            free(p);
+            if (pn >= take) {
+                unsigned char *p2 = NULL; int pn2 = 0;
+                if (modb_get_ta_bytes(vm, c, &p2, &pn2)) {
+                    if (pn2 > take) arr->items[0] = mods_bytes_buf(vm, p2 + take, pn2 - take);
+                    else mods_shift(arr);
+                    free(p2);
+                }
+            }
+            mods_sync_props(vm, self, st);
+            if (arr->len == 0 && mods_geti(vm, st, "\001eof", 0)) mods_schedule_end(vm, self, st);
+            return out;
+        }
+    }
+    while (arr->len > 0 && (int)all.len < want) {
+        Value c = arr->items[0];
+        Buf one; buf_init(&one);
+        if (!mods_chunk_to_bytes(vm, c, &one)) { free(one.data); free(all.data); return v_undef(); }
+        int remain = want - (int)all.len;
+        if ((int)one.len <= remain) {
+            for (size_t i = 0; i < one.len; i++) buf_putc(&all, one.data[i]);
+            mods_shift(arr);
+        } else {
+            for (int i = 0; i < remain; i++) buf_putc(&all, one.data[i]);
+            Value rest = mods_bytes_buf(vm, (const unsigned char *)one.data + remain, (int)one.len - remain);
+            arr->items[0] = rest;
+            free(one.data);
+            break;
+        }
+        free(one.data);
+    }
+    take = (int)all.len;
+    Value out = mods_bytes_value(vm, (const unsigned char *)all.data, take, enc);
+    free(all.data);
+    mods_sync_props(vm, self, st);
+    if (arr->len == 0 && mods_geti(vm, st, "\001eof", 0)) mods_schedule_end(vm, self, st);
+    return out;
+}
+static Value mods_push_method(VM *vm, Value self, int argc, Value *argv) {
+    Obj *st = mods_state(vm, self);
+    if (!st) return v_bool(0);
+    if (mods_geti(vm, st, "\001destroyed", 0)) return v_bool(0);
+    return mods_push_value(vm, self, st, argc > 0 ? argv[0] : v_null());
+}
+static Value mods_write_impl(VM *vm, Value self, int argc, Value *argv) {
+    Obj *st = mods_state(vm, self);
+    if (!st) { vm_throw_type(vm, "The \"this\" value must be a Writable stream"); return v_undef(); }
+    if (mods_geti(vm, st, "\001destroyed", 0)) return v_bool(0);
+    if (mods_geti(vm, st, "\001endedIn", 0)) {
+        modn_throw_code(vm, "Error", "ERR_STREAM_WRITE_AFTER_END", "write after end");
+        return v_undef();
+    }
+    Value chunk = argc > 0 ? argv[0] : v_undef();
+    int encId = MODB_ENC_UTF8;
+    if (argc > 1 && argv[1].t == V_STR) {
+        encId = modb_enc_id(argv[1].u.s ? argv[1].u.s : "");
+        if (!encId) { char msg[128]; snprintf(msg, sizeof(msg), "Unknown encoding: %s", argv[1].u.s ? argv[1].u.s : ""); vm_throw_type(vm, msg); return v_undef(); }
+    }
+    Value cb = v_undef();
+    for (int i = argc - 1; i >= 1; i--) if (value_is_callable_value(argv[i])) { cb = argv[i]; break; }
+    int objMode = mods_geti(vm, st, "\001objMode", 0);
+    chunk = mods_normalize_chunk(vm, chunk, encId, objMode);
+    if (vm_stopped(vm)) return v_undef();
+    int kind = mods_geti(vm, st, "\001kind", 0);
+    if (!(kind == MODS_K_WRITABLE || kind == MODS_K_DUPLEX || kind == MODS_K_TRANSFORM || kind == MODS_K_PASSTHROUGH)) {
+        vm_throw_type(vm, "The \"this\" value must be a Writable stream");
+        return v_undef();
+    }
+    if (kind == MODS_K_TRANSFORM || kind == MODS_K_PASSTHROUGH) {
+        Value trv = get_property(vm, self, "_transform");
+        if (vm_stopped(vm)) return v_undef();
+        if (value_is_callable_value(trv)) {
+            Obj *h = NULL;
+            Value cbfn = mods_make_helper("transformCallback", 4301, &h);
+            obj_set(h, "\001self", self);
+            obj_set(h, "\001cb", cb);
+            Value args[3]; args[0] = chunk; args[1] = v_str("buffer"); args[2] = cbfn;
+            call_value(vm, trv, self, 3, args);
+            return v_bool(1);
+        }
+        mods_push_value(vm, self, st, chunk);
+        if (vm_stopped(vm)) return v_undef();
+        mods_schedule_cb(vm, cb, 0, v_null());
+        return v_bool(1);
+    }
+    Value wrv = get_property(vm, self, "_write");
+    if (vm_stopped(vm)) return v_undef();
+    if (value_is_callable_value(wrv)) {
+        Obj *h = NULL;
+        Value cbfn = mods_make_helper("writeCallback", 4310, &h);
+        obj_set(h, "\001self", self);
+        obj_set(h, "\001cb", cb);
+        Value args[3]; args[0] = chunk; args[1] = v_str("buffer"); args[2] = cbfn;
+        call_value(vm, wrv, self, 3, args);
+        return v_bool(1);
+    }
+    mods_schedule_cb(vm, cb, 0, v_null());
+    return v_bool(1);
+}
+static Value mods_end_impl(VM *vm, Value self, int argc, Value *argv) {
+    Obj *st = mods_state(vm, self);
+    if (!st) return self;
+    if (mods_geti(vm, st, "\001endedIn", 0)) return self;
+    Value endcb = v_undef();
+    for (int i = argc - 1; i >= 0; i--) if (value_is_callable_value(argv[i])) { endcb = argv[i]; break; }
+    if (argc > 0 && argv[0].t != V_UNDEF && argv[0].t != V_NULL && !value_is_callable_value(argv[0])) {
+        Value wargs[2]; wargs[0] = argv[0]; wargs[1] = (argc > 1 && !value_is_callable_value(argv[1])) ? argv[1] : v_undef();
+        mods_write_impl(vm, self, 2, wargs);
+        if (vm_stopped(vm)) return v_undef();
+    }
+    mods_seti(vm, st, "\001endedIn", 1);
+    mods_sync_props(vm, self, st);
+    int kind = mods_geti(vm, st, "\001kind", 0);
+    if (kind == MODS_K_TRANSFORM || kind == MODS_K_PASSTHROUGH || kind == MODS_K_DUPLEX) {
+        Value flv = get_property(vm, self, "_flush");
+        if (vm_stopped(vm)) return v_undef();
+        if (value_is_callable_value(flv)) {
+            Obj *h = NULL;
+            Value cbfn = mods_make_helper("flushCallback", 4311, &h);
+            obj_set(h, "\001self", self);
+            obj_set(h, "\001cb", endcb);
+            call_value(vm, flv, self, 1, &cbfn);
+            return self;
+        }
+    }
+    Value finv = get_property(vm, self, "_final");
+    if (vm_stopped(vm)) return v_undef();
+    if (value_is_callable_value(finv)) {
+        Obj *h = NULL;
+        Value cbfn = mods_make_helper("finalCallback", 4312, &h);
+        obj_set(h, "\001self", self);
+        obj_set(h, "\001cb", endcb);
+        call_value(vm, finv, self, 1, &cbfn);
+        return self;
+    }
+    if (kind == MODS_K_TRANSFORM || kind == MODS_K_PASSTHROUGH) {
+        mods_push_value(vm, self, st, v_null());
+        if (vm_stopped(vm)) return v_undef();
+        mods_schedule_finish(vm, self, st, endcb);
+    } else {
+        mods_schedule_finish(vm, self, st, endcb);
+    }
+    return self;
+}
+static Value mods_destroy_impl(VM *vm, Value self, int argc, Value *argv) {
+    Obj *st = mods_state(vm, self);
+    if (!st) return self;
+    if (mods_geti(vm, st, "\001destroyed", 0)) return self;
+    mods_seti(vm, st, "\001destroyed", 1);
+    Obj *arr = mods_chunks(vm, st); if (arr) arr->len = 0;
+    mods_sync_props(vm, self, st);
+    if (argc > 0 && argv[0].t != V_UNDEF && argv[0].t != V_NULL) {
+        if (mods_has_listener(vm, self, "error")) {
+            Value args[2]; args[0] = v_str("error"); args[1] = argv[0];
+            mods_emit_argv(vm, self, 2, args);
+        }
+    }
+    if (!vm_stopped(vm)) mods_close_once(vm, self, st);
+    return self;
+}
+static Value mods_pipe_impl(VM *vm, Value self, int argc, Value *argv) {
+    if (argc < 1 || argv[0].t != V_OBJ || !argv[0].u.o) { vm_throw_type(vm, "The \"dest\" argument must be a stream"); return v_undef(); }
+    Value dest = argv[0];
+    Obj *h1 = NULL;
+    Value datafn = mods_make_helper("pipeData", 4302, &h1);
+    obj_set(h1, "\001dest", dest);
+    Obj *h2 = NULL;
+    Value endfn = mods_make_helper("pipeEnd", 4303, &h2);
+    obj_set(h2, "\001dest", dest);
+    Value args[2]; args[0] = v_str("data"); args[1] = datafn;
+    modn_events_add(vm, self, 2, args, 0, 0);
+    args[0] = v_str("end"); args[1] = endfn;
+    modn_events_add(vm, self, 2, args, 0, 0);
+    Obj *st = mods_state(vm, self);
+    if (st) {
+        Value pv = get_property(vm, v_obj(st), "\001pipes");
+        Obj *pipes = (pv.t == V_OBJ && pv.u.o && pv.u.o->type == OBJ_ARRAY) ? pv.u.o : NULL;
+        if (!pipes) { pipes = obj_new(OBJ_ARRAY); obj_set(st, "\001pipes", v_obj(pipes)); }
+        Obj *entry = obj_new(OBJ_ARRAY);
+        array_push_raw(entry, dest); array_push_raw(entry, datafn); array_push_raw(entry, endfn);
+        array_push_raw(pipes, v_obj(entry));
+        mods_seti(vm, st, "\001flowing", 1);
+        mods_sync_props(vm, self, st);
+        mods_schedule_pump(vm, self, st);
+    }
+    return dest;
+}
+static Value mods_unpipe_impl(VM *vm, Value self, int argc, Value *argv) {
+    Obj *st = mods_state(vm, self);
+    if (!st) return self;
+    Value only = (argc > 0 && argv[0].t == V_OBJ) ? argv[0] : v_undef();
+    Value pv = get_property(vm, v_obj(st), "\001pipes");
+    if (pv.t == V_OBJ && pv.u.o && pv.u.o->type == OBJ_ARRAY) {
+        Obj *pipes = pv.u.o;
+        int keep = 0;
+        for (int i = 0; i < pipes->len; i++) {
+            Value en = pipes->items[i];
+            if (en.t != V_OBJ || !en.u.o || en.u.o->type != OBJ_ARRAY || en.u.o->len < 3) continue;
+            Obj *e = en.u.o;
+            if (only.t == V_OBJ && only.u.o && e->items[0].t == V_OBJ && e->items[0].u.o != only.u.o) {
+                pipes->items[keep++] = en; continue;
+            }
+            Value args[3]; args[0] = v_str("data"); args[1] = e->items[1];
+            modn_events_method(vm, self, 2, args, 4001, "removeListener");
+            args[0] = v_str("end"); args[1] = e->items[2];
+            modn_events_method(vm, self, 2, args, 4001, "removeListener");
+        }
+        pipes->len = keep;
+    }
+    if (only.t == V_UNDEF) mods_seti(vm, st, "\001flowing", 0);
+    mods_sync_props(vm, self, st);
+    return self;
+}
+static Value mods_from_impl(VM *vm, int argc, Value *argv) {
+    Value cv = env_get(vm->global, "\001stream_Readable");
+    Obj *proto = NULL;
+    if (cv.t == V_OBJ && cv.u.o) {
+        Value pv = get_property(vm, cv, "prototype");
+        if (!vm_stopped(vm) && pv.t == V_OBJ && pv.u.o) proto = pv.u.o;
+    }
+    Obj *self = obj_new(OBJ_OBJECT);
+    if (proto) self->proto = proto;
+    Value selfv = v_obj(self);
+    Obj *st = mods_state_new(vm, selfv, MODS_K_READABLE);
+    mods_seti(vm, st, "\001objMode", 1);
+    mods_seti(vm, st, "\001fromSource", 1);
+    if (argc > 1 && argv[1].t == V_OBJ && argv[1].u.o) {
+        Value om = get_property(vm, argv[1], "objectMode");
+        if (!vm_stopped(vm) && om.t == V_BOOL) mods_seti(vm, st, "\001objMode", om.u.b ? 1 : 0);
+    }
+    mods_sync_props(vm, selfv, st);
+    Value src = argc > 0 ? argv[0] : v_undef();
+    if (src.t == V_STR) {
+        size_t u = string_utf16_length(src.u.s ? src.u.s : "");
+        for (size_t i = 0; i < u; i++) {
+            char *ch = string_utf16_unit_string(src.u.s ? src.u.s : "", i);
+            mods_push_value(vm, selfv, st, v_str(ch ? ch : ""));
+            free(ch);
+            if (vm_stopped(vm)) break;
+        }
+    } else if (src.t == V_OBJ && src.u.o && src.u.o->type == OBJ_ARRAY) {
+        for (int i = 0; i < src.u.o->len; i++) {
+            mods_push_value(vm, selfv, st, src.u.o->items[i]);
+            if (vm_stopped(vm)) break;
+        }
+    } else if (src.t == V_OBJ && src.u.o) {
+        Value lenv = get_property(vm, src, "length");
+        int n = (!vm_stopped(vm) && lenv.t == V_NUM) ? (int)lenv.u.n : 0;
+        if (n > 0) for (int i = 0; i < n; i++) {
+            char key[32]; snprintf(key, sizeof(key), "%d", i);
+            Value item = get_property(vm, src, key);
+            if (vm_stopped(vm)) break;
+            mods_push_value(vm, selfv, st, item);
+        }
+    }
+    if (vm_stopped(vm)) return v_undef();
+    mods_push_value(vm, selfv, st, v_null());
+    return selfv;
+}
+static void mods_attach_finished(VM *vm, Value stream, Value cb, int promiseMode) {
+    Obj *done = obj_new(OBJ_OBJECT);
+    obj_set(done, "called", v_bool(0));
+    if (promiseMode) {
+        Obj *p = promise_new(vm);
+        Obj *h1 = NULL; Value ok = mods_make_helper("streamPromiseDone", 4325, &h1);
+        obj_set(h1, "\001promise", v_obj(p)); obj_set(h1, "\001done", v_obj(done));
+        Obj *h2 = NULL; Value er = mods_make_helper("streamPromiseError", 4326, &h2);
+        obj_set(h2, "\001promise", v_obj(p)); obj_set(h2, "\001done", v_obj(done));
+        Value args[2];
+        args[0] = v_str("end"); args[1] = ok; modn_events_add(vm, stream, 2, args, 0, 0);
+        args[0] = v_str("finish"); modn_events_add(vm, stream, 2, args, 0, 0);
+        args[0] = v_str("close"); modn_events_add(vm, stream, 2, args, 0, 0);
+        args[0] = v_str("error"); args[1] = er; modn_events_add(vm, stream, 2, args, 0, 0);
+        /* store promise for caller via hidden on stream */
+        (void)cb;
+    } else {
+        Obj *h1 = NULL; Value ok = mods_make_helper("streamFinishedDone", 4320, &h1);
+        obj_set(h1, "\001cb", cb); obj_set(h1, "\001done", v_obj(done));
+        Obj *h2 = NULL; Value er = mods_make_helper("streamFinishedError", 4321, &h2);
+        obj_set(h2, "\001cb", cb); obj_set(h2, "\001done", v_obj(done));
+        Value args[2];
+        args[0] = v_str("end"); args[1] = ok; modn_events_add(vm, stream, 2, args, 0, 0);
+        args[0] = v_str("finish"); modn_events_add(vm, stream, 2, args, 0, 0);
+        args[0] = v_str("close"); modn_events_add(vm, stream, 2, args, 0, 0);
+        args[0] = v_str("error"); args[1] = er; modn_events_add(vm, stream, 2, args, 0, 0);
+    }
+}
+static Value mods_finished_promise(VM *vm, Value stream) {
+    Obj *p = promise_new(vm);
+    Obj *done = obj_new(OBJ_OBJECT);
+    obj_set(done, "called", v_bool(0));
+    Obj *h1 = NULL; Value ok = mods_make_helper("streamPromiseDone", 4325, &h1);
+    obj_set(h1, "\001promise", v_obj(p)); obj_set(h1, "\001done", v_obj(done));
+    Obj *h2 = NULL; Value er = mods_make_helper("streamPromiseError", 4326, &h2);
+    obj_set(h2, "\001promise", v_obj(p)); obj_set(h2, "\001done", v_obj(done));
+    Value args[2];
+    args[0] = v_str("end"); args[1] = ok; modn_events_add(vm, stream, 2, args, 0, 0);
+    args[0] = v_str("finish"); modn_events_add(vm, stream, 2, args, 0, 0);
+    args[0] = v_str("close"); modn_events_add(vm, stream, 2, args, 0, 0);
+    args[0] = v_str("error"); args[1] = er; modn_events_add(vm, stream, 2, args, 0, 0);
+    return v_obj(p);
+}
+static Value mods_pipeline_run(VM *vm, int argc, Value *argv, Value cb, int promiseMode) {
+    int n = argc;
+    if (!promiseMode && value_is_callable_value(cb)) n = argc - 1;
+    if (n < 2) {
+        if (promiseMode) {
+            Obj *p = promise_new(vm);
+            Value err; vm_throw_type(vm, "The \"streams\" argument must contain at least two streams");
+            if (vm->throwing) { err = vm->thrown; vm->thrown = v_undef(); vm->throwing = 0; }
+            else err = v_str("pipeline error");
+            promise_settle(vm, p, 2, err);
+            return v_obj(p);
+        }
+        Value err; vm_throw_type(vm, "The \"streams\" argument must contain at least two streams");
+        if (vm->throwing) { err = vm->thrown; vm->thrown = v_undef(); vm->throwing = 0; }
+        mods_call_cb(vm, cb, 1, &err);
+        return v_undef();
+    }
+    Obj *done = obj_new(OBJ_OBJECT);
+    obj_set(done, "called", v_bool(0));
+    Value ok, er;
+    if (promiseMode) {
+        Obj *p = promise_new(vm);
+        Obj *h1 = NULL; ok = mods_make_helper("pipelinePromiseDone", 4325, &h1);
+        obj_set(h1, "\001promise", v_obj(p)); obj_set(h1, "\001done", v_obj(done));
+        Obj *h2 = NULL; er = mods_make_helper("pipelinePromiseError", 4326, &h2);
+        obj_set(h2, "\001promise", v_obj(p)); obj_set(h2, "\001done", v_obj(done));
+    } else {
+        Obj *h1 = NULL; ok = mods_make_helper("pipelineDone", 4320, &h1);
+        obj_set(h1, "\001cb", cb); obj_set(h1, "\001done", v_obj(done));
+        Obj *h2 = NULL; er = mods_make_helper("pipelineError", 4321, &h2);
+        obj_set(h2, "\001cb", cb); obj_set(h2, "\001done", v_obj(done));
+    }
+    for (int i = 0; i < n; i++) {
+        if (argv[i].t != V_OBJ || !argv[i].u.o) continue;
+        Value args[2]; args[0] = v_str("error"); args[1] = er;
+        modn_events_add(vm, argv[i], 2, args, 0, 0);
+    }
+    Value last = argv[n - 1];
+    if (last.t == V_OBJ && last.u.o) {
+        Value args[2];
+        args[0] = v_str("end"); args[1] = ok; modn_events_add(vm, last, 2, args, 0, 0);
+        args[0] = v_str("finish"); modn_events_add(vm, last, 2, args, 0, 0);
+    }
+    for (int i = 0; i + 1 < n; i++) {
+        if (argv[i].t != V_OBJ || !argv[i].u.o) continue;
+        Value pipev = get_property(vm, argv[i], "pipe");
+        if (vm_stopped(vm)) break;
+        if (value_is_callable_value(pipev)) {
+            Value dst = argv[i + 1];
+            call_value(vm, pipev, argv[i], 1, &dst);
+            if (vm_stopped(vm)) break;
+        }
+    }
+    if (promiseMode) {
+        /* promise is stored in ok helper context; retrieve */
+        Value pv = mods_ctx_get(vm, ok.t == V_OBJ ? ok.u.o : NULL, "\001promise");
+        return pv;
+    }
+    return last;
+}
+static Value mods_helper_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name) {
+    (void)thisv; (void)name;
+    Obj *fn = vm->active_native;
+    if (mode >= 4300 && mode < 4301) { return v_undef(); }
+    if (mode >= 4301 && mode < 4302) {
+        Value self = mods_ctx_obj(vm, fn, "\001self");
+        Value cb = mods_ctx_get(vm, fn, "\001cb");
+        Obj *st = mods_state(vm, self);
+        Value err = argc > 0 ? argv[0] : v_undef();
+        if (err.t != V_UNDEF && err.t != V_NULL) {
+            mods_destroy_impl(vm, self, 1, &err);
+            mods_call_cb(vm, cb, 1, &err);
+            return v_undef();
+        }
+        if (argc > 1 && argv[1].t != V_UNDEF && argv[1].t != V_NULL && st) {
+            mods_push_value(vm, self, st, argv[1]);
+        }
+        mods_schedule_cb(vm, cb, 0, v_null());
+        return v_undef();
+    }
+    if (mode >= 4302 && mode < 4303) {
+        Value dest = mods_ctx_obj(vm, fn, "\001dest");
+        if (dest.t == V_OBJ && dest.u.o && argc > 0) {
+            Value wr = get_property(vm, dest, "write");
+            if (vm_stopped(vm)) return v_undef();
+            if (value_is_callable_value(wr)) call_value(vm, wr, dest, 1, &argv[0]);
+        }
+        return v_undef();
+    }
+    if (mode >= 4303 && mode < 4304) {
+        Value dest = mods_ctx_obj(vm, fn, "\001dest");
+        if (dest.t == V_OBJ && dest.u.o) {
+            Value en = get_property(vm, dest, "end");
+            if (vm_stopped(vm)) return v_undef();
+            if (value_is_callable_value(en)) call_value(vm, en, dest, 0, NULL);
+        }
+        return v_undef();
+    }
+    if (mode >= 4310 && mode < 4311) {
+        Value self = mods_ctx_obj(vm, fn, "\001self");
+        Value cb = mods_ctx_get(vm, fn, "\001cb");
+        Value err = argc > 0 ? argv[0] : v_undef();
+        if (err.t != V_UNDEF && err.t != V_NULL) {
+            mods_destroy_impl(vm, self, 1, &err);
+            mods_schedule_cb(vm, cb, 1, err);
+        } else mods_schedule_cb(vm, cb, 0, v_null());
+        return v_undef();
+    }
+    if (mode >= 4311 && mode < 4312) {
+        Value self = mods_ctx_obj(vm, fn, "\001self");
+        Value cb = mods_ctx_get(vm, fn, "\001cb");
+        Value err = argc > 0 ? argv[0] : v_undef();
+        if (err.t != V_UNDEF && err.t != V_NULL) {
+            mods_destroy_impl(vm, self, 1, &err);
+            mods_call_cb(vm, cb, 1, &err);
+            return v_undef();
+        }
+        Obj *st = mods_state(vm, self);
+        if (st) {
+            mods_push_value(vm, self, st, v_null());
+            if (!vm_stopped(vm)) mods_schedule_finish(vm, self, st, cb);
+        } else mods_call_cb(vm, cb, 0, NULL);
+        return v_undef();
+    }
+    if (mode >= 4312 && mode < 4313) {
+        Value self = mods_ctx_obj(vm, fn, "\001self");
+        Value cb = mods_ctx_get(vm, fn, "\001cb");
+        Value err = argc > 0 ? argv[0] : v_undef();
+        if (err.t != V_UNDEF && err.t != V_NULL) {
+            mods_destroy_impl(vm, self, 1, &err);
+            mods_call_cb(vm, cb, 1, &err);
+            return v_undef();
+        }
+        Obj *st = mods_state(vm, self);
+        if (st) mods_schedule_finish(vm, self, st, cb);
+        else mods_call_cb(vm, cb, 0, NULL);
+        return v_undef();
+    }
+    if (mode >= 4320 && mode < 4321) {
+        Value done = mods_ctx_obj(vm, fn, "\001done");
+        if (done.t == V_OBJ && done.u.o) {
+            Value called = get_property(vm, done, "called");
+            if (!vm_stopped(vm) && called.t == V_BOOL && called.u.b) return v_undef();
+            obj_set(done.u.o, "called", v_bool(1));
+        }
+        Value cb = mods_ctx_get(vm, fn, "\001cb");
+        Value arg = v_null();
+        mods_call_cb(vm, cb, 1, &arg);
+        return v_undef();
+    }
+    if (mode >= 4321 && mode < 4322) {
+        Value done = mods_ctx_obj(vm, fn, "\001done");
+        if (done.t == V_OBJ && done.u.o) {
+            Value called = get_property(vm, done, "called");
+            if (!vm_stopped(vm) && called.t == V_BOOL && called.u.b) return v_undef();
+            obj_set(done.u.o, "called", v_bool(1));
+        }
+        Value cb = mods_ctx_get(vm, fn, "\001cb");
+        Value err = argc > 0 ? argv[0] : v_undef();
+        if (err.t == V_UNDEF) {
+            vm_throw_named(vm, "Error", "Unhandled stream error");
+            err = vm->throwing ? vm->thrown : v_str("stream error");
+            if (vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; }
+        }
+        mods_call_cb(vm, cb, 1, &err);
+        return v_undef();
+    }
+    if (mode >= 4325 && mode < 4326) {
+        Value done = mods_ctx_obj(vm, fn, "\001done");
+        if (done.t == V_OBJ && done.u.o) {
+            Value called = get_property(vm, done, "called");
+            if (!vm_stopped(vm) && called.t == V_BOOL && called.u.b) return v_undef();
+            obj_set(done.u.o, "called", v_bool(1));
+        }
+        Value pv = mods_ctx_obj(vm, fn, "\001promise");
+        if (pv.t == V_OBJ && pv.u.o) promise_resolve_value(vm, pv.u.o, v_undef());
+        return v_undef();
+    }
+    if (mode >= 4326 && mode < 4327) {
+        Value done = mods_ctx_obj(vm, fn, "\001done");
+        if (done.t == V_OBJ && done.u.o) {
+            Value called = get_property(vm, done, "called");
+            if (!vm_stopped(vm) && called.t == V_BOOL && called.u.b) return v_undef();
+            obj_set(done.u.o, "called", v_bool(1));
+        }
+        Value pv = mods_ctx_obj(vm, fn, "\001promise");
+        Value err = argc > 0 ? argv[0] : v_undef();
+        if (pv.t == V_OBJ && pv.u.o) promise_settle(vm, pv.u.o, 2, err);
+        return v_undef();
+    }
+    if (mode >= 4370 && mode < 4371) {
+        Value self = mods_ctx_obj(vm, fn, "\001self");
+        Obj *st = mods_state(vm, self);
+        if (st) { mods_seti(vm, st, "\001pumpScheduled", 0); mods_pump(vm, self, st); }
+        return v_undef();
+    }
+    if (mode >= 4371 && mode < 4372) {
+        Value self = mods_ctx_obj(vm, fn, "\001self");
+        Value cb = mods_ctx_get(vm, fn, "\001cb");
+        Obj *st = mods_state(vm, self);
+        if (st) {
+            mods_do_finish(vm, self, st);
+            if (vm_stopped(vm)) return v_undef();
+        }
+        mods_call_cb(vm, cb, 0, NULL);
+        return v_undef();
+    }
+    if (mode >= 4372 && mode < 4373) {
+        Value self = mods_ctx_obj(vm, fn, "\001self");
+        Obj *st = mods_state(vm, self);
+        if (st) { mods_seti(vm, st, "\001endScheduled", 0); mods_finish_readable(vm, self, st); }
+        return v_undef();
+    }
+    if (mode >= 4373 && mode < 4374) {
+        Value cb = mods_ctx_get(vm, fn, "\001cb");
+        Value has = mods_ctx_get(vm, fn, "\001hasErr");
+        if (has.t == V_BOOL && has.u.b) {
+            Value err = mods_ctx_get(vm, fn, "\001err");
+            mods_call_cb(vm, cb, 1, &err);
+        } else mods_call_cb(vm, cb, 0, NULL);
+        return v_undef();
+    }
+    return v_undef();
+}
+static Value mods_proto_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name) {
+    (void)mode;
+    if (!strcmp(name, "on") || !strcmp(name, "addListener") || !strcmp(name, "once") ||
+        !strcmp(name, "prependListener") || !strcmp(name, "prependOnceListener")) {
+        int once = !strcmp(name, "once") || !strcmp(name, "prependOnceListener");
+        int prepend = !strcmp(name, "prependListener") || !strcmp(name, "prependOnceListener");
+        Value r = modn_events_add(vm, thisv, argc, argv, once, prepend);
+        if (vm_stopped(vm)) return r;
+        if (argc > 0 && argv[0].t == V_STR && argv[0].u.s && !strcmp(argv[0].u.s, "data")) {
+            Obj *st = mods_state(vm, thisv);
+            if (st) { mods_seti(vm, st, "\001flowing", 1); mods_sync_props(vm, thisv, st); mods_schedule_pump(vm, thisv, st); }
+        }
+        return r;
+    }
+    if (!strcmp(name, "off") || !strcmp(name, "removeListener") || !strcmp(name, "emit") ||
+        !strcmp(name, "listeners") || !strcmp(name, "rawListeners") || !strcmp(name, "listenerCount") ||
+        !strcmp(name, "removeAllListeners") || !strcmp(name, "eventNames") ||
+        !strcmp(name, "setMaxListeners") || !strcmp(name, "getMaxListeners") || !strcmp(name, "hasListeners"))
+        return modn_events_method(vm, thisv, argc, argv, 4001, name);
+    if (!strcmp(name, "push")) return mods_push_method(vm, thisv, argc, argv);
+    if (!strcmp(name, "read")) return mods_read_impl(vm, thisv, argc, argv);
+    if (!strcmp(name, "unshift")) {
+        Obj *st = mods_state(vm, thisv);
+        if (!st || argc < 1) return v_undef();
+        Value chunk = mods_normalize_chunk(vm, argv[0], MODB_ENC_UTF8, mods_geti(vm, st, "\001objMode", 0));
+        if (vm_stopped(vm)) return v_undef();
+        mods_unshift(mods_chunks(vm, st), chunk);
+        mods_sync_props(vm, thisv, st);
+        return v_undef();
+    }
+    if (!strcmp(name, "setEncoding")) {
+        Obj *st = mods_state(vm, thisv);
+        if (!st) return thisv;
+        int id = MODB_ENC_UTF8;
+        if (argc > 0 && argv[0].t == V_STR) {
+            id = modb_enc_id(argv[0].u.s ? argv[0].u.s : "");
+            if (!id) { vm_throw_type(vm, "Unknown encoding"); return v_undef(); }
+        }
+        obj_set(st, "\001encId", v_num(id));
+        obj_set(st, "\001encoding", v_str(argc > 0 && argv[0].t == V_STR && argv[0].u.s ? argv[0].u.s : "utf8"));
+        mods_sync_props(vm, thisv, st);
+        return thisv;
+    }
+    if (!strcmp(name, "resume")) {
+        Obj *st = mods_state(vm, thisv);
+        if (st) { mods_seti(vm, st, "\001flowing", 1); mods_sync_props(vm, thisv, st); mods_schedule_pump(vm, thisv, st); }
+        return thisv;
+    }
+    if (!strcmp(name, "pause")) {
+        Obj *st = mods_state(vm, thisv);
+        if (st) { mods_seti(vm, st, "\001flowing", 0); mods_sync_props(vm, thisv, st); }
+        return thisv;
+    }
+    if (!strcmp(name, "isPaused")) {
+        Obj *st = mods_state(vm, thisv);
+        return v_bool(st ? !mods_geti(vm, st, "\001flowing", 0) : 1);
+    }
+    if (!strcmp(name, "pipe")) return mods_pipe_impl(vm, thisv, argc, argv);
+    if (!strcmp(name, "unpipe")) return mods_unpipe_impl(vm, thisv, argc, argv);
+    if (!strcmp(name, "destroy")) return mods_destroy_impl(vm, thisv, argc, argv);
+    if (!strcmp(name, "write")) return mods_write_impl(vm, thisv, argc, argv);
+    if (!strcmp(name, "end")) return mods_end_impl(vm, thisv, argc, argv);
+    if (!strcmp(name, "cork") || !strcmp(name, "uncork")) return thisv;
+    if (!strcmp(name, "destroySoon")) return mods_destroy_impl(vm, thisv, argc, argv);
+    if (!strcmp(name, "setDefaultEncoding")) {
+        Obj *st = mods_state(vm, thisv);
+        if (st && argc > 0 && argv[0].t == V_STR && argv[0].u.s) obj_set(st, "\001defaultEncoding", argv[0]);
+        return thisv;
+    }
+    return v_undef();
+}
+static Value mods_ctor_native(VM *vm, Value thisv, int argc, Value *argv, double mode) {
+    if (mode >= 4100 && mode < 4101) return mods_ctor_value(vm, thisv, MODS_K_READABLE, argc, argv);
+    if (mode >= 4110 && mode < 4111) return mods_ctor_value(vm, thisv, MODS_K_WRITABLE, argc, argv);
+    if (mode >= 4120 && mode < 4121) return mods_ctor_value(vm, thisv, MODS_K_DUPLEX, argc, argv);
+    if (mode >= 4130 && mode < 4131) return mods_ctor_value(vm, thisv, MODS_K_TRANSFORM, argc, argv);
+    if (mode >= 4140 && mode < 4141) return mods_ctor_value(vm, thisv, MODS_K_PASSTHROUGH, argc, argv);
+    if (mode >= 4180 && mode < 4181) return mods_from_impl(vm, argc, argv);
+    return v_undef();
+}
+static void mods_def_m(Obj *proto, const char *name, double mode) {
+    Value fv = modn_new_fn(name, mode);
+    obj_set(proto, name, fv);
+    Prop *pr = obj_find_prop(proto, name);
+    if (pr) pr->enumerable = 0;
+}
+static Obj *mods_make_proto(Obj *parent) {
+    Obj *p = obj_new(OBJ_OBJECT);
+    p->proto = parent;
+    return p;
+}
+static Obj *mods_make_ctor_obj(VM *vm, const char *name, double mode, Obj *proto) {
+    Value fv = modn_new_fn(name, mode);
+    Obj *f = fv.t == V_OBJ ? fv.u.o : NULL;
+    if (!f) return NULL;
+    obj_set(f, "prototype", v_obj(proto));
+    Prop *pp = obj_find_prop(f, "prototype");
+    if (pp) { pp->enumerable = 0; pp->writable = 0; }
+    obj_set(proto, "constructor", v_obj(f));
+    Prop *cp = obj_find_prop(proto, "constructor");
+    if (cp) cp->enumerable = 0;
+    return f;
+}
+static Obj *mods_make_stream_module(VM *vm) {
+    Obj *ee_proto = vm->object_proto;
+    Value ev = mod_node_builtin_exports(vm, "events");
+    if (ev.t == V_OBJ && ev.u.o) {
+        Value ee = get_property(vm, ev, "EventEmitter");
+        if (!vm_stopped(vm) && ee.t == V_OBJ && ee.u.o) {
+            Value ep = get_property(vm, ee, "prototype");
+            if (!vm_stopped(vm) && ep.t == V_OBJ && ep.u.o) ee_proto = ep.u.o;
+        }
+    }
+    Obj *rp = mods_make_proto(ee_proto);
+    Obj *wp = mods_make_proto(ee_proto);
+    Obj *dp = mods_make_proto(rp);
+    Obj *tp = mods_make_proto(dp);
+    Obj *pp = mods_make_proto(tp);
+    const char *rmeths[] = {"on","addListener","once","prependListener","prependOnceListener","off","removeListener","emit",
+        "listeners","rawListeners","listenerCount","removeAllListeners","eventNames","setMaxListeners","getMaxListeners","hasListeners",
+        "push","read","unshift","setEncoding","resume","pause","isPaused","pipe","unpipe","destroy",NULL};
+    const char *wmeths[] = {"write","end","cork","uncork","setDefaultEncoding","destroy","destroySoon",NULL};
+    for (int i = 0; rmeths[i]; i++) mods_def_m(rp, rmeths[i], 4200);
+    for (int i = 0; wmeths[i]; i++) mods_def_m(wp, wmeths[i], 4200);
+    for (int i = 0; wmeths[i]; i++) mods_def_m(dp, wmeths[i], 4200);
+    for (int i = 0; rmeths[i]; i++) { if (!obj_find_prop(dp, rmeths[i])) mods_def_m(dp, rmeths[i], 4200); }
+    /* Transform and PassThrough inherit all methods through the prototype chain. */
+    Obj *rc = mods_make_ctor_obj(vm, "Readable", 4100, rp);
+    Obj *wc = mods_make_ctor_obj(vm, "Writable", 4110, wp);
+    Obj *dc = mods_make_ctor_obj(vm, "Duplex", 4120, dp);
+    Obj *tc = mods_make_ctor_obj(vm, "Transform", 4130, tp);
+    Obj *pc = mods_make_ctor_obj(vm, "PassThrough", 4140, pp);
+    if (rc) {
+        modn_def(rc, "from", 4180);
+        env_define(vm->global, "\001stream_Readable", v_obj(rc));
+    }
+    Obj *mod = obj_new(OBJ_OBJECT);
+    if (vm->object_proto) mod->proto = vm->object_proto;
+    if (rc) obj_set(mod, "Readable", v_obj(rc));
+    if (wc) obj_set(mod, "Writable", v_obj(wc));
+    if (dc) obj_set(mod, "Duplex", v_obj(dc));
+    if (tc) obj_set(mod, "Transform", v_obj(tc));
+    if (pc) obj_set(mod, "PassThrough", v_obj(pc));
+    modn_def(mod, "pipeline", 4360);
+    modn_def(mod, "finished", 4361);
+    Obj *prom = obj_new(OBJ_OBJECT);
+    modn_def(prom, "pipeline", 4362);
+    modn_def(prom, "finished", 4363);
+    obj_set(mod, "promises", v_obj(prom));
+    modn_def(mod, "addAbortSignal", 4364);
+    modn_def(mod, "compose", 4365);
+    if (tc && rc) {
+        Value fr = get_property(vm, v_obj(rc), "from");
+        if (!vm_stopped(vm) && fr.t == V_OBJ && fr.u.o) obj_set(tc, "from", fr);
+    }
+    return mod;
+}
+static Value mods_module_native(VM *vm, int argc, Value *argv, double mode) {
+    if (mode >= 4300 && mode < 4400) {
+        if (mode >= 4360 && mode < 4361) {
+            Value cb = (argc > 0 && value_is_callable_value(argv[argc - 1])) ? argv[argc - 1] : v_undef();
+            Value r = mods_pipeline_run(vm, argc, argv, cb, 0);
+            (void)r;
+            return v_undef();
+        }
+        if (mode >= 4361 && mode < 4362) {
+            if (argc < 2 || argv[0].t != V_OBJ || !value_is_callable_value(argv[1])) {
+                vm_throw_type(vm, "The \"callback\" argument must be of type function");
+                return v_undef();
+            }
+            mods_attach_finished(vm, argv[0], argv[1], 0);
+            return modn_new_fn("cleanup", 4300);
+        }
+        if (mode >= 4362 && mode < 4363) {
+            return mods_pipeline_run(vm, argc, argv, v_undef(), 1);
+        }
+        if (mode >= 4363 && mode < 4364) {
+            if (argc < 1 || argv[0].t != V_OBJ) { vm_throw_type(vm, "The \"stream\" argument must be a stream"); return v_undef(); }
+            return mods_finished_promise(vm, argv[0]);
+        }
+        if (mode >= 4364 && mode < 4365) {
+            if (argc > 1 && argv[1].t == V_OBJ && argv[1].u.o) {
+                Value av = get_property(vm, argv[1], "aborted");
+                if (!vm_stopped(vm) && av.t == V_BOOL && av.u.b && argc > 0) {
+                    Value errv = v_str("The operation was aborted");
+                    mods_destroy_impl(vm, argv[0], 1, &errv);
+                }
+            }
+            return argc > 0 ? argv[0] : v_undef();
+        }
+        if (mode >= 4365 && mode < 4366) {
+            /* compose: return first stream when simple, otherwise last */
+            return argc > 0 ? argv[0] : v_undef();
+        }
+        return mods_helper_native(vm, v_undef(), argc, argv, mode, "");
+    }
+    return v_undef();
+}
+static Value mods_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name) {
+    if (mode >= 4100 && mode < 4200) return mods_ctor_native(vm, thisv, argc, argv, mode);
+    if (mode >= 4200 && mode < 4300) return mods_proto_native(vm, thisv, argc, argv, mode, name);
+    if (mode >= 4300 && mode < 4400) {
+        if (mode >= 4360 && mode < 4370) return mods_module_native(vm, argc, argv, mode);
+        return mods_helper_native(vm, thisv, argc, argv, mode, name);
+    }
+    return v_undef();
+}
+
 static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     const char *name = mod_node_builtin_name(spec);
     if (!name) return v_undef();
@@ -3659,6 +4836,15 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     else if (!strcmp(name, "util")) exp = modn_make_util(vm);
     else if (!strcmp(name, "assert")) exp = modn_make_assert(vm);
     else if (!strcmp(name, "buffer")) exp = modb_make_buffer_module(vm);
+    else if (!strcmp(name, "stream")) exp = mods_make_stream_module(vm);
+    else if (!strcmp(name, "stream/promises")) {
+        Value streamv = mod_node_builtin_exports(vm, "stream");
+        if (streamv.t == V_OBJ && streamv.u.o) {
+            Value pv = get_property(vm, streamv, "promises");
+            if (pv.t == V_OBJ && pv.u.o) exp = pv.u.o;
+        }
+        if (exp) { obj_set(map, name, v_obj(exp)); return v_obj(exp); }
+    }
     else if (!strcmp(name, "url")) {
         exp = obj_new(OBJ_OBJECT);
         exp->proto = vm->object_proto;
@@ -3799,6 +4985,8 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         else if (!strcmp(name, "isOther")) want = 0;
         return v_bool(k == want);
     }
+    /* stream */
+    if (mode >= 4100 && mode < 4400) return mods_native(vm, thisv, argc, argv, mode, name);
     /* buffer */
     if (mode >= 8000 && mode < 8001) return modb_static_native(vm, thisv, argc, argv);
     if (mode >= 8001 && mode < 8002) return modb_proto_native(vm, thisv, argc, argv);
