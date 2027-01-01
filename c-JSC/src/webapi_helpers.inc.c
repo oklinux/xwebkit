@@ -1102,6 +1102,7 @@ static void aes_gcm_run(const unsigned char *key, int keylen, const unsigned cha
 
 static void hmac_hash(int which, const unsigned char *key, size_t klen, const unsigned char *msg, size_t mlen, unsigned char *out, size_t *olen);
 static int crypto_hash_len(int w);
+static Value chacha_order_usages(VM *vm, Value usages);
 static unsigned char xc_inv_sbox[256];
 static int xc_inv_sbox_ready = 0;
 static unsigned char aes_gf_mul(unsigned char a, unsigned char b) {
@@ -1480,7 +1481,7 @@ static Obj *crypto_new_key(VM *vm, const char *type, const char *alg, int hashw,
     obj_set(k, "type", v_str(type));
     Obj *al = obj_new(OBJ_OBJECT);
     obj_set(al, "name", v_str(alg));
-    if (bits >= 0) obj_set(al, "length", v_num((double)bits));
+    if (bits >= 0 && strcmp(alg, "ChaCha20-Poly1305")) obj_set(al, "length", v_num((double)bits));
     if (hashw >= 0) {
         Obj *ho = obj_new(OBJ_OBJECT);
         obj_set(ho, "name", v_str(crypto_hash_canon(hashw)));
@@ -1588,6 +1589,182 @@ static unsigned char *crypto_gcm_decrypt(const unsigned char *key, size_t kn, co
     unsigned char diff = 0;
     for (int i = 0; i < taglen; i++) diff |= (unsigned char)(tag[i] ^ in[clen + (size_t)i]);
     if (diff) { free(out); *ename = "OperationError"; *emsg = "AES-GCM authentication failed"; return NULL; }
+    *out_n = clen;
+    return out;
+}
+/* ---------- w230: ChaCha20-Poly1305 AEAD (RFC 8439), pure C ---------- */
+static uint32_t cc20_rotl32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
+static uint32_t cc20_load32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static void cc20_store32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24);
+}
+static void cc20_qr(uint32_t st[16], int a, int b, int c, int d) {
+    st[a] += st[b]; st[d] ^= st[a]; st[d] = cc20_rotl32(st[d], 16);
+    st[c] += st[d]; st[b] ^= st[c]; st[b] = cc20_rotl32(st[b], 12);
+    st[a] += st[b]; st[d] ^= st[a]; st[d] = cc20_rotl32(st[d], 8);
+    st[c] += st[d]; st[b] ^= st[c]; st[b] = cc20_rotl32(st[b], 7);
+}
+static void chacha20_block(const unsigned char key[32], uint32_t counter, const unsigned char nonce[12], unsigned char out[64]) {
+    uint32_t st[16], w[16];
+    st[0] = 0x61707865u; st[1] = 0x3320646eu; st[2] = 0x79622d32u; st[3] = 0x6b206574u;
+    for (int i = 0; i < 8; i++) st[4 + i] = cc20_load32(key + 4 * i);
+    st[12] = counter;
+    for (int i = 0; i < 3; i++) st[13 + i] = cc20_load32(nonce + 4 * i);
+    memcpy(w, st, sizeof(w));
+    for (int i = 0; i < 10; i++) {
+        cc20_qr(w, 0, 4, 8, 12); cc20_qr(w, 1, 5, 9, 13); cc20_qr(w, 2, 6, 10, 14); cc20_qr(w, 3, 7, 11, 15);
+        cc20_qr(w, 0, 5, 10, 15); cc20_qr(w, 1, 6, 11, 12); cc20_qr(w, 2, 7, 8, 13); cc20_qr(w, 3, 4, 9, 14);
+    }
+    for (int i = 0; i < 16; i++) cc20_store32(out + 4 * i, w[i] + st[i]);
+}
+static void chacha20_xor(const unsigned char key[32], uint32_t counter, const unsigned char nonce[12], const unsigned char *in, size_t n, unsigned char *out) {
+    unsigned char ks[64]; size_t off = 0;
+    while (off < n) {
+        chacha20_block(key, counter, nonce, ks);
+        size_t take = n - off < 64 ? n - off : 64;
+        for (size_t i = 0; i < take; i++) out[off + i] = in[off + i] ^ ks[i];
+        off += take; counter++;
+    }
+}
+typedef struct { uint32_t r[5], h[5], pad[4]; unsigned char buf[16]; size_t leftover; } Poly1305State;
+static void poly1305_init(Poly1305State *st, const unsigned char key[32]) {
+    st->r[0] = (cc20_load32(key + 0)) & 0x3ffffffu;
+    st->r[1] = (cc20_load32(key + 3) >> 2) & 0x3ffff03u;
+    st->r[2] = (cc20_load32(key + 6) >> 4) & 0x3ffc0ffu;
+    st->r[3] = (cc20_load32(key + 9) >> 6) & 0x3f03fffu;
+    st->r[4] = (cc20_load32(key + 12) >> 8) & 0x00fffffu;
+    memset(st->h, 0, sizeof(st->h));
+    for (int i = 0; i < 4; i++) st->pad[i] = cc20_load32(key + 16 + 4 * i);
+    st->leftover = 0;
+}
+static void poly1305_blocks(Poly1305State *st, const unsigned char *m, size_t bytes, uint32_t hibit) {
+    uint32_t r0 = st->r[0], r1 = st->r[1], r2 = st->r[2], r3 = st->r[3], r4 = st->r[4];
+    uint32_t s1 = r1 * 5u, s2 = r2 * 5u, s3 = r3 * 5u, s4 = r4 * 5u;
+    uint32_t h0 = st->h[0], h1 = st->h[1], h2 = st->h[2], h3 = st->h[3], h4 = st->h[4];
+    while (bytes >= 16) {
+        uint64_t d0, d1, d2, d3, d4; uint32_t c;
+        h0 += (cc20_load32(m + 0)) & 0x3ffffffu;
+        h1 += (cc20_load32(m + 3) >> 2) & 0x3ffffffu;
+        h2 += (cc20_load32(m + 6) >> 4) & 0x3ffffffu;
+        h3 += (cc20_load32(m + 9) >> 6) & 0x3ffffffu;
+        h4 += (cc20_load32(m + 12) >> 8) | hibit;
+        d0 = (uint64_t)h0 * r0 + (uint64_t)h1 * s4 + (uint64_t)h2 * s3 + (uint64_t)h3 * s2 + (uint64_t)h4 * s1;
+        d1 = (uint64_t)h0 * r1 + (uint64_t)h1 * r0 + (uint64_t)h2 * s4 + (uint64_t)h3 * s3 + (uint64_t)h4 * s2;
+        d2 = (uint64_t)h0 * r2 + (uint64_t)h1 * r1 + (uint64_t)h2 * r0 + (uint64_t)h3 * s4 + (uint64_t)h4 * s3;
+        d3 = (uint64_t)h0 * r3 + (uint64_t)h1 * r2 + (uint64_t)h2 * r1 + (uint64_t)h3 * r0 + (uint64_t)h4 * s4;
+        d4 = (uint64_t)h0 * r4 + (uint64_t)h1 * r3 + (uint64_t)h2 * r2 + (uint64_t)h3 * r1 + (uint64_t)h4 * r0;
+        c = (uint32_t)(d0 >> 26); h0 = (uint32_t)d0 & 0x3ffffffu;
+        d1 += c; c = (uint32_t)(d1 >> 26); h1 = (uint32_t)d1 & 0x3ffffffu;
+        d2 += c; c = (uint32_t)(d2 >> 26); h2 = (uint32_t)d2 & 0x3ffffffu;
+        d3 += c; c = (uint32_t)(d3 >> 26); h3 = (uint32_t)d3 & 0x3ffffffu;
+        d4 += c; c = (uint32_t)(d4 >> 26); h4 = (uint32_t)d4 & 0x3ffffffu;
+        h0 += c * 5u; c = h0 >> 26; h0 &= 0x3ffffffu; h1 += c;
+        m += 16; bytes -= 16;
+    }
+    st->h[0] = h0; st->h[1] = h1; st->h[2] = h2; st->h[3] = h3; st->h[4] = h4;
+}
+static void poly1305_update(Poly1305State *st, const unsigned char *m, size_t bytes) {
+    uint32_t hibit = (1u << 24);
+    if (st->leftover) {
+        size_t want = 16 - st->leftover;
+        if (want > bytes) want = bytes;
+        memcpy(st->buf + st->leftover, m, want);
+        st->leftover += want; m += want; bytes -= want;
+        if (st->leftover < 16) return;
+        poly1305_blocks(st, st->buf, 16, hibit);
+        st->leftover = 0;
+    }
+    if (bytes >= 16) {
+        size_t full = bytes & ~(size_t)15;
+        poly1305_blocks(st, m, full, hibit);
+        m += full; bytes -= full;
+    }
+    if (bytes) { memcpy(st->buf, m, bytes); st->leftover = bytes; }
+}
+static void poly1305_finish(Poly1305State *st, unsigned char mac[16]) {
+    uint32_t h0, h1, h2, h3, h4, c, g0, g1, g2, g3, g4, mask;
+    uint64_t f;
+    if (st->leftover) {
+        size_t i = st->leftover;
+        st->buf[i++] = 1;
+        while (i < 16) st->buf[i++] = 0;
+        st->leftover = 0;
+        poly1305_blocks(st, st->buf, 16, 0);
+    }
+    h0 = st->h[0]; h1 = st->h[1]; h2 = st->h[2]; h3 = st->h[3]; h4 = st->h[4];
+    c = h1 >> 26; h1 &= 0x3ffffffu; h2 += c;
+    c = h2 >> 26; h2 &= 0x3ffffffu; h3 += c;
+    c = h3 >> 26; h3 &= 0x3ffffffu; h4 += c;
+    c = h4 >> 26; h4 &= 0x3ffffffu; h0 += c * 5u;
+    c = h0 >> 26; h0 &= 0x3ffffffu; h1 += c;
+
+    g0 = h0 + 5u; c = g0 >> 26; g0 &= 0x3ffffffu;
+    g1 = h1 + c; c = g1 >> 26; g1 &= 0x3ffffffu;
+    g2 = h2 + c; c = g2 >> 26; g2 &= 0x3ffffffu;
+    g3 = h3 + c; c = g3 >> 26; g3 &= 0x3ffffffu;
+    g4 = h4 + c - (1u << 26);
+
+    mask = (g4 >> 31) - 1u;
+    g0 &= mask; g1 &= mask; g2 &= mask; g3 &= mask; g4 &= mask;
+    mask = ~mask;
+    h0 = (h0 & mask) | g0; h1 = (h1 & mask) | g1; h2 = (h2 & mask) | g2;
+    h3 = (h3 & mask) | g3; h4 = (h4 & mask) | g4;
+
+    h0 = ((h0) | (h1 << 26)) & 0xffffffffu;
+    h1 = ((h1 >> 6) | (h2 << 20)) & 0xffffffffu;
+    h2 = ((h2 >> 12) | (h3 << 14)) & 0xffffffffu;
+    h3 = ((h3 >> 18) | (h4 << 8)) & 0xffffffffu;
+
+    f = (uint64_t)h0 + st->pad[0]; h0 = (uint32_t)f;
+    f = (uint64_t)h1 + st->pad[1] + (f >> 32); h1 = (uint32_t)f;
+    f = (uint64_t)h2 + st->pad[2] + (f >> 32); h2 = (uint32_t)f;
+    f = (uint64_t)h3 + st->pad[3] + (f >> 32); h3 = (uint32_t)f;
+    cc20_store32(mac + 0, h0); cc20_store32(mac + 4, h1);
+    cc20_store32(mac + 8, h2); cc20_store32(mac + 12, h3);
+}
+static void crypto_chacha20_poly1305_tag(const unsigned char key[32], const unsigned char nonce[12], const unsigned char *aad, size_t aadn, const unsigned char *ct, size_t n, unsigned char tag[16]) {
+    unsigned char polykey[64];
+    Poly1305State st;
+    static const unsigned char zeros[16] = {0};
+    unsigned char lens[16];
+    chacha20_block(key, 0, nonce, polykey);
+    poly1305_init(&st, polykey);
+    if (aadn) {
+        poly1305_update(&st, aad, aadn);
+        size_t pad = (16 - (aadn & 15)) & 15;
+        if (pad) poly1305_update(&st, zeros, pad);
+    }
+    if (n) {
+        poly1305_update(&st, ct, n);
+        size_t pad = (16 - (n & 15)) & 15;
+        if (pad) poly1305_update(&st, zeros, pad);
+    }
+    uint64_t al = (uint64_t)aadn, cl = (uint64_t)n;
+    for (int i = 0; i < 8; i++) { lens[i] = (unsigned char)(al >> (8 * i)); lens[8 + i] = (unsigned char)(cl >> (8 * i)); }
+    poly1305_update(&st, lens, 16);
+    poly1305_finish(&st, tag);
+}
+static unsigned char *crypto_chacha_encrypt(const unsigned char key[32], const unsigned char iv[12], const unsigned char *aad, size_t aadn, const unsigned char *in, size_t n, size_t *out_n) {
+    unsigned char *out = (unsigned char *)malloc(n + 17);
+    if (!out) return NULL;
+    if (n) chacha20_xor(key, 1, iv, in, n, out);
+    crypto_chacha20_poly1305_tag(key, iv, aad, aadn, out, n, (unsigned char *)(out + n));
+    *out_n = n + 16;
+    return out;
+}
+static unsigned char *crypto_chacha_decrypt(const unsigned char key[32], const unsigned char iv[12], const unsigned char *aad, size_t aadn, const unsigned char *in, size_t n, size_t *out_n, const char **ename, const char **emsg) {
+    if (n < 16) { *ename = "OperationError"; *emsg = "The operation failed for an operation-specific reason"; return NULL; }
+    size_t clen = n - 16;
+    unsigned char tag[16], diff = 0;
+    crypto_chacha20_poly1305_tag(key, iv, aad, aadn, in, clen, tag);
+    for (int i = 0; i < 16; i++) diff |= (unsigned char)(tag[i] ^ in[clen + (size_t)i]);
+    if (diff) { *ename = "OperationError"; *emsg = "The operation failed for an operation-specific reason"; return NULL; }
+    unsigned char *out = (unsigned char *)malloc(clen + 1);
+    if (!out) { *ename = "OperationError"; *emsg = "Out of memory"; return NULL; }
+    if (clen) chacha20_xor(key, 1, iv, in, clen, out);
     *out_n = clen;
     return out;
 }
@@ -3025,7 +3202,7 @@ static int ec_ecdh_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, char *al
     int outbits = 0;
     static const char *const ec_hmac_usage[] = {"sign", "verify", NULL};
     static const char *const ec_aes_usage[] = {"encrypt", "decrypt", "wrapKey", "unwrapKey", NULL};
-    char canon[16]; char dalg[16] = ""; int derived_hash = -1; Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    char canon[16]; char dalg[32] = ""; int derived_hash = -1; Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
     if (!iskey) {
         if (argc > 2 && argv[2].t != V_UNDEF && argv[2].t != V_NULL) {
             double ld = value_to_number(argv[2]);
@@ -3059,7 +3236,7 @@ static int ec_ecdh_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, char *al
             if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); free(xb); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256"), 1; }
             outbits = bits;
             if (!crypto_parse_usages(vm, argv[4], ec_aes_usage, 0, &usages, &ename, &emsg)) { free(dalg_up); free(xb); return crypto_reject(vm, p, ename, emsg), 1; }
-            strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+            strncpy(dalg, dalg_up, 31); dalg[31] = 0;
         } else if (!strcmp(dalg_up, "AES-KW")) {
             Value lv = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
             if (lv.t == V_UNDEF) { free(dalg_up); free(xb); return crypto_reject(vm, p, "TypeError", "AesDerivedKeyParams.length is required"), 1; }
@@ -3067,7 +3244,12 @@ static int ec_ecdh_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, char *al
             if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); free(xb); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256"), 1; }
             outbits = bits;
             if (!crypto_parse_usages_label(vm, argv[4], crypto_aes_kw_usage, "AES-KW", 1, &usages, &ename, &emsg)) { free(dalg_up); free(xb); return crypto_reject(vm, p, ename, emsg), 1; }
-            strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+            strncpy(dalg, dalg_up, 31); dalg[31] = 0;
+        } else if (!strcmp(dalg_up, "CHACHA20-POLY1305")) {
+            outbits = 256;
+            if (!crypto_parse_usages_label(vm, argv[4], ec_aes_usage, "ChaCha20-Poly1305", 1, &usages, &ename, &emsg)) { free(dalg_up); free(xb); return crypto_reject(vm, p, ename, emsg), 1; }
+            usages = chacha_order_usages(vm, usages);
+            strcpy(dalg, "ChaCha20-Poly1305");
         } else { free(dalg_up); free(xb); return crypto_reject(vm, p, "NotSupportedError", "Unsupported derived key algorithm"), 1; }
         free(dalg_up);
         if (outbits > c.bytes * 8) { free(xb); return crypto_reject(vm, p, "OperationError", "derived bit length is too small"), 1; }
@@ -4316,7 +4498,7 @@ static int x25519_derive_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, ch
     int outbits = 0;
     static const char *const xw_hmac_usage[] = {"sign", "verify", NULL};
     static const char *const xw_aes_usage[] = {"encrypt", "decrypt", "wrapKey", "unwrapKey", NULL};
-    char canon[16]; char dalg[16] = ""; int derived_hash = -1; Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    char canon[16]; char dalg[32] = ""; int derived_hash = -1; Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
     if (!iskey) {
         if (argc > 2 && argv[2].t != V_UNDEF && argv[2].t != V_NULL) {
             double ld = value_to_number(argv[2]);
@@ -4350,7 +4532,7 @@ static int x25519_derive_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, ch
             if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256 bits"), 1; }
             outbits = bits;
             if (!crypto_parse_usages(vm, argv[4], xw_aes_usage, 0, &usages, &ename, &emsg)) { free(dalg_up); return crypto_reject(vm, p, ename, emsg), 1; }
-            strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+            strncpy(dalg, dalg_up, 31); dalg[31] = 0;
         } else if (!strcmp(dalg_up, "AES-KW")) {
             Value lv = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
             if (lv.t == V_UNDEF) { free(dalg_up); return crypto_reject(vm, p, "TypeError", "AesDerivedKeyParams.length is required"), 1; }
@@ -4358,7 +4540,12 @@ static int x25519_derive_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, ch
             if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256 bits"), 1; }
             outbits = bits;
             if (!crypto_parse_usages_label(vm, argv[4], crypto_aes_kw_usage, "AES-KW", 1, &usages, &ename, &emsg)) { free(dalg_up); return crypto_reject(vm, p, ename, emsg), 1; }
-            strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+            strncpy(dalg, dalg_up, 31); dalg[31] = 0;
+        } else if (!strcmp(dalg_up, "CHACHA20-POLY1305")) {
+            outbits = 256;
+            if (!crypto_parse_usages_label(vm, argv[4], xw_aes_usage, "ChaCha20-Poly1305", 1, &usages, &ename, &emsg)) { free(dalg_up); return crypto_reject(vm, p, ename, emsg), 1; }
+            usages = chacha_order_usages(vm, usages);
+            strcpy(dalg, "ChaCha20-Poly1305");
         } else { free(dalg_up); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"), 1; }
         free(dalg_up);
         if (outbits > 256) return crypto_reject(vm, p, "OperationError", "derived bit length is too small"), 1;
@@ -4667,7 +4854,7 @@ static int x448_derive_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, char
     int outbits = 0;
     static const char *const x4_hmac_usage[] = {"sign", "verify", NULL};
     static const char *const x4_aes_usage[] = {"encrypt", "decrypt", "wrapKey", "unwrapKey", NULL};
-    char canon[16]; char dalg[16] = ""; int derived_hash = -1; Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    char canon[16]; char dalg[32] = ""; int derived_hash = -1; Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
     if (!iskey) {
         if (argc > 2 && argv[2].t != V_UNDEF && argv[2].t != V_NULL) {
             double ld = value_to_number(argv[2]);
@@ -4701,7 +4888,7 @@ static int x448_derive_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, char
             if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256 bits"), 1; }
             outbits = bits;
             if (!crypto_parse_usages_label(vm, argv[4], x4_aes_usage, dalg_up, 1, &usages, &ename, &emsg)) { free(dalg_up); return crypto_reject(vm, p, ename, emsg), 1; }
-            strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+            strncpy(dalg, dalg_up, 31); dalg[31] = 0;
         } else if (!strcmp(dalg_up, "AES-KW")) {
             Value lv = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
             if (lv.t == V_UNDEF) { free(dalg_up); return crypto_reject(vm, p, "TypeError", "AesDerivedKeyParams.length is required"), 1; }
@@ -4709,7 +4896,12 @@ static int x448_derive_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, char
             if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256 bits"), 1; }
             outbits = bits;
             if (!crypto_parse_usages_label(vm, argv[4], crypto_aes_kw_usage, "AES-KW", 1, &usages, &ename, &emsg)) { free(dalg_up); return crypto_reject(vm, p, ename, emsg), 1; }
-            strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+            strncpy(dalg, dalg_up, 31); dalg[31] = 0;
+        } else if (!strcmp(dalg_up, "CHACHA20-POLY1305")) {
+            outbits = 256;
+            if (!crypto_parse_usages_label(vm, argv[4], x4_aes_usage, "ChaCha20-Poly1305", 1, &usages, &ename, &emsg)) { free(dalg_up); return crypto_reject(vm, p, ename, emsg), 1; }
+            usages = chacha_order_usages(vm, usages);
+            strcpy(dalg, "ChaCha20-Poly1305");
         } else { free(dalg_up); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"), 1; }
         free(dalg_up);
         if (outbits > 448) return crypto_reject(vm, p, "OperationError", "derived bit length is too small"), 1;
@@ -4921,6 +5113,122 @@ static int secret_import_jwk(VM *vm, Obj *p, int argc, Value *argv, char *fmt, c
     promise_settle(vm, p, 1, v_obj(k));
     return 1;
 }
+/* ---------- w230: WebCrypto ChaCha20-Poly1305 key + JWK helpers ---------- */
+static const char *const crypto_chacha_usage[] = { "encrypt", "decrypt", "wrapKey", "unwrapKey", NULL };
+static Value chacha_order_usages(VM *vm, Value usages) {
+    (void)vm;
+    Obj *a = obj_new(OBJ_ARRAY);
+    if (usages.t == V_OBJ && usages.u.o && usages.u.o->type == OBJ_ARRAY) {
+        for (int i = 0; crypto_chacha_usage[i]; i++) {
+            for (int j = 0; j < usages.u.o->len; j++) {
+                Value u = usages.u.o->items[j];
+                if (u.t == V_STR && u.u.s && !strcmp(u.u.s, crypto_chacha_usage[i])) { array_push_raw(a, u); break; }
+            }
+        }
+    }
+    return v_obj(a);
+}
+static int crypto_chacha_parse(VM *vm, Value algv, unsigned char iv[12], unsigned char **aad, size_t *aadn, const char **ename, const char **emsg) {
+    *aad = NULL; *aadn = 0;
+    Value ivv = algv.t == V_OBJ ? get_property(vm, algv, "iv") : v_undef();
+    if (ivv.t == V_UNDEF) { *ename = "TypeError"; *emsg = "Failed to normalize algorithm: passed algorithm cannot be converted to 'AeadParams' because 'iv' is required in 'AeadParams'."; return 0; }
+    size_t ivn = 0; unsigned char *ivp = crypto_bs_copy(ivv, &ivn);
+    if (!ivp) { *ename = "TypeError"; *emsg = "Failed to normalize algorithm: iv in passed algorithm is not instance of ArrayBuffer, Buffer, TypedArray, or DataView."; return 0; }
+    if (ivn != 12) { free(ivp); *ename = "OperationError"; *emsg = "algorithm.iv must contain exactly 12 bytes"; return 0; }
+    memcpy(iv, ivp, 12); free(ivp);
+    Value aav = get_property(vm, algv, "additionalData");
+    if (aav.t != V_UNDEF) {
+        unsigned char *ap = crypto_bs_copy(aav, aadn);
+        if (!ap) { *ename = "TypeError"; *emsg = "Failed to normalize algorithm: additionalData in passed algorithm is not instance of ArrayBuffer, Buffer, TypedArray, or DataView."; return 0; }
+        *aad = ap;
+    }
+    Value tl = get_property(vm, algv, "tagLength");
+    if (tl.t != V_UNDEF) {
+        double dn = value_to_number(tl);
+        if (!isfinite(dn)) { free(*aad); *aad = NULL; *ename = "TypeError"; *emsg = "Failed to normalize algorithm: tagLength in passed algorithm is not a finite number."; return 0; }
+        if (dn < 0 || dn > 255) { free(*aad); *aad = NULL; *ename = "TypeError"; *emsg = "Failed to normalize algorithm: tagLength in passed algorithm is outside the expected range of 0 to 255."; return 0; }
+        int bits = (int)dn;
+        if (bits != 128) {
+            static char buf[128];
+            snprintf(buf, sizeof(buf), "%d is not a valid ChaCha20-Poly1305 tag length", bits);
+            free(*aad); *aad = NULL; *ename = "OperationError"; *emsg = buf; return 0;
+        }
+    }
+    return 1;
+}
+static int chacha_export_jwk(VM *vm, Obj *p, Value keyv, char *fmt) {
+    free(fmt);
+    if (!crypto_key_valid(keyv)) return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey"), 1;
+    if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    size_t n = 0; unsigned char *raw = crypto_key_raw_copy(keyv, &n);
+    if (!raw || n != 32) { free(raw); return crypto_reject(vm, p, "OperationError", "Invalid ChaCha20-Poly1305 key"), 1; }
+    Obj *jwk = obj_new(OBJ_OBJECT);
+    obj_set(jwk, "key_ops", get_property(vm, keyv, "usages"));
+    obj_set(jwk, "ext", v_bool(1));
+    obj_set(jwk, "alg", v_str("C20P"));
+    obj_set(jwk, "kty", v_str("oct"));
+    char *b = rsa_b64url_enc(raw, n);
+    obj_set(jwk, "k", v_str(b));
+    free(b); free(raw);
+    promise_settle(vm, p, 1, v_obj(jwk));
+    return 1;
+}
+static int chacha_import_jwk(VM *vm, Obj *p, int argc, Value *argv, char *alg) {
+    free(alg); (void)argc;
+    Value jv = argv[1];
+    if (jv.t != V_OBJ || !jv.u.o) return crypto_reject(vm, p, "DataError", "Invalid keyData"), 1;
+    Value kty = get_property(vm, jv, "kty");
+    if (kty.t == V_UNDEF) return crypto_reject(vm, p, "DataError", "Invalid keyData"), 1;
+    char *ktys = value_to_cstring(vm, kty);
+    if (!ktys || strcmp(ktys, "oct")) { free(ktys); return crypto_reject(vm, p, "DataError", "Invalid JWK \"kty\" Parameter"), 1; }
+    free(ktys);
+    Value kv = get_property(vm, jv, "k");
+    if (kv.t != V_STR || !kv.u.s) return crypto_reject(vm, p, "DataError", "Invalid keyData"), 1;
+    size_t n = 0; unsigned char *raw = rsa_b64url_dec(kv.u.s, &n);
+    if (!raw || n != 32) { free(raw); return crypto_reject(vm, p, "DataError", "Invalid key length"), 1; }
+    Value av = get_property(vm, jv, "alg");
+    if (av.t != V_UNDEF) {
+        char *as = value_to_cstring(vm, av);
+        if (!as || strcmp(as, "C20P")) { free(as); free(raw); return crypto_reject(vm, p, "DataError", "JWK \"alg\" does not match the requested algorithm"), 1; }
+        free(as);
+    }
+    Value uv = get_property(vm, jv, "use");
+    if (uv.t != V_UNDEF) {
+        if (uv.t != V_STR || !uv.u.s || strcmp(uv.u.s, "enc")) { free(raw); return crypto_reject(vm, p, "DataError", "Invalid JWK \"use\" Parameter"), 1; }
+    }
+    int extractable = value_to_bool(argv[3]);
+    Value ev = get_property(vm, jv, "ext");
+    if (ev.t != V_UNDEF && !value_to_bool(ev) && extractable) { free(raw); return crypto_reject(vm, p, "DataError", "JWK \"ext\" Parameter and extractable mismatch"), 1; }
+    Value opsv = get_property(vm, jv, "key_ops");
+    if (opsv.t != V_UNDEF && (opsv.t != V_OBJ || !opsv.u.o || opsv.u.o->type != OBJ_ARRAY)) {
+        free(raw); return crypto_reject(vm, p, "TypeError", "Failed to execute 'importKey' on 'SubtleCrypto': key_ops in 2nd argument cannot be converted to sequence."), 1;
+    }
+    if (argv[4].t != V_OBJ || !argv[4].u.o || argv[4].u.o->type != OBJ_ARRAY) {
+        free(raw); return crypto_reject(vm, p, "TypeError", "Failed to execute 'importKey' on 'SubtleCrypto': 5th argument cannot be converted to sequence."), 1;
+    }
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!crypto_parse_usages_label(vm, argv[4], crypto_chacha_usage, "ChaCha20-Poly1305", 1, &usages, &ename, &emsg)) { free(raw); return crypto_reject(vm, p, ename, emsg), 1; }
+    usages = chacha_order_usages(vm, usages);
+    if (opsv.t == V_OBJ && opsv.u.o) {
+        for (int i = 0; i < usages.u.o->len; i++) {
+            Value u = usages.u.o->items[i];
+            int found = 0;
+            for (int j = 0; j < opsv.u.o->len; j++) {
+                char *o = value_to_cstring(vm, opsv.u.o->items[j]);
+                int eq = o && u.t == V_STR && !strcmp(o, u.u.s);
+                free(o);
+                if (eq) { found = 1; break; }
+            }
+            if (!found) { free(raw); return crypto_reject(vm, p, "DataError", "Key operations and usage mismatch"), 1; }
+        }
+    }
+    Obj *k = crypto_new_key(vm, "secret", "ChaCha20-Poly1305", -1, -1, raw, 32, extractable, usages);
+    obj_set(k, "__fmt", v_str("jwk"));
+    obj_set(k, "__ext", argv[3]);
+    free(raw);
+    promise_settle(vm, p, 1, v_obj(k));
+    return 1;
+}
 static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
     Obj *p = promise_new(vm);
     if (!(thisv.t == V_OBJ && thisv.u.o && thisv.u.o->is_subtle)) return crypto_reject(vm, p, "TypeError", "Illegal invocation");
@@ -4946,6 +5254,15 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         char *alg = crypto_alg_upper(vm, argv[0]);
         int extractable = value_to_bool(argv[1]);
         const char *ename = NULL, *emsg = NULL;
+        if (!strcmp(alg, "CHACHA20-POLY1305")) {
+            if (argv[2].t != V_OBJ || !argv[2].u.o || argv[2].u.o->type != OBJ_ARRAY) { free(alg); return crypto_reject(vm, p, "TypeError", "Failed to execute 'generateKey' on 'SubtleCrypto': 3rd argument cannot be converted to sequence."); }
+            Value usages = v_undef();
+            if (!crypto_parse_usages_label(vm, argv[2], crypto_chacha_usage, "ChaCha20-Poly1305", 0, &usages, &ename, &emsg)) { free(alg); return crypto_reject(vm, p, ename, emsg); }
+            usages = chacha_order_usages(vm, usages);
+            unsigned char rnd[32]; crypto_random_bytes(rnd, 32);
+            Obj *k = crypto_new_key(vm, "secret", "ChaCha20-Poly1305", -1, -1, rnd, 32, extractable, usages);
+            free(alg); promise_settle(vm, p, 1, v_obj(k)); return v_obj(p);
+        }
         if (!strcmp(alg, "HMAC")) {
             Value hv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "hash") : v_undef();
             if (hv.t == V_UNDEF) { free(alg); return crypto_reject(vm, p, "TypeError", "HmacKeyGenParams.hash is required"); }
@@ -5016,6 +5333,18 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         int extractable = value_to_bool(argv[3]);
         int fk = crypto_format_kind(fmt);
         if (fk == 0) { free(fmt); free(alg); return crypto_reject(vm, p, "TypeError", "Invalid KeyFormat enum value"); }
+        if (!strcmp(alg, "CHACHA20-POLY1305")) {
+            if (!strcmp(fmt, "jwk")) { chacha_import_jwk(vm, p, argc, argv, alg); return v_obj(p); }
+            if (argv[4].t != V_OBJ || !argv[4].u.o || argv[4].u.o->type != OBJ_ARRAY) { free(fmt); free(alg); return crypto_reject(vm, p, "TypeError", "Failed to execute 'importKey' on 'SubtleCrypto': 5th argument cannot be converted to sequence."); }
+            for (int ui = 0; ui < argv[4].u.o->len; ui++) {
+                char *u0 = value_to_cstring(vm, argv[4].u.o->items[ui]);
+                int ok0 = u0 && crypto_usage_allowed(u0, crypto_chacha_usage);
+                free(u0);
+                if (!ok0) { free(fmt); free(alg); return crypto_reject(vm, p, "SyntaxError", "Unsupported key usage for ChaCha20-Poly1305 key"); }
+            }
+            static char cbuf[128]; snprintf(cbuf, sizeof(cbuf), "Unable to import ChaCha20-Poly1305 using %s format", fmt);
+            free(fmt); free(alg); return crypto_reject(vm, p, "NotSupportedError", cbuf);
+        }
         if (!strcmp(fmt, "jwk") && !strcmp(alg, "AES-KW")) { aeskw_import_jwk(vm, p, argc, argv, alg); return v_obj(p); }
         if (!strcmp(fmt, "jwk") && (!strcmp(alg, "AES-GCM") || !strcmp(alg, "AES-CBC") || !strcmp(alg, "AES-CTR") || !strcmp(alg, "HMAC"))) { secret_import_jwk(vm, p, argc, argv, fmt, alg); return v_obj(p); }
         if (!strcmp(alg, "X25519")) { if (x25519_import_any(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
@@ -5069,6 +5398,12 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         char *fmt = value_to_cstring(vm, argv[0]);
         int fk = crypto_format_kind(fmt);
         if (fk == 0) { free(fmt); return crypto_reject(vm, p, "TypeError", "Invalid KeyFormat enum value"); }
+        if (crypto_key_valid(argv[1]) && crypto_key_alg(vm, argv[1], "CHACHA20-POLY1305")) {
+            if (!value_to_bool(get_property(vm, argv[1], "extractable"))) { free(fmt); return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"); }
+            if (!strcmp(fmt, "jwk")) { if (chacha_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); }
+            static char cbuf[128]; snprintf(cbuf, sizeof(cbuf), "Unable to export ChaCha20-Poly1305 secret key using %s format", fmt);
+            free(fmt); return crypto_reject(vm, p, "NotSupportedError", cbuf);
+        }
         { int ek_, ec_, ep_, edp_, exp_, exp448_, ed448p_; int isec_ = crypto_key_valid(argv[1]) && ec_key_info(vm, argv[1], &ek_, &ec_, &ep_);
           int ised_ = crypto_key_valid(argv[1]) && ed_key_info(vm, argv[1], &edp_);
           int ised448_ = crypto_key_valid(argv[1]) && ed448_key_info(vm, argv[1], &ed448p_);
@@ -5126,6 +5461,24 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         if (argc < 3) return crypto_reject(vm, p, "TypeError", isdec ? "Failed to execute 'decrypt' on 'SubtleCrypto': 3 arguments required" : "Failed to execute 'encrypt' on 'SubtleCrypto': 3 arguments required");
         char *alg = crypto_alg_upper(vm, argv[0]);
         if (!strcmp(alg, "RSA-OAEP")) { if (rsa_oaep_op(vm, p, isdec, argc, argv, alg)) return v_obj(p); }
+        if (!strcmp(alg, "CHACHA20-POLY1305")) {
+            if (!crypto_key_alg(vm, argv[1], alg)) { free(alg); return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"); }
+            if (!crypto_key_has_usage(vm, argv[1], isdec ? "decrypt" : "encrypt")) { free(alg); return crypto_reject(vm, p, "InvalidAccessError", isdec ? "Unable to use this key to decrypt" : "Unable to use this key to encrypt"); }
+            size_t kn = 0; unsigned char *keyp = crypto_key_raw_copy(argv[1], &kn);
+            if (!keyp || kn != 32) { free(keyp); free(alg); return crypto_reject(vm, p, "OperationError", "Invalid ChaCha20-Poly1305 key"); }
+            unsigned char key[32]; memcpy(key, keyp, 32); free(keyp);
+            unsigned char iv[12]; unsigned char *aad = NULL; size_t aadn = 0; const char *ename = NULL, *emsg = NULL;
+            if (!crypto_chacha_parse(vm, argv[0], iv, &aad, &aadn, &ename, &emsg)) { free(alg); return crypto_reject(vm, p, ename, emsg); }
+            size_t dn = 0; unsigned char *data = crypto_bs_copy(argv[2], &dn);
+            if (!data) { free(aad); free(alg); return crypto_reject(vm, p, "TypeError", isdec ? "Failed to execute 'decrypt' on 'SubtleCrypto': 3rd argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView." : "Failed to execute 'encrypt' on 'SubtleCrypto': 3rd argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView."); }
+            size_t on = 0; unsigned char *out = NULL;
+            if (!isdec) out = crypto_chacha_encrypt(key, iv, aad, aadn, data, dn, &on);
+            else out = crypto_chacha_decrypt(key, iv, aad, aadn, data, dn, &on, &ename, &emsg);
+            free(aad); free(data); free(alg);
+            if (!out) return crypto_reject(vm, p, ename ? ename : "OperationError", emsg ? emsg : "The operation failed for an operation-specific reason");
+            Value res = ab_from_bytes(vm, (const char *)out, (int)on); free(out);
+            promise_settle(vm, p, 1, res); return v_obj(p);
+        }
         if (!strcmp(alg, "AES-KW") || !strcmp(alg, "X448")) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"); }
         int algkind = !strcmp(alg, "AES-GCM") ? 0 : !strcmp(alg, "AES-CBC") ? 1 : !strcmp(alg, "AES-CTR") ? 2 : -1;
         if (algkind < 0) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported encryption algorithm"); }
@@ -5213,7 +5566,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
             size_t kn = 0; unsigned char *keyraw = crypto_key_raw_copy(argv[1], &kn);
             if (!keyraw) { free(salt); free(info); return crypto_reject(vm, p, "InvalidAccessError", "Invalid HKDF base key"); }
             int outbits = 0, derived_hash = -1;
-            char dalg[16] = "";
+            char dalg[32] = "";
             Value usages = v_undef();
             const char *ename = NULL, *emsg = NULL;
             if (!iskey) {
@@ -5246,7 +5599,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
                     if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256"); }
                     outbits = bits;
                     if (!crypto_parse_usages(vm, argv[4], aes_usage, 0, &usages, &ename, &emsg)) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, ename, emsg); }
-                    strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+                    strncpy(dalg, dalg_up, 31); dalg[31] = 0;
                 } else if (!strcmp(dalg_up, "AES-KW")) {
                     Value lv = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
                     if (lv.t == V_UNDEF) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, "TypeError", "AesDerivedKeyParams.length is required"); }
@@ -5254,7 +5607,12 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
                     if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256"); }
                     outbits = bits;
                     if (!crypto_parse_usages_label(vm, argv[4], crypto_aes_kw_usage, "AES-KW", 1, &usages, &ename, &emsg)) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, ename, emsg); }
-                    strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+                    strncpy(dalg, dalg_up, 31); dalg[31] = 0;
+                } else if (!strcmp(dalg_up, "CHACHA20-POLY1305")) {
+                    outbits = 256;
+                    if (!crypto_parse_usages_label(vm, argv[4], aes_usage, "ChaCha20-Poly1305", 1, &usages, &ename, &emsg)) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, ename, emsg); }
+                    usages = chacha_order_usages(vm, usages);
+                    strcpy(dalg, "ChaCha20-Poly1305");
                 } else { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, "NotSupportedError", "Unsupported derived key algorithm"); }
                 free(dalg_up);
             }
@@ -5291,7 +5649,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         size_t kn = 0; unsigned char *keyraw = crypto_key_raw_copy(argv[1], &kn);
         if (!keyraw) { free(salt); return crypto_reject(vm, p, "InvalidAccessError", "Invalid PBKDF2 base key"); }
         int outbits = 0, derived_hash = -1;
-        char dalg[16] = "";
+        char dalg[32] = "";
         Value usages = v_undef();
         const char *ename = NULL, *emsg = NULL;
         if (!iskey) {
@@ -5324,7 +5682,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
                 if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256"); }
                 outbits = bits;
                 if (!crypto_parse_usages(vm, argv[4], aes_usage, 0, &usages, &ename, &emsg)) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, ename, emsg); }
-                strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+                strncpy(dalg, dalg_up, 31); dalg[31] = 0;
             } else if (!strcmp(dalg_up, "AES-KW")) {
                 Value lv = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
                 if (lv.t == V_UNDEF) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, "TypeError", "AesDerivedKeyParams.length is required"); }
@@ -5332,7 +5690,12 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
                 if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256"); }
                 outbits = bits;
                 if (!crypto_parse_usages_label(vm, argv[4], crypto_aes_kw_usage, "AES-KW", 1, &usages, &ename, &emsg)) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, ename, emsg); }
-                strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+                strncpy(dalg, dalg_up, 31); dalg[31] = 0;
+            } else if (!strcmp(dalg_up, "CHACHA20-POLY1305")) {
+                outbits = 256;
+                if (!crypto_parse_usages_label(vm, argv[4], aes_usage, "ChaCha20-Poly1305", 1, &usages, &ename, &emsg)) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, ename, emsg); }
+                usages = chacha_order_usages(vm, usages);
+                strcpy(dalg, "ChaCha20-Poly1305");
             } else { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, "NotSupportedError", "Unsupported derived key algorithm"); }
             free(dalg_up);
         }
@@ -5362,21 +5725,34 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         Value wrapkey = argv[2];
         Value algv = argv[3];
         Value inkey = argv[1];
+        if (algv.t == V_OBJ) {
+            Value nmv = get_property(vm, algv, "name");
+            if (nmv.t == V_UNDEF || nmv.t == V_NULL) return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: passed algorithm cannot be converted to 'Algorithm' because 'name' is required in 'Algorithm'.");
+        }
         char *walg = crypto_alg_upper(vm, algv);
         int walg_gcm = !strcmp(walg, "AES-GCM");
         int walg_kw = !strcmp(walg, "AES-KW");
-        if (!walg_gcm && !walg_kw) {
+        int walg_cc = !strcmp(walg, "CHACHA20-POLY1305");
+        if (!walg_gcm && !walg_kw && !walg_cc) {
             if (!crypto_key_alg(vm, wrapkey, walg)) { free(walg); return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"); }
             free(walg);
             return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name");
         }
-        const char *want_alg = walg_gcm ? "AES-GCM" : "AES-KW";
+        const char *want_alg = walg_cc ? "CHACHA20-POLY1305" : (walg_gcm ? "AES-GCM" : "AES-KW");
         if (!crypto_key_alg(vm, wrapkey, want_alg)) { free(walg); return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"); }
         if (!crypto_key_has_usage(vm, wrapkey, isunwrap ? "unwrapKey" : "wrapKey")) { free(walg); return crypto_reject(vm, p, "InvalidAccessError", isunwrap ? "Unable to use this key to unwrapKey" : "Unable to use this key to wrapKey"); }
-        size_t kn = 0; if (!crypto_aes_key_len(wrapkey, &kn)) { free(walg); return crypto_reject(vm, p, "OperationError", walg_kw ? "Invalid AES-KW key length" : "Invalid AES-GCM key length"); }
-        size_t rawn = 0; unsigned char *key = crypto_key_raw_copy(wrapkey, &rawn);
-        if (!key || !(rawn == 16 || rawn == 24 || rawn == 32) || rawn != kn) { free(key); free(walg); return crypto_reject(vm, p, "OperationError", walg_kw ? "Invalid AES-KW key" : "Invalid AES-GCM key"); }
+        size_t kn = 0, rawn = 0; unsigned char *key = NULL; unsigned char ckey[32]; unsigned char cciv[12];
+        if (walg_cc) {
+            key = crypto_key_raw_copy(wrapkey, &rawn);
+            if (!key || rawn != 32) { free(key); free(walg); return crypto_reject(vm, p, "OperationError", "Invalid ChaCha20-Poly1305 key"); }
+            memcpy(ckey, key, 32);
+        } else {
+            if (!crypto_aes_key_len(wrapkey, &kn)) { free(walg); return crypto_reject(vm, p, "OperationError", walg_kw ? "Invalid AES-KW key length" : "Invalid AES-GCM key length"); }
+            key = crypto_key_raw_copy(wrapkey, &rawn);
+            if (!key || !(rawn == 16 || rawn == 24 || rawn == 32) || rawn != kn) { free(key); free(walg); return crypto_reject(vm, p, "OperationError", walg_kw ? "Invalid AES-KW key" : "Invalid AES-GCM key"); }
+        }
         unsigned char *iv = NULL, *aad = NULL; size_t ivn = 0, aadn = 0; int taglen = 16; const char *ename = NULL, *emsg = NULL;
+        if (walg_cc && !crypto_chacha_parse(vm, algv, cciv, &aad, &aadn, &ename, &emsg)) { free(key); free(walg); return crypto_reject(vm, p, ename, emsg); }
         if (walg_gcm && !crypto_gcm_parse(vm, algv, &iv, &ivn, &aad, &aadn, &taglen, &ename, &emsg)) { free(key); free(walg); return crypto_reject(vm, p, ename, emsg); }
         if (!isunwrap) {
             if (!crypto_key_valid(inkey)) { free(key); free(walg); free(iv); free(aad); return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey"); }
@@ -5384,20 +5760,22 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
             size_t dn = 0; unsigned char *data = crypto_key_raw_copy(inkey, &dn);
             if (!data) { free(key); free(walg); free(iv); free(aad); return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"); }
             size_t on = 0; unsigned char *out = NULL;
-            if (walg_kw) out = crypto_aes_kw_wrap(key, rawn, data, dn, &on, &ename, &emsg);
+            if (walg_cc) out = crypto_chacha_encrypt(ckey, cciv, aad, aadn, data, dn, &on);
+            else if (walg_kw) out = crypto_aes_kw_wrap(key, rawn, data, dn, &on, &ename, &emsg);
             else out = crypto_gcm_encrypt(key, rawn, iv, ivn, aad, aadn, taglen, data, dn, &on);
             free(key); free(walg); free(iv); free(aad); free(data);
-            if (!out) return crypto_reject(vm, p, ename ? ename : "OperationError", emsg ? emsg : "AES-KW wrap failed");
+            if (!out) return crypto_reject(vm, p, ename ? ename : "OperationError", emsg ? emsg : (walg_cc ? "The operation failed for an operation-specific reason" : "AES-KW wrap failed"));
             Value res = ab_from_bytes(vm, (const char *)out, (int)on); free(out);
             promise_settle(vm, p, 1, res); return v_obj(p);
         }
         size_t dn = 0; unsigned char *data = crypto_bs_copy(inkey, &dn);
-        if (!data) { free(key); free(walg); free(iv); free(aad); return crypto_reject(vm, p, "TypeError", "wrappedKey is not a BufferSource"); }
+        if (!data) { free(key); free(walg); free(iv); free(aad); return crypto_reject(vm, p, "TypeError", walg_cc ? "Failed to execute 'unwrapKey' on 'SubtleCrypto': 2nd argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView." : "wrappedKey is not a BufferSource"); }
         size_t on = 0; unsigned char *plain = NULL;
-        if (walg_kw) plain = crypto_aes_kw_unwrap(key, rawn, data, dn, &on, &ename, &emsg);
+        if (walg_cc) plain = crypto_chacha_decrypt(ckey, cciv, aad, aadn, data, dn, &on, &ename, &emsg);
+        else if (walg_kw) plain = crypto_aes_kw_unwrap(key, rawn, data, dn, &on, &ename, &emsg);
         else plain = crypto_gcm_decrypt(key, rawn, iv, ivn, aad, aadn, taglen, data, dn, &on, &ename, &emsg);
         free(key); free(walg); free(iv); free(aad); free(data);
-        if (!plain) return crypto_reject(vm, p, ename ? ename : "OperationError", emsg ? emsg : "AES-KW unwrap failed");
+        if (!plain) return crypto_reject(vm, p, ename ? ename : "OperationError", emsg ? emsg : (walg_cc ? "The operation failed for an operation-specific reason" : "AES-KW unwrap failed"));
         Value outalg = argv[4];
         char *ualg = crypto_alg_upper(vm, outalg);
         int uhw = -1, ubits = (int)(on * 8); Value usages = v_undef();
@@ -5421,6 +5799,9 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
             if (!strcmp(ualg, "AES-KW")) {
                 if (!crypto_parse_usages_label(vm, argv[6], crypto_aes_kw_usage, "AES-KW", 1, &usages, &ename, &emsg)) { free(ualg); free(plain); return crypto_reject(vm, p, ename, emsg); }
             } else if (!crypto_parse_usages_label(vm, argv[6], aes_usage, ualg, 1, &usages, &ename, &emsg)) { free(ualg); free(plain); return crypto_reject(vm, p, ename, emsg); }
+        } else if (!strcmp(ualg, "CHACHA20-POLY1305")) {
+            free(ualg); free(plain);
+            return crypto_reject(vm, p, "NotSupportedError", "Unable to import ChaCha20-Poly1305 using raw format");
         } else if (!strcmp(ualg, "ED448") || !strcmp(ualg, "ED25519") || !strcmp(ualg, "X448") || !strcmp(ualg, "X25519")) {
             int ise448 = !strcmp(ualg, "ED448"), ise = !strcmp(ualg, "ED25519"), isx448 = !strcmp(ualg, "X448");
             size_t need = ise448 ? 57 : isx448 ? 56 : 32;
