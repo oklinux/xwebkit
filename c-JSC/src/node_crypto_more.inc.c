@@ -872,21 +872,27 @@ static Value cm_util_types_extra(VM *vm, const char *name, int argc, Value *argv
     if (!strcmp(name, "isAnyArrayBuffer")) return v_bool(o && o->is_arraybuffer);
     if (!strcmp(name, "isCryptoKey")) return v_bool(o && o->is_cryptokey);
     if (!strcmp(name, "isModuleNamespaceObject")) return v_bool(o && o->is_module_namespace);
-    if (!strcmp(name, "isKeyObject") || !strcmp(name, "isExternal")) return v_bool(0);
-    if (!strcmp(name, "isAsyncFunction")) {
+    if (!strcmp(name, "isKeyObject")) {
         if (!o) return v_bool(0);
-        return v_bool(o->proto == vm->async_function_proto || o->proto == vm->async_generator_function_proto);
+        Value kk = get_property(vm, v_obj(o), "\001_ko_kind");
+        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); return v_bool(0); }
+        return v_bool(kk.t == V_STR && kk.u.s && (!strcmp(kk.u.s, "secret") || !strcmp(kk.u.s, "private") || !strcmp(kk.u.s, "public")));
+    }
+    if (!strcmp(name, "isExternal")) return v_bool(0);
+    if (!strcmp(name, "isAsyncFunction")) {
+        if (!o || o->type != OBJ_FUNC || !o->fn_node) return v_bool(0);
+        return v_bool((o->fn_node->flags & 8) != 0);
     }
     if (!strcmp(name, "isGeneratorFunction")) {
-        if (!o) return v_bool(0);
-        return v_bool(o->proto == vm->generator_function_proto || o->proto == vm->async_generator_function_proto);
+        if (!o || o->type != OBJ_FUNC || !o->fn_node) return v_bool(0);
+        return v_bool((o->fn_node->flags & 16) != 0);
     }
     if (!strcmp(name, "isGeneratorObject")) {
         if (!o) return v_bool(0);
-        return v_bool(o->proto == vm->generator_proto || o->proto == vm->async_generator_proto);
+        return v_bool(o->gen_state != NULL);
     }
-    if (!strcmp(name, "isMapIterator")) return v_bool(o && vm->map_iter_proto && o->proto == vm->map_iter_proto);
-    if (!strcmp(name, "isSetIterator")) return v_bool(o && vm->set_iter_proto && o->proto == vm->set_iter_proto);
+    if (!strcmp(name, "isMapIterator")) return v_bool(o && o->type == OBJ_OBJECT && o->iterator_kind == 1 && vm->map_iter_proto && o->proto == vm->map_iter_proto);
+    if (!strcmp(name, "isSetIterator")) return v_bool(o && o->type == OBJ_OBJECT && o->iterator_kind == 2 && vm->set_iter_proto && o->proto == vm->set_iter_proto);
     return v_bool(0);
 }
 static Value cm_util_is_alias(const char *name, int argc, Value *argv) {

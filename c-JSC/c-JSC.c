@@ -34,6 +34,7 @@
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <sys/utsname.h>
+#include <sys/resource.h>
 #include <ucontext.h>
 
 #include "src/util.inc.c"

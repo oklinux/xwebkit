@@ -2212,6 +2212,14 @@ static void murl_augment_url(VM *vm, Obj *exp);
 static Value murl_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *mwt_make_module(VM *vm);
 static Value mwt_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value mte_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Obj *mte_make_module(VM *vm);
+static Obj *nconst_make_constants_module(VM *vm);
+static void nconst_augment_os(VM *vm, Obj *os);
+static void nconst_augment_fs(VM *vm, Obj *fs);
+static void nconst_augment_crypto(VM *vm, Obj *m);
+static void nconst_augment_zlib(VM *vm, Obj *m);
+static void nconst_augment_buffer(VM *vm, Obj *m);
 static Value ncleg_make_cert_ctor(VM *vm);
 static Value ncleg_make_hash_ctor(VM *vm, int hmac);
 static Value ncleg_make_cipher_ctor(VM *vm, int enc);
@@ -2236,7 +2244,7 @@ static Obj *modn_get_builtin_map(VM *vm) {
 static const char *mod_node_builtin_name(const char *spec) {
     if (!spec) return NULL;
     if (!strncmp(spec, "node:", 5)) spec += 5;
-    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads",NULL};
+    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events",NULL};
     for (int i = 0; names[i]; i++) if (!strcmp(spec, names[i])) return names[i];
     return NULL;
 }
@@ -2289,14 +2297,14 @@ static Obj *modn_make_os(VM *vm) {
     const char *tmp = getenv("TMPDIR"); obj_set(o, "tmpdir", v_str(tmp && *tmp ? tmp : "/tmp"));
     obj_set(o, "devNull", v_str("/dev/null"));
     obj_set(o, "endianness", v_str("LE"));
-    const char *names[] = {"tmpdir","homedir","hostname","release","version","type","machine","arch","platform","cpus","totalmem","freemem","uptime","loadavg","networkInterfaces","userInfo","constants",NULL};
+    const char *names[] = {"availableParallelism","getPriority","setPriority","tmpdir","homedir","hostname","release","version","type","machine","arch","platform","cpus","totalmem","freemem","uptime","loadavg","networkInterfaces","userInfo","constants",NULL};
     for (int i = 0; names[i]; i++) modn_def(o, names[i], 0);
     return o;
 }
 static Obj *modn_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     Obj *names = obj_new(OBJ_ARRAY);
-    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads",NULL};
+    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events",NULL};
     for (int i = 0; bnames[i]; i++) array_push_raw(names, v_str(bnames[i]));
     obj_set(m, "builtinModules", v_obj(names));
     modn_def(m, "isBuiltin", 0);
@@ -6204,6 +6212,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
         exp = modn_make_fs(vm);
         Obj *pr = modn_make_fs_promises(vm);
         obj_set(exp, "promises", v_obj(pr));
+        nconst_augment_fs(vm, exp);
     } else if (!strcmp(name, "fs/promises")) {
         Value fsv = mod_node_builtin_exports(vm, "fs");
         if (fsv.t == V_OBJ && fsv.u.o) {
@@ -6214,7 +6223,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     } else if (!strcmp(name, "events")) exp = modn_make_events(vm);
     else if (!strcmp(name, "util")) exp = modn_make_util(vm);
     else if (!strcmp(name, "assert")) exp = modn_make_assert(vm);
-    else if (!strcmp(name, "buffer")) exp = modb_make_buffer_module(vm);
+    else if (!strcmp(name, "buffer")) { exp = modb_make_buffer_module(vm); nconst_augment_buffer(vm, exp); }
     else if (!strcmp(name, "stream")) exp = mods_make_stream_module(vm);
     else if (!strcmp(name, "stream/promises")) {
         Value streamv = mod_node_builtin_exports(vm, "stream");
@@ -6225,14 +6234,14 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
         if (exp) { obj_set(map, name, v_obj(exp)); return v_obj(exp); }
     }
     else if (!strcmp(name, "stream/consumers")) exp = modn_make_stream_consumers(vm);
-    else if (!strcmp(name, "zlib")) exp = modn_make_zlib(vm);
+    else if (!strcmp(name, "zlib")) { exp = modn_make_zlib(vm); nconst_augment_zlib(vm, exp); }
     else if (!strcmp(name, "string_decoder")) {
         Value sd = v_obj(modn_make_string_decoder(vm));
         exp = obj_new(OBJ_OBJECT); if (vm->object_proto) exp->proto = vm->object_proto;
         obj_set(exp, "StringDecoder", sd);
     }
     else if (!strcmp(name, "querystring")) exp = modn_make_querystring(vm);
-    else if (!strcmp(name, "crypto")) exp = modn_make_crypto(vm);
+    else if (!strcmp(name, "crypto")) { exp = modn_make_crypto(vm); nconst_augment_crypto(vm, exp); }
     else if (!strcmp(name, "timers")) exp = modn_make_timers(vm);
     else if (!strcmp(name, "timers/promises")) exp = modn_make_timers_promises(vm);
     else if (!strcmp(name, "readline")) {
@@ -6271,6 +6280,28 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     else if (!strcmp(name, "repl")) exp = mctr_make_repl_module(vm);
     else if (!strcmp(name, "test")) exp = mctr_make_test_module(vm);
     else if (!strcmp(name, "worker_threads")) exp = mwt_make_module(vm);
+    else if (!strcmp(name, "trace_events")) exp = mte_make_module(vm);
+    else if (!strcmp(name, "constants")) exp = nconst_make_constants_module(vm);
+    else if (!strcmp(name, "sys")) {
+        Value uv = mod_node_builtin_exports(vm, "util");
+        if (uv.t == V_OBJ && uv.u.o) {
+            exp = uv.u.o;
+            obj_set(map, name, v_obj(exp));
+            return v_obj(exp);
+        }
+    }
+    else if (!strcmp(name, "util/types")) {
+        Value uv = mod_node_builtin_exports(vm, "util");
+        if (uv.t == V_OBJ && uv.u.o) {
+            Value tv = get_property(vm, uv, "types");
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+            else if (tv.t == V_OBJ && tv.u.o) {
+                exp = tv.u.o;
+                obj_set(map, name, v_obj(exp));
+                return v_obj(exp);
+            }
+        }
+    }
     else if (!strcmp(name, "path/posix")) exp = modn_make_path(vm, 0);
     else if (!strcmp(name, "path/win32")) exp = modn_make_path(vm, 1);
     else if (!strcmp(name, "assert/strict")) {
@@ -6293,7 +6324,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
         Value sv = env_get_checked(vm->global, "URLSearchParams", 0);
         if (sv.t != V_UNDEF) obj_set(exp, "URLSearchParams", sv);
         murl_augment_url(vm, exp);
-    } else if (!strcmp(name, "os")) exp = modn_make_os(vm);
+    } else if (!strcmp(name, "os")) { exp = modn_make_os(vm); nconst_augment_os(vm, exp); }
     else if (!strcmp(name, "module")) exp = modn_make_module(vm);
     else if (!strcmp(name, "process")) {
         Value pv = env_get_checked(vm->global, "process", 0);
@@ -6426,6 +6457,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 13900 && mode < 13950) return nx509_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 14100 && mode < 14200) return murl_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 14200 && mode < 14300) return mwt_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 14300 && mode < 14400) return mte_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 14000 && mode < 14100) return mutil_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13950 && mode < 14000) return ncleg_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13800 && mode < 13900) return ncok_native(vm, thisv, argc, argv, mode, name, fn);
@@ -6680,8 +6712,8 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
             if (!strcmp(name, "isBigUint64Array")) return v_bool(o->ta_kind == 12);
             if (!strcmp(name, "isArrayBufferView")) return v_bool(o->ta_kind > 0 || o->is_dataview);
             if (!strcmp(name, "isDate")) return v_bool(o->type == OBJ_DATE);
-            if (!strcmp(name, "isMap")) return v_bool(o->type == OBJ_MAP);
-            if (!strcmp(name, "isSet")) return v_bool(o->type == OBJ_SET);
+            if (!strcmp(name, "isMap")) return v_bool(o->type == OBJ_MAP && !o->is_weak);
+            if (!strcmp(name, "isSet")) return v_bool(o->type == OBJ_SET && !o->is_weak);
             if (!strcmp(name, "isRegExp")) return v_bool(o->type == OBJ_REGEXP);
             if (!strcmp(name, "isPromise")) return v_bool(o->type == OBJ_PROMISE);
             if (!strcmp(name, "isProxy")) return v_bool(o->type == OBJ_PROXY);
@@ -6692,7 +6724,8 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
             if (!strcmp(name, "isNumberObject")) return v_bool(obj_has_boxed_prim(o) && obj_get_boxed_prim(o).t == V_NUM);
             if (!strcmp(name, "isBooleanObject")) return v_bool(obj_has_boxed_prim(o) && obj_get_boxed_prim(o).t == V_BOOL);
             if (!strcmp(name, "isSymbolObject")) return v_bool(obj_has_boxed_prim(o) && obj_get_boxed_prim(o).t == V_OBJ && obj_get_boxed_prim(o).u.o && obj_get_boxed_prim(o).u.o->type == OBJ_SYMBOL);
-            if (!strcmp(name, "isWeakMap") || !strcmp(name, "isWeakSet")) return v_bool(o->is_weak);
+            if (!strcmp(name, "isWeakMap")) return v_bool(o->type == OBJ_MAP && o->is_weak);
+            if (!strcmp(name, "isWeakSet")) return v_bool(o->type == OBJ_SET && o->is_weak);
             return v_bool(0);
         }
         /* 5000 main util properties */
@@ -7110,6 +7143,69 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         return v_obj(arr);
     }
     if (!strcmp(name, "networkInterfaces")) return v_obj(obj_new(OBJ_OBJECT));
+    if (!strcmp(name, "availableParallelism")) {
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        return v_num(n > 0 ? (double)n : 1.0);
+    }
+    if (!strcmp(name, "getPriority")) {
+        int pid = 0;
+        if (argc > 0 && argv[0].t != V_UNDEF) {
+            if (argv[0].t != V_NUM) {
+                char desc[256];
+                if (argv[0].t == V_STR) snprintf(desc, sizeof(desc), "The \"pid\" argument must be of type number. Received type string ('%s')", argv[0].u.s ? argv[0].u.s : "");
+                else if (argv[0].t == V_NULL) snprintf(desc, sizeof(desc), "The \"pid\" argument must be of type number. Received null");
+                else snprintf(desc, sizeof(desc), "The \"pid\" argument must be of type number");
+                modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", desc);
+                return v_undef();
+            }
+            pid = (int)argv[0].u.n;
+        }
+        errno = 0;
+        int pr = getpriority(PRIO_PROCESS, (id_t)pid);
+        if (pr == -1 && errno) {
+            char msg[256];
+            if (errno == ESRCH) snprintf(msg, sizeof(msg), "A system error occurred: uv_os_getpriority returned ESRCH (no such process)");
+            else snprintf(msg, sizeof(msg), "A system error occurred: uv_os_getpriority returned %s (%s)", modn_err_code(errno), strerror(errno));
+            modn_throw_code(vm, "SystemError", "ERR_SYSTEM_ERROR", msg);
+            return v_undef();
+        }
+        return v_num((double)pr);
+    }
+    if (!strcmp(name, "setPriority")) {
+        if (argc < 1 || argv[0].t != V_NUM) {
+            char desc[256];
+            if (argc < 1) snprintf(desc, sizeof(desc), "The \"priority\" argument must be of type number. Received undefined");
+            else if (argv[0].t == V_STR) snprintf(desc, sizeof(desc), "The \"priority\" argument must be of type number. Received type string ('%s')", argv[0].u.s ? argv[0].u.s : "");
+            else if (argv[0].t == V_NULL) snprintf(desc, sizeof(desc), "The \"priority\" argument must be of type number. Received null");
+            else snprintf(desc, sizeof(desc), "The \"priority\" argument must be of type number");
+            modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", desc);
+            return v_undef();
+        }
+        double prd = argv[0].u.n;
+        if (!(prd >= -20 && prd <= 19)) {
+            char msg[256]; snprintf(msg, sizeof(msg), "The value of \"priority\" is out of range. It must be >= -20 && <= 19. Received %s", modn_arg(vm, argc, argv, 0));
+            modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", msg);
+            return v_undef();
+        }
+        int pid = 0;
+        if (argc > 1 && argv[1].t != V_UNDEF) {
+            if (argv[1].t != V_NUM) {
+                modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"pid\" argument must be of type number");
+                return v_undef();
+            }
+            pid = (int)argv[1].u.n;
+        }
+        errno = 0;
+        if (setpriority(PRIO_PROCESS, (id_t)pid, (int)prd) != 0) {
+            int e = errno;
+            char msg[256];
+            if (e == EPERM) snprintf(msg, sizeof(msg), "A system error occurred: uv_os_setpriority returned EPERM (operation not permitted)");
+            else snprintf(msg, sizeof(msg), "A system error occurred: uv_os_setpriority returned %s (%s)", modn_err_code(e), strerror(e));
+            modn_throw_code(vm, "SystemError", "ERR_SYSTEM_ERROR", msg);
+            return v_undef();
+        }
+        return v_undef();
+    }
     if (!strcmp(name, "constants")) return v_obj(obj_new(OBJ_OBJECT));
     if (!strcmp(name, "userInfo")) {
         Obj *o = obj_new(OBJ_OBJECT);
@@ -7357,3 +7453,5 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_util_extra.inc.c"
 #include "node_url_extra.inc.c"
 #include "node_worker_extra.inc.c"
+#include "node_constants_extra.inc.c"
+#include "node_trace_events.inc.c"
