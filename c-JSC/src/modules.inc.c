@@ -2227,6 +2227,9 @@ static Value mcl_native(VM *vm, Value thisv, int argc, Value *argv, double mode,
 static Obj *mcl_make_module(VM *vm);
 static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *msql_make_module(VM *vm);
+static Value mtrs_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Obj *mtr_make_reporters_module(VM *vm);
+static Obj *msea_make_module(VM *vm);
 static Obj *ninsp_make_module(VM *vm, int promises);
 static Value msw_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value msw_ctor_value(VM *vm);
@@ -2262,8 +2265,8 @@ static Obj *modn_get_builtin_map(VM *vm) {
 static const char *mod_node_builtin_name(const char *spec) {
     if (!spec) return NULL;
     if (!strncmp(spec, "node:", 5)) spec += 5;
-    else if (!strcmp(spec, "sqlite")) return NULL;
-    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events","wasi","_stream_readable","_stream_writable","_stream_duplex","_stream_transform","_stream_passthrough","_http_agent","_http_client","_http_common","_http_incoming","_http_outgoing","_http_server","inspector","inspector/promises","_stream_wrap","tls","https","_tls_common","_tls_wrap","http2","cluster","sqlite",NULL};
+    else if (!strcmp(spec, "sqlite") || !strcmp(spec, "test") || !strcmp(spec, "test/reporters") || !strcmp(spec, "sea")) return NULL;
+    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events","wasi","_stream_readable","_stream_writable","_stream_duplex","_stream_transform","_stream_passthrough","_http_agent","_http_client","_http_common","_http_incoming","_http_outgoing","_http_server","inspector","inspector/promises","_stream_wrap","tls","https","_tls_common","_tls_wrap","http2","cluster","sqlite","test/reporters","sea",NULL};
     for (int i = 0; names[i]; i++) if (!strcmp(spec, names[i])) return names[i];
     return NULL;
 }
@@ -2323,7 +2326,7 @@ static Obj *modn_make_os(VM *vm) {
 static Obj *modn_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     Obj *names = obj_new(OBJ_ARRAY);
-    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events","wasi","_stream_readable","_stream_writable","_stream_duplex","_stream_transform","_stream_passthrough","_http_agent","_http_client","_http_common","_http_incoming","_http_outgoing","_http_server","inspector","inspector/promises","_stream_wrap","tls","https","_tls_common","_tls_wrap","http2","cluster",NULL};
+    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events","wasi","_stream_readable","_stream_writable","_stream_duplex","_stream_transform","_stream_passthrough","_http_agent","_http_client","_http_common","_http_incoming","_http_outgoing","_http_server","inspector","inspector/promises","_stream_wrap","tls","https","_tls_common","_tls_wrap","http2","cluster",NULL};
     for (int i = 0; bnames[i]; i++) array_push_raw(names, v_str(bnames[i]));
     obj_set(m, "builtinModules", v_obj(names));
     modn_def(m, "isBuiltin", 0);
@@ -6217,7 +6220,7 @@ static Obj *modn_make_crypto(VM *vm) {
 }
 static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     const char *name = mod_node_builtin_name(spec);
-    if (!name && spec && !strcmp(spec, "sqlite")) name = "sqlite";
+    if (!name && spec && (!strcmp(spec, "sqlite") || !strcmp(spec, "test") || !strcmp(spec, "test/reporters") || !strcmp(spec, "sea"))) name = spec;
     if (!name) return v_undef();
     Obj *map = modn_get_builtin_map(vm);
     Value cached = get_property(vm, v_obj(map), name);
@@ -6294,6 +6297,8 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     else if (!strcmp(name, "http2")) exp = mht2_make_module(vm);
     else if (!strcmp(name, "cluster")) exp = mcl_make_module(vm);
     else if (!strcmp(name, "sqlite")) exp = msql_make_module(vm);
+    else if (!strcmp(name, "test/reporters")) exp = mtr_make_reporters_module(vm);
+    else if (!strcmp(name, "sea")) exp = msea_make_module(vm);
     else if (!strcmp(name, "inspector")) exp = ninsp_make_module(vm, 0);
     else if (!strcmp(name, "inspector/promises")) exp = ninsp_make_module(vm, 1);
     else if (!strcmp(name, "_stream_wrap")) {
@@ -6510,6 +6515,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 14900 && mode < 15000) return mht2_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15000 && mode < 15100) return mcl_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15100 && mode < 15200) return msql_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 15200 && mode < 15300) return mtrs_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 14000 && mode < 14100) return mutil_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13950 && mode < 14000) return ncleg_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13800 && mode < 13900) return ncok_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7516,3 +7522,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_http2.inc.c"
 #include "node_cluster.inc.c"
 #include "node_sqlite.inc.c"
+#include "node_test_reporters_sea.inc.c"
