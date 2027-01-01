@@ -2,6 +2,7 @@
 static Value ncok_equal(VM *vm, Value thisv, Value other);
 static Value ncok_export(VM *vm, Value thisv, Value optv);
 static Value ncok_from_cryptokey(VM *vm, Value cv);
+static Value ncok_to_crypto_key(VM *vm, Value thisv, int argc, Value *argv);
 static int ncko_kind_is(VM *vm, Value v, const char *kind) {
     if (v.t != V_OBJ || !v.u.o) return 0;
     Value k = get_property(vm, v, "\001_ko_kind");
@@ -26,6 +27,7 @@ static Obj *ncko_proto(VM *vm) {
     if (vm->object_proto) p->proto = vm->object_proto;
     modn_def(p, "export", 13303);
     modn_def(p, "equals", 13302);
+    modn_def(p, "toCryptoKey", 13307);
     env_define(vm->global, "\001_ko_proto", v_obj(p));
     return p;
 }
@@ -116,7 +118,15 @@ static Value modko_native(VM *vm, Value thisv, int argc, Value *argv, double mod
     }
     if (mode >= 13304 && mode < 13305) {
         if (argc >= 1 && crypto_key_valid(argv[0])) return ncok_from_cryptokey(vm, argv[0]);
-        modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"key\" argument must be an instance of CryptoKey. Received an instance of SecretKeyObject");
+        const char *inst = "Object";
+        if (argc >= 1 && ncko_is_keyobject(vm, argv[0])) {
+            if (ncko_kind_is(vm, argv[0], "secret")) inst = "SecretKeyObject";
+            else if (ncko_kind_is(vm, argv[0], "private")) inst = "PrivateKeyObject";
+            else inst = "PublicKeyObject";
+        }
+        char msg[192];
+        snprintf(msg, sizeof(msg), "The \"key\" argument must be an instance of CryptoKey. Received an instance of %s", inst);
+        modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", msg);
         return v_undef();
     }
     if (mode >= 13305 && mode < 13306) {
@@ -143,6 +153,10 @@ static Value modko_native(VM *vm, Value thisv, int argc, Value *argv, double mod
         Value wc = env_get(vm->global, "crypto");
         if (!(wc.t == V_OBJ && wc.u.o)) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
         return crypto_get_random_values(vm, wc, argc, argv);
+    }
+    if (mode >= 13307 && mode < 13308) {
+        if (thisv.t != V_OBJ || !ncko_is_keyobject(vm, thisv)) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
+        return ncok_to_crypto_key(vm, thisv, argc, argv);
     }
     return v_undef();
 }

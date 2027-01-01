@@ -7319,4 +7319,5 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_fs_extra.inc.c"
 #include "node_crypto_asym.inc.c"
 #include "node_crypto_keys.inc.c"
+#include "node_crypto_keyext.inc.c"
 #include "node_crypto_x509.inc.c"

@@ -2,6 +2,29 @@
  * generateKeyPair, Sign/Verify and RSA public/private encrypt/decrypt.
  * Pure C99, reuses WebCrypto RSA/EC/Ed25519/X25519 primitives in this TU. */
 
+/* w260 key extension helpers (implemented in node_crypto_keyext.inc.c) */
+static Value ncok_export_jwk_value(VM *vm, Obj *key, int kind);
+static int ncok_export_encrypted_pem_value(VM *vm, Obj *key, const char *type, const char *kind,
+                                           const char *cipher, Value passv,
+                                           const unsigned char *der, size_t dn, Value *out);
+static int ncok_decrypt_encrypted_pem(VM *vm, const unsigned char *raw, size_t n, Value passv,
+                                      unsigned char **der, size_t *dn, char **label, int *is_enc);
+static int ncok_is_pbes2_der(const unsigned char *der, size_t dn);
+static int ncok_pbes2_decrypt_der(VM *vm, const unsigned char *der, size_t dn, Value passv,
+                                  unsigned char **plain, size_t *plen);
+static Value ncok_to_crypto_key(VM *vm, Value thisv, int argc, Value *argv);
+static Obj *ncok_new_rsa_pss(VM *vm, int is_priv, const RBig *N, const RBig *E, const RBig *D,
+                             const RBig *P, const RBig *Q, const RBig *DP, const RBig *DQ, const RBig *QI,
+                             int hw, int mgf_hw, int salt);
+static void ncok_apply_pss_params(VM *vm, Obj *key, const unsigned char *params, size_t plen, int has_params);
+static Obj *ncok_rsa_pss_public_from_priv(VM *vm, Obj *priv);
+static int ncok_build_rsa_pss_algid(Obj *key, DerBuf *out);
+static int ncok_pss_sign_with_key(VM *vm, Obj *key, int hw, const unsigned char *data, size_t dn,
+                                  int saltlen, int has_salt, int pss_key, unsigned char **sig, size_t *sn);
+static int ncok_pss_verify_with_key(VM *vm, Obj *key, int hw, const unsigned char *data, size_t dn,
+                                    const unsigned char *sig, size_t sn, int pss_key);
+static const char *ncok_hash_name_lower(int hw);
+
 static void ncok_hide(Obj *o, const char *k, Value v) {
     obj_set(o, k, v);
     Prop *p = obj_find_prop(o, k);
@@ -103,6 +126,10 @@ static Obj *ncok_new_ec(VM *vm, int is_priv, int cid, const unsigned char *d, co
     return o;
 }
 static Value ncok_public_from_priv(VM *vm, Obj *priv) {
+    if (!strcmp(ncok_ctype(vm, priv), "rsa-pss")) {
+        Obj *pub = ncok_rsa_pss_public_from_priv(vm, priv);
+        return pub ? v_obj(pub) : v_undef();
+    }
     if (!strcmp(ncok_ctype(vm, priv), "rsa")) {
         RBig N, E;
         if (!rsa_big_prop(priv, "__rsa_n", &N, NULL) || !rsa_big_prop(priv, "__rsa_e", &E, NULL)) return v_undef();
@@ -294,9 +321,12 @@ static Obj *ncok_parse_pkcs8(VM *vm, const unsigned char *v, size_t l) {
     if (!der_next(&p, end, &tag, &keyv, &keyl) || tag != 0x04) return NULL;
     if (ncok_oid_eq(o, ol, ncok_oid_rsa_enc, sizeof(ncok_oid_rsa_enc))
         || ncok_oid_eq(o, ol, ncok_oid_rsapss, sizeof(ncok_oid_rsapss))) {
+        int is_pss = ncok_oid_eq(o, ol, ncok_oid_rsapss, sizeof(ncok_oid_rsapss));
         const unsigned char *q = keyv, *qend = keyv + keyl; int t; const unsigned char *s; size_t sl;
         if (!der_next(&q, qend, &t, &s, &sl) || t != 0x30) return NULL;
-        return ncok_parse_pkcs1_priv(vm, s, sl);
+        Obj *k = ncok_parse_pkcs1_priv(vm, s, sl);
+        if (k && is_pss) ncok_apply_pss_params(vm, k, params, paraml, params != NULL);
+        return k;
     }
     if (ncok_oid_eq(o, ol, ncok_oid_ecpub, sizeof(ncok_oid_ecpub))) {
         int cid = -1;
@@ -361,11 +391,14 @@ static Obj *ncok_parse_pub_der(VM *vm, const unsigned char *der, size_t n) {
     const unsigned char *kb = v2 + 1; size_t kn = l2 - 1;
     if (ncok_oid_eq(o, ol, ncok_oid_rsa_enc, sizeof(ncok_oid_rsa_enc))
         || ncok_oid_eq(o, ol, ncok_oid_rsapss, sizeof(ncok_oid_rsapss))) {
+        int is_pss = ncok_oid_eq(o, ol, ncok_oid_rsapss, sizeof(ncok_oid_rsapss));
         const unsigned char *q = kb, *qend = kb + kn; int t; const unsigned char *s; size_t sl;
         if (!der_next(&q, qend, &t, &s, &sl) || t != 0x30) return NULL;
         const unsigned char *q2 = s, *q2end = s + sl; RBig N, E;
         if (!der_parse_int(&q2, q2end, &N) || !der_parse_int(&q2, q2end, &E) || N.n == 0 || E.n == 0) return NULL;
-        return ncok_new_rsa(vm, 0, &N, &E, NULL, NULL, NULL, NULL, NULL, NULL);
+        Obj *k = ncok_new_rsa(vm, 0, &N, &E, NULL, NULL, NULL, NULL, NULL, NULL);
+        if (k && is_pss) ncok_apply_pss_params(vm, k, params, paraml, params != NULL);
+        return k;
     }
     if (ncok_oid_eq(o, ol, ncok_oid_ecpub, sizeof(ncok_oid_ecpub))) {
         int cid = -1;
@@ -538,6 +571,21 @@ static int ncok_read_pem_or_der(VM *vm, Value keyv, const char *fmt, unsigned ch
     }
     return 0;
 }
+static int ncok_check_der_type(VM *vm, Value optv, const char *fmt) {
+    if (!fmt || strcmp(fmt, "der")) return 1;
+    Value tv = (optv.t == V_OBJ && optv.u.o) ? get_property(vm, optv, "type") : v_undef();
+    int ok = 0;
+    if (tv.t == V_STR && tv.u.s && (!strcmp(tv.u.s, "pkcs1") || !strcmp(tv.u.s, "pkcs8")
+        || !strcmp(tv.u.s, "sec1") || !strcmp(tv.u.s, "spki"))) ok = 1;
+    if (!ok) {
+        char msg[256];
+        if (tv.t == V_STR && tv.u.s) snprintf(msg, sizeof(msg), "The property 'options.type' is invalid. Received '%s'", tv.u.s);
+        else snprintf(msg, sizeof(msg), "The property 'options.type' is invalid. Received undefined");
+        modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_VALUE", msg);
+        return 0;
+    }
+    return 1;
+}
 static Value ncok_import_private_any(VM *vm, Value kv, Value optv) {
     if (ncko_is_keyobject(vm, kv)) {
         if (ncok_kind(vm, kv) == 2) return kv;
@@ -551,15 +599,14 @@ static Value ncok_import_private_any(VM *vm, Value kv, Value optv) {
         return v_undef();
     }
     const char *fmt = "pem";
+    Value passv = v_undef();
     if (optv.t == V_OBJ && optv.u.o) {
         Value fv = get_property(vm, optv, "format");
         if (fv.t == V_STR && fv.u.s) fmt = fv.u.s;
         Value pv = get_property(vm, optv, "passphrase");
-        if (pv.t != V_UNDEF && pv.t != V_NULL) {
-            modn_throw_code(vm, "Error", "ERR_OSSL_UNSUPPORTED", "Encrypted private keys are not supported");
-            return v_undef();
-        }
+        if (pv.t != V_UNDEF && pv.t != V_NULL) passv = pv;
     }
+    if (!ncok_check_der_type(vm, optv, fmt)) return v_undef();
     if (kv.t == V_OBJ && kv.u.o && !kv.u.o->is_cryptokey && !ncko_is_keyobject(vm, kv) && !kv.u.o->is_arraybuffer && kv.u.o->ta_kind <= 0 && !kv.u.o->is_dataview) {
         Value kty = get_property(vm, kv, "kty");
         if (kty.t == V_STR) {
@@ -572,7 +619,53 @@ static Value ncok_import_private_any(VM *vm, Value kv, Value optv) {
         return v_undef();
     }
     unsigned char *der = NULL; size_t dn = 0; char *label = NULL;
-    if (!ncok_read_pem_or_der(vm, kv, fmt, &der, &dn, &label)) {
+    if (kv.t == V_STR || (kv.t == V_OBJ && kv.u.o && (kv.u.o->is_arraybuffer || kv.u.o->ta_kind > 0 || kv.u.o->is_dataview))) {
+        unsigned char *tmp = NULL; size_t tmpl = 0;
+        if (kv.t == V_STR) {
+            char *str = value_to_cstring(vm, kv);
+            if (str) { tmpl = strlen(str); tmp = (unsigned char *)str; }
+        } else tmp = crypto_bs_copy(kv, &tmpl);
+        if (tmp) {
+            int is_enc = 0;
+            int er = ncok_decrypt_encrypted_pem(vm, tmp, tmpl, passv, &der, &dn, &label, &is_enc);
+            if (er == -2) {
+                free(tmp);
+                modn_throw_code(vm, "Error", "ERR_OSSL_CRYPTO_INTERRUPTED_OR_CANCELLED", "error:07880109:common libcrypto routines::interrupted or cancelled");
+                return v_undef();
+            }
+            if (er == -3) {
+                free(tmp);
+                modn_throw_code(vm, "Error", "ERR_OSSL_BAD_DECRYPT", "error:1C800064:Provider routines::bad decrypt");
+                return v_undef();
+            }
+            if (er == 0 && ncok_is_pbes2_der(tmp, tmpl)) {
+                if (passv.t == V_UNDEF || passv.t == V_NULL) {
+                    free(tmp);
+                    modn_throw_code(vm, "TypeError", "ERR_MISSING_PASSPHRASE", "Passphrase required for encrypted key");
+                    return v_undef();
+                }
+                unsigned char *plain = NULL; size_t plen = 0;
+                int dr = ncok_pbes2_decrypt_der(vm, tmp, tmpl, passv, &plain, &plen);
+                free(tmp);
+                if (dr == 1) {
+                    der = plain; dn = plen;
+                    char *lab = (char *)malloc(12); memcpy(lab, "PRIVATE KEY", 12); label = lab;
+                } else if (dr == -3) {
+                    modn_throw_code(vm, "Error", "ERR_OSSL_BAD_DECRYPT", "error:1C800064:Provider routines::bad decrypt");
+                    return v_undef();
+                } else if (dr == -2) {
+                    modn_throw_code(vm, "TypeError", "ERR_MISSING_PASSPHRASE", "Passphrase required for encrypted key");
+                    return v_undef();
+                } else {
+                    if (!vm_stopped(vm)) modn_throw_code(vm, "Error", "ERR_OSSL_UNSUPPORTED", "Failed to read private key");
+                    return v_undef();
+                }
+                tmp = NULL;
+            }
+            if (tmp) free(tmp);
+        }
+    }
+    if (!der && !ncok_read_pem_or_der(vm, kv, fmt, &der, &dn, &label)) {
         modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "Invalid private key encoding");
         return v_undef();
     }
@@ -617,6 +710,7 @@ static Value ncok_import_public_any(VM *vm, Value kv, Value optv) {
         Value fv = get_property(vm, optv, "format");
         if (fv.t == V_STR && fv.u.s) fmt = fv.u.s;
     }
+    if (!ncok_check_der_type(vm, optv, fmt)) return v_undef();
     if (kv.t == V_OBJ && kv.u.o && !kv.u.o->is_arraybuffer && kv.u.o->ta_kind <= 0 && !kv.u.o->is_dataview && !kv.u.o->is_cryptokey) {
         Value kty = get_property(vm, kv, "kty");
         if (kty.t == V_STR) {
@@ -651,15 +745,29 @@ static Value ncok_import_public_any(VM *vm, Value kv, Value optv) {
         } else pr = ncok_parse_priv_der(vm, der, dn);
         if (pr) { Value pub = ncok_public_from_priv(vm, pr); if (pub.t == V_OBJ && pub.u.o) k = pub.u.o; }
     } else if (!label) {
-        k = ncok_parse_pub_der(vm, der, dn);
-        if (!k) {
-            Obj *pr = ncok_parse_priv_der(vm, der, dn);
-            if (pr) { Value pub = ncok_public_from_priv(vm, pr); if (pub.t == V_OBJ && pub.u.o) k = pub.u.o; }
+        int pkcs1_only = 0;
+        if (fmt && !strcmp(fmt, "der") && optv.t == V_OBJ && optv.u.o) {
+            Value tv = get_property(vm, optv, "type");
+            if (tv.t == V_STR && tv.u.s && !strcmp(tv.u.s, "pkcs1")) pkcs1_only = 1;
+        }
+        if (pkcs1_only) {
+            const unsigned char *p = der, *e = der + dn; int tag; const unsigned char *v; size_t l;
+            if (der_next(&p, e, &tag, &v, &l) && tag == 0x30) {
+                const unsigned char *q = v, *qe = v + l; RBig N, E;
+                if (der_parse_int(&q, qe, &N) && der_parse_int(&q, qe, &E)) k = ncok_new_rsa(vm, 0, &N, &E, NULL, NULL, NULL, NULL, NULL, NULL);
+            }
+        } else {
+            k = ncok_parse_pub_der(vm, der, dn);
+            if (!k) {
+                Obj *pr = ncok_parse_priv_der(vm, der, dn);
+                if (pr) { Value pub = ncok_public_from_priv(vm, pr); if (pub.t == V_OBJ && pub.u.o) k = pub.u.o; }
+            }
         }
     }
     free(der); free(label);
     if (!k) {
-        modn_throw_code(vm, "Error", "ERR_OSSL_UNSUPPORTED", "Failed to read public key");
+        if (fmt && !strcmp(fmt, "der")) modn_throw_code(vm, "Error", "ERR_OSSL_UNSUPPORTED", "Failed to read asymmetric key");
+        else modn_throw_code(vm, "Error", "ERR_OSSL_UNSUPPORTED", "Failed to read public key");
         return v_undef();
     }
     return v_obj(k);
@@ -688,39 +796,51 @@ static int ncok_build_der(VM *vm, Obj *key, const char *type, const char *kind, 
     (void)vm; *out = NULL; *outn = 0; *err = NULL;
     const char *asym = ncok_ctype(vm, key);
     int is_priv = !strcmp(kind, "private");
-    if (!strcmp(asym, "rsa")) {
+    int is_pss_key = !strcmp(asym, "rsa-pss");
+    if (!strcmp(asym, "rsa") || is_pss_key) {
         RBig N, E, D, P, Q, DP, DQ, QI, ZERO; rb_from_u32(&ZERO, 0);
         if (!rsa_big_prop(key, "__rsa_n", &N, NULL) || !rsa_big_prop(key, "__rsa_e", &E, NULL)) { *err = "Invalid RSA key"; return 0; }
+        if (is_pss_key && !strcmp(type, "pkcs1")) { *err = "The selected key encoding pkcs1 can only be used for RSA keys."; return 0; }
+        DerBuf pssalg; derb_begin(&pssalg);
+        const unsigned char *algid_ptr = rsa_algid_der; size_t algid_len = sizeof(rsa_algid_der);
+        if (is_pss_key) {
+            if (!ncok_build_rsa_pss_algid(key, &pssalg)) { derb_free(&pssalg); *err = "Invalid RSA-PSS key"; return 0; }
+            algid_ptr = pssalg.d; algid_len = pssalg.n;
+        }
         DerBuf p1; derb_begin(&p1);
         if (!is_priv) {
             derb_put_int(&p1, &N); derb_put_int(&p1, &E);
         } else {
             if (!rsa_big_prop(key, "__rsa_d", &D, NULL) || !rsa_big_prop(key, "__rsa_p", &P, NULL) || !rsa_big_prop(key, "__rsa_q", &Q, NULL)
                 || !rsa_big_prop(key, "__rsa_dp", &DP, NULL) || !rsa_big_prop(key, "__rsa_dq", &DQ, NULL) || !rsa_big_prop(key, "__rsa_qi", &QI, NULL)) {
-                derb_free(&p1); *err = "Invalid RSA private key"; return 0;
+                derb_free(&p1); derb_free(&pssalg); *err = "Invalid RSA private key"; return 0;
             }
             derb_put_int(&p1, &ZERO); derb_put_int(&p1, &N); derb_put_int(&p1, &E); derb_put_int(&p1, &D);
             derb_put_int(&p1, &P); derb_put_int(&p1, &Q); derb_put_int(&p1, &DP); derb_put_int(&p1, &DQ); derb_put_int(&p1, &QI);
         }
         DerBuf seq; derb_begin(&seq);
-        if (!is_priv && !strcmp(type, "pkcs1")) { derb_put(&seq, 0x30, p1.d, p1.n); derb_free(&p1); *out = seq.d; *outn = seq.n; return 1; }
-        if (is_priv && !strcmp(type, "pkcs1")) { derb_put(&seq, 0x30, p1.d, p1.n); derb_free(&p1); *out = seq.d; *outn = seq.n; return 1; }
+        if (!strcmp(type, "pkcs1")) {
+            derb_put(&seq, 0x30, p1.d, p1.n); derb_free(&p1); derb_free(&pssalg);
+            *out = seq.d; *outn = seq.n; return 1;
+        }
         if (!is_priv && !strcmp(type, "spki")) {
             DerBuf ps; derb_begin(&ps); derb_put(&ps, 0x30, p1.d, p1.n); derb_free(&p1);
-            DerBuf body; derb_begin(&body); derb_raw(&body, rsa_algid_der, sizeof(rsa_algid_der));
+            DerBuf body; derb_begin(&body); derb_raw(&body, algid_ptr, algid_len);
             unsigned char *bits = (unsigned char *)malloc(ps.n + 1); bits[0] = 0; memcpy(bits + 1, ps.d, ps.n);
             derb_put(&body, 0x03, bits, ps.n + 1); free(bits); derb_free(&ps);
-            derb_put(&seq, 0x30, body.d, body.n); derb_free(&body); *out = seq.d; *outn = seq.n; return 1;
+            derb_put(&seq, 0x30, body.d, body.n); derb_free(&body); derb_free(&pssalg);
+            *out = seq.d; *outn = seq.n; return 1;
         }
         if (is_priv && !strcmp(type, "pkcs8")) {
             DerBuf ps; derb_begin(&ps); derb_put(&ps, 0x30, p1.d, p1.n); derb_free(&p1);
             DerBuf body; derb_begin(&body); derb_put_int(&body, &ZERO);
-            derb_raw(&body, rsa_algid_der, sizeof(rsa_algid_der));
+            derb_raw(&body, algid_ptr, algid_len);
             derb_put(&body, 0x04, ps.d, ps.n); derb_free(&ps);
-            derb_put(&seq, 0x30, body.d, body.n); derb_free(&body); *out = seq.d; *outn = seq.n; return 1;
+            derb_put(&seq, 0x30, body.d, body.n); derb_free(&body); derb_free(&pssalg);
+            *out = seq.d; *outn = seq.n; return 1;
         }
-        derb_free(&p1); derb_free(&seq);
-        *err = "Unsupported RSA key export type"; return 0;
+        derb_free(&p1); derb_free(&seq); derb_free(&pssalg);
+        *err = is_pss_key ? "Unsupported RSA-PSS key export type" : "Unsupported RSA key export type"; return 0;
     }
     if (!strcmp(asym, "ec")) {
         Value cv = obj_get(key, "__ec_curve");
@@ -814,6 +934,7 @@ static const char *ncok_pem_label(const char *asym, const char *kind, const char
         if (is_priv) return !strcmp(type, "pkcs1") ? "RSA PRIVATE KEY" : "PRIVATE KEY";
         return !strcmp(type, "pkcs1") ? "RSA PUBLIC KEY" : "PUBLIC KEY";
     }
+    if (!strcmp(asym, "rsa-pss")) return is_priv ? "PRIVATE KEY" : "PUBLIC KEY";
     if (!strcmp(asym, "ec")) {
         if (is_priv && !strcmp(type, "sec1")) return "EC PRIVATE KEY";
         return is_priv ? "PRIVATE KEY" : "PUBLIC KEY";
@@ -825,27 +946,46 @@ static Value ncok_export(VM *vm, Value thisv, Value optv) {
     if (k != 1 && k != 2) { modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "Invalid KeyObject"); return v_undef(); }
     if (optv.t != V_OBJ || !optv.u.o) { modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"options\" argument must be of type object"); return v_undef(); }
     Value tv = get_property(vm, optv, "type"), fv = get_property(vm, optv, "format");
+    if (fv.t == V_STR && fv.u.s && !strcmp(fv.u.s, "jwk")) return ncok_export_jwk_value(vm, thisv.u.o, k);
     if (tv.t != V_STR || !tv.u.s) { modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_VALUE", "The property 'options.type' is invalid. Received undefined"); return v_undef(); }
     if (fv.t != V_STR || !fv.u.s) { modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_VALUE", "The property 'options.format' is invalid. Received undefined"); return v_undef(); }
     char *type = value_to_cstring(vm, tv), *fmt = value_to_cstring(vm, fv);
     const char *kind = k == 2 ? "private" : "public";
-    if (!strcmp(fmt, "pem") && get_property(vm, optv, "cipher").t != V_UNDEF) {
-        free(type); free(fmt);
-        modn_throw_code(vm, "Error", "ERR_OSSL_UNSUPPORTED", "Encrypted key export is not supported");
-        return v_undef();
-    }
     unsigned char *der = NULL; size_t dn = 0; const char *err = NULL;
     if (!ncok_build_der(vm, thisv.u.o, type, kind, &der, &dn, &err)) {
+        int incompat = err && !strncmp(err, "The selected key encoding", 25);
         free(type); free(fmt);
-        modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_VALUE", err ? err : "Invalid key export options");
+        if (incompat) modn_throw_code(vm, "Error", "ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS", err);
+        else modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_VALUE", err ? err : "Invalid key export options");
         return v_undef();
     }
     Value res;
     if (!strcmp(fmt, "der")) res = zlib_buffer_from(vm, der, dn);
-    else if (!strcmp(fmt, "pem")) res = ncok_pem_encode(vm, ncok_pem_label(ncok_ctype(vm, thisv.u.o), kind, type), der, dn);
-    else {
+    else if (!strcmp(fmt, "pem")) {
+        Value cv = get_property(vm, optv, "cipher"), pv = get_property(vm, optv, "passphrase");
+        int has_c = cv.t != V_UNDEF && cv.t != V_NULL;
+        int has_p = pv.t != V_UNDEF && pv.t != V_NULL;
+        if (k == 2 && (has_c || has_p)) {
+            if (!has_c || !has_p) {
+                res = v_undef();
+                modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_VALUE", !has_p
+                    ? "The property 'options.passphrase' is invalid. Received undefined"
+                    : "The property 'options.cipher' is invalid. Received undefined");
+            } else if (cv.t != V_STR || !cv.u.s) {
+                res = v_undef();
+                modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_VALUE", "The property 'options.cipher' is invalid");
+            } else {
+                Value eout = v_undef();
+                if (!ncok_export_encrypted_pem_value(vm, thisv.u.o, type, kind, cv.u.s, pv, der, dn, &eout)) {
+                    free(der); free(type); free(fmt); return v_undef();
+                }
+                free(der); free(type); free(fmt);
+                return eout;
+            }
+        } else res = ncok_pem_encode(vm, ncok_pem_label(ncok_ctype(vm, thisv.u.o), kind, type), der, dn);
+    } else {
         res = v_undef();
-        modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_VALUE", "The property 'options.format' must be 'pem' or 'der'");
+        modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_VALUE", "The property 'options.format' must be 'pem', 'der', or 'jwk'");
     }
     free(der); free(type); free(fmt);
     return res;
@@ -864,8 +1004,9 @@ static Value ncok_equal(VM *vm, Value thisv, Value other) {
     if (strcmp(asym, ncok_ctype(vm, other.u.o))) return v_bool(0);
     const char *kind = k1 == 2 ? "private" : "public";
     unsigned char *a = NULL, *b = NULL; size_t an = 0, bn = 0; const char *err = NULL;
-    int ok = ncok_build_der(vm, thisv.u.o, !strcmp(asym, "rsa") ? (k1 == 2 ? "pkcs1" : "spki") : (!strcmp(asym, "ec") && k1 == 2 ? "sec1" : (k1 == 2 ? "pkcs8" : "spki")), kind, &a, &an, &err)
-          && ncok_build_der(vm, other.u.o, !strcmp(asym, "rsa") ? (k1 == 2 ? "pkcs1" : "spki") : (!strcmp(asym, "ec") && k1 == 2 ? "sec1" : (k1 == 2 ? "pkcs8" : "spki")), kind, &b, &bn, &err);
+    const char *dt = (!strcmp(asym, "ec") && k1 == 2) ? "sec1" : ((!strcmp(asym, "rsa") && k1 == 2) ? "pkcs1" : (k1 == 2 ? "pkcs8" : "spki"));
+    int ok = ncok_build_der(vm, thisv.u.o, dt, kind, &a, &an, &err)
+          && ncok_build_der(vm, other.u.o, dt, kind, &b, &bn, &err);
     int eq = ok && an == bn && (an == 0 || memcmp(a, b, an) == 0);
     free(a); free(b); return v_bool(eq);
 }
@@ -957,11 +1098,24 @@ static int ncok_ecdsa_verify_raw(EcCtx *c, EcPoint *Q, const RBig *z, const unsi
     ec_nreduce(c, &x);
     return rb_eq(&x, &r);
 }
-static int ncok_sign_raw(VM *vm, Obj *key, int hw, const unsigned char *data, size_t dn, unsigned char **sig, size_t *sn) {
+static int ncok_sign_raw(VM *vm, Obj *key, int hw, const unsigned char *data, size_t dn,
+                         int padding, int has_padding, int saltlen, int has_salt,
+                         unsigned char **sig, size_t *sn) {
     *sig = NULL; *sn = 0;
     const char *asym = ncok_ctype(vm, key);
-    if (!strcmp(asym, "rsa")) {
+    int pss_key = !strcmp(asym, "rsa-pss");
+    if (!strcmp(asym, "rsa") || pss_key) {
         if (hw < 0) { modn_throw_code(vm, "TypeError", "ERR_OSSL_INVALID_DIGEST", "Invalid digest algorithm"); return 0; }
+        int pad = pss_key ? 6 : (has_padding ? padding : 1);
+        if (pss_key && has_padding && padding != 6) {
+            modn_throw_code(vm, "Error", "ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE", "error:1C8000A5:Provider routines::illegal or unsupported padding mode");
+            return 0;
+        }
+        if (pad == 6) return ncok_pss_sign_with_key(vm, key, hw, data, dn, saltlen, has_salt, pss_key, sig, sn);
+        if (pad == 4 || pad == 3) {
+            modn_throw_code(vm, "Error", "ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE", "error:1C8000A5:Provider routines::illegal or unsupported padding mode");
+            return 0;
+        }
         RBig N, D; if (!ncok_rsa_priv_parts(key, &N, &D)) { modn_throw_code(vm, "Error", "ERR_OSSL_UNSUPPORTED", "Invalid RSA private key"); return 0; }
         int k = (rb_bitlen(&N) + 7) / 8;
         size_t plen = 0; const char *pfx = rsa_digest_prefix(hw, &plen); int hlen = crypto_hash_len(hw);
@@ -998,10 +1152,22 @@ static int ncok_sign_raw(VM *vm, Obj *key, int hw, const unsigned char *data, si
     modn_throw_code(vm, "Error", "ERR_CRYPTO_INVALID_KEYTYPE", "Unsupported key type for signing");
     return 0;
 }
-static int ncok_verify_raw(VM *vm, Obj *key, int hw, const unsigned char *data, size_t dn, const unsigned char *sig, size_t sn) {
+static int ncok_verify_raw(VM *vm, Obj *key, int hw, const unsigned char *data, size_t dn,
+                           const unsigned char *sig, size_t sn, int padding, int has_padding) {
     const char *asym = ncok_ctype(vm, key);
-    if (!strcmp(asym, "rsa")) {
+    int pss_key = !strcmp(asym, "rsa-pss");
+    if (!strcmp(asym, "rsa") || pss_key) {
         if (hw < 0) return -1;
+        int pad = pss_key ? 6 : (has_padding ? padding : 1);
+        if (pss_key && has_padding && padding != 6) {
+            modn_throw_code(vm, "Error", "ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE", "error:1C8000A5:Provider routines::illegal or unsupported padding mode");
+            return -1;
+        }
+        if (pad == 6) return ncok_pss_verify_with_key(vm, key, hw, data, dn, sig, sn, pss_key);
+        if (pad == 4 || pad == 3) {
+            modn_throw_code(vm, "Error", "ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE", "error:1C8000A5:Provider routines::illegal or unsupported padding mode");
+            return -1;
+        }
         RBig N, E; if (!ncok_rsa_pub_parts(key, &N, &E)) return -1;
         int k = (rb_bitlen(&N) + 7) / 8;
         if (sn != (size_t)k) return 0;
@@ -1082,6 +1248,16 @@ static Value ncok_sign_update(VM *vm, Value thisv, int argc, Value *argv) {
     free(nb);
     return thisv;
 }
+static void ncok_key_options(VM *vm, Value v, int *has_pad, int *pad, int *has_salt, int *salt) {
+    *has_pad = 0; *pad = -1; *has_salt = 0; *salt = -1;
+    if (v.t != V_OBJ || !v.u.o || v.u.o->is_cryptokey || ncko_is_keyobject(vm, v)) return;
+    Value kp = get_property(vm, v, "key");
+    if (kp.t == V_UNDEF) return;
+    Value pv = get_property(vm, v, "padding");
+    if (pv.t != V_UNDEF && pv.t != V_NULL) { *has_pad = 1; *pad = (int)value_to_number(pv); }
+    Value sv = get_property(vm, v, "saltLength");
+    if (sv.t != V_UNDEF && sv.t != V_NULL) { *has_salt = 1; *salt = (int)value_to_number(sv); }
+}
 static Value ncok_sign_sign(VM *vm, Value thisv, int argc, Value *argv) {
     if (thisv.t != V_OBJ || !thisv.u.o) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
     if (argc < 1) { modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"key\" argument must be specified"); return v_undef(); }
@@ -1089,6 +1265,8 @@ static Value ncok_sign_sign(VM *vm, Value thisv, int argc, Value *argv) {
     char *algs = (algv.t == V_STR) ? value_to_cstring(vm, algv) : NULL;
     int hw = ncok_digest_id(algs); free(algs);
     if (hw == -1) { modn_throw_code(vm, "TypeError", "ERR_OSSL_INVALID_DIGEST", "Invalid digest algorithm"); return v_undef(); }
+    int has_pad = 0, pad = -1, has_salt = 0, salt = -1;
+    ncok_key_options(vm, argc > 0 ? argv[0] : v_undef(), &has_pad, &pad, &has_salt, &salt);
     Value keyv = ncok_resolve_priv(vm, argv[0]);
     if (keyv.t != V_OBJ || !keyv.u.o || vm_stopped(vm)) return v_undef();
     if (ncok_kind(vm, keyv) != 2) { modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"key\" argument must be a private key"); return v_undef(); }
@@ -1098,7 +1276,7 @@ static Value ncok_sign_sign(VM *vm, Value thisv, int argc, Value *argv) {
     Value dv = obj_get(thisv.u.o, "\001_data");
     if (dv.t == V_OBJ && dv.u.o) { if (!zlib_input_bytes(vm, dv, &data, &dn)) return v_undef(); }
     unsigned char *sig = NULL; size_t sn = 0;
-    int ok = ncok_sign_raw(vm, keyv.u.o, hw, data ? data : (unsigned char *)"", dn, &sig, &sn);
+    int ok = ncok_sign_raw(vm, keyv.u.o, hw, data ? data : (unsigned char *)"", dn, pad, has_pad, salt, has_salt, &sig, &sn);
     free(data);
     if (!ok) { free(sig); return v_undef(); }
     Value outEnc = (argc > 1) ? argv[1] : v_undef();
@@ -1113,6 +1291,8 @@ static Value ncok_verify_verify(VM *vm, Value thisv, int argc, Value *argv) {
     char *algs = (algv.t == V_STR) ? value_to_cstring(vm, algv) : NULL;
     int hw = ncok_digest_id(algs); free(algs);
     if (hw == -1) { modn_throw_code(vm, "TypeError", "ERR_OSSL_INVALID_DIGEST", "Invalid digest algorithm"); return v_undef(); }
+    int has_pad = 0, pad = -1, has_salt = 0, salt = -1;
+    ncok_key_options(vm, argc > 0 ? argv[0] : v_undef(), &has_pad, &pad, &has_salt, &salt);
     Value keyv = ncok_resolve_pub(vm, argv[0]);
     if (keyv.t != V_OBJ || !keyv.u.o || vm_stopped(vm)) return v_undef();
     if (!strcmp(ncok_ctype(vm, keyv.u.o), "ed25519") || !strcmp(ncok_ctype(vm, keyv.u.o), "x25519")) { modn_throw_code(vm, "Error", "ERR_CRYPTO_UNSUPPORTED_OPERATION", "Unsupported crypto operation"); return v_undef(); }
@@ -1122,9 +1302,9 @@ static Value ncok_verify_verify(VM *vm, Value thisv, int argc, Value *argv) {
     Value enc = (argc > 2) ? argv[2] : v_undef();
     unsigned char *sig = NULL; size_t sn = 0;
     if (!ncea_take_bytes(vm, argv[1], enc, &sig, &sn)) { free(data); return v_undef(); }
-    int r = ncok_verify_raw(vm, keyv.u.o, hw, data ? data : (unsigned char *)"", dn, sig, sn);
+    int r = ncok_verify_raw(vm, keyv.u.o, hw, data ? data : (unsigned char *)"", dn, sig, sn, pad, has_pad);
     free(data); free(sig);
-    if (r < 0) { modn_throw_code(vm, "Error", "ERR_OSSL_UNSUPPORTED", "Invalid verify key"); return v_undef(); }
+    if (r < 0) { if (!vm_stopped(vm)) modn_throw_code(vm, "Error", "ERR_OSSL_UNSUPPORTED", "Invalid verify key"); return v_undef(); }
     return v_bool(r);
 }
 static Value ncok_create_sign_obj(VM *vm, int argc, Value *argv, int verify) {
@@ -1412,6 +1592,8 @@ static Value ncok_export_with_opt(VM *vm, Obj *key, Value encv) {
     if (fv.t != V_UNDEF) obj_set(opt, "format", fv);
     Value cv = get_property(vm, encv, "cipher");
     if (cv.t != V_UNDEF && cv.t != V_NULL) obj_set(opt, "cipher", cv);
+    Value ppv = get_property(vm, encv, "passphrase");
+    if (ppv.t != V_UNDEF && ppv.t != V_NULL) obj_set(opt, "passphrase", ppv);
     return ncok_export(vm, v_obj(key), v_obj(opt));
 }
 static int ncok_generate_pair_values(VM *vm, const char *type, Value optv, Value *pubOut, Value *privOut) {
@@ -1420,8 +1602,10 @@ static int ncok_generate_pair_values(VM *vm, const char *type, Value optv, Value
     char tp[32]; size_t tl = strlen(type); if (tl >= sizeof(tp)) tl = sizeof(tp) - 1;
     for (size_t i = 0; i < tl; i++) tp[i] = (char)tolower((unsigned char)type[i]); tp[tl] = 0;
     Obj *pub = NULL, *priv = NULL;
-    if (!strcmp(tp, "rsa")) {
+    if (!strcmp(tp, "rsa") || !strcmp(tp, "rsa-pss")) {
+        int ispss = !strcmp(tp, "rsa-pss");
         int bits = 2048; uint32_t e = 65537;
+        int have_h = 0, have_m = 0, have_s = 0, hw = 0, mgf = 0, salt = 20;
         if (optv.t == V_OBJ && optv.u.o) {
             Value ml = get_property(vm, optv, "modulusLength");
             if (ml.t != V_UNDEF && ml.t != V_NULL) bits = (int)value_to_number(ml);
@@ -1429,13 +1613,43 @@ static int ncok_generate_pair_values(VM *vm, const char *type, Value optv, Value
             if (ev.t != V_UNDEF && ev.t != V_NULL) {
                 double ed = value_to_number(ev); e = (uint32_t)ed;
             }
+            if (ispss) {
+                Value hv = get_property(vm, optv, "hashAlgorithm");
+                if (hv.t != V_UNDEF && hv.t != V_NULL) {
+                    char *hs = value_to_cstring(vm, hv);
+                    if (!hs || ncok_digest_id(hs) < 0) { free(hs); modn_throw_code(vm, "TypeError", "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest algorithm"); return 0; }
+                    hw = ncok_digest_id(hs); have_h = 1; free(hs);
+                }
+                Value mv = get_property(vm, optv, "mgf1HashAlgorithm");
+                if (mv.t != V_UNDEF && mv.t != V_NULL) {
+                    char *ms = value_to_cstring(vm, mv);
+                    if (!ms || ncok_digest_id(ms) < 0) { free(ms); modn_throw_code(vm, "TypeError", "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest algorithm"); return 0; }
+                    mgf = ncok_digest_id(ms); have_m = 1; free(ms);
+                }
+                Value sv = get_property(vm, optv, "saltLength");
+                if (sv.t != V_UNDEF && sv.t != V_NULL) {
+                    double sd = value_to_number(sv);
+                    if (!(sd >= 0) || sd > 2147483647.0) { modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"options.saltLength\" is out of range"); return 0; }
+                    salt = (int)sd; have_s = 1;
+                }
+                if (have_h || have_m || have_s) {
+                    if (!have_h) hw = 0;
+                    if (!have_m) mgf = hw;
+                    if (!have_s) { static const int hlen_[7] = {20, 32, 48, 64, 32, 48, 64}; salt = hlen_[hw >= 0 && hw < 7 ? hw : 0]; }
+                } else { hw = -1; mgf = -1; salt = -1; }
+            }
         }
         if (bits < 512 || (bits & 1)) { modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The modulus length must be at least 512 and a multiple of 2"); return 0; }
         if (e < 3 || !(e & 1)) { modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The public exponent must be an odd integer greater than 2"); return 0; }
         RBig N, E, D, P, Q, DP, DQ, QI;
         if (!ncok_gen_rsa_parts(bits, e, &N, &E, &D, &P, &Q, &DP, &DQ, &QI)) { modn_throw_code(vm, "Error", "ERR_OSSL_RSA_GENERATION_FAILED", "RSA key generation failed"); return 0; }
-        priv = ncok_new_rsa(vm, 1, &N, &E, &D, &P, &Q, &DP, &DQ, &QI);
-        pub = ncok_new_rsa(vm, 0, &N, &E, NULL, NULL, NULL, NULL, NULL, NULL);
+        if (ispss) {
+            priv = ncok_new_rsa_pss(vm, 1, &N, &E, &D, &P, &Q, &DP, &DQ, &QI, hw, mgf, salt);
+            pub = ncok_new_rsa_pss(vm, 0, &N, &E, NULL, NULL, NULL, NULL, NULL, NULL, hw, mgf, salt);
+        } else {
+            priv = ncok_new_rsa(vm, 1, &N, &E, &D, &P, &Q, &DP, &DQ, &QI);
+            pub = ncok_new_rsa(vm, 0, &N, &E, NULL, NULL, NULL, NULL, NULL, NULL);
+        }
     } else if (!strcmp(tp, "ed25519") || !strcmp(tp, "x25519")) {
         unsigned char seed[32], pubraw[32];
         crypto_random_bytes(seed, 32);
@@ -1518,11 +1732,13 @@ static Value ncok_oneshot_sign(VM *vm, int argc, Value *argv, int verify) {
     if (hw == -1) { modn_throw_code(vm, "TypeError", "ERR_OSSL_INVALID_DIGEST", "Invalid digest algorithm"); return v_undef(); }
     unsigned char *data = NULL; size_t dn = 0;
     if (!ncea_take_bytes(vm, argv[1], v_undef(), &data, &dn)) return v_undef();
+    int has_pad = 0, pad = -1, has_salt = 0, salt = -1;
+    ncok_key_options(vm, argv[2], &has_pad, &pad, &has_salt, &salt);
     if (!verify) {
         Value kv = ncok_resolve_priv(vm, argv[2]);
         if (kv.t != V_OBJ || !kv.u.o || vm_stopped(vm)) { free(data); return v_undef(); }
         unsigned char *sig = NULL; size_t sn = 0;
-        int ok = ncok_sign_raw(vm, kv.u.o, hw, data, dn, &sig, &sn); free(data);
+        int ok = ncok_sign_raw(vm, kv.u.o, hw, data, dn, pad, has_pad, salt, has_salt, &sig, &sn); free(data);
         if (!ok) { free(sig); return v_undef(); }
         Value out = zlib_buffer_from(vm, sig, sn); free(sig); return out;
     }
@@ -1530,7 +1746,7 @@ static Value ncok_oneshot_sign(VM *vm, int argc, Value *argv, int verify) {
     if (kv.t != V_OBJ || !kv.u.o || vm_stopped(vm)) { free(data); return v_undef(); }
     unsigned char *sig = NULL; size_t sn = 0;
     if (!ncea_take_bytes(vm, argv[3], v_undef(), &sig, &sn)) { free(data); return v_undef(); }
-    int r = ncok_verify_raw(vm, kv.u.o, hw, data, dn, sig, sn);
+    int r = ncok_verify_raw(vm, kv.u.o, hw, data, dn, sig, sn, pad, has_pad);
     free(data); free(sig);
     if (r < 0) { modn_throw_code(vm, "Error", "ERR_OSSL_UNSUPPORTED", "Invalid verify key"); return v_undef(); }
     return v_bool(r);

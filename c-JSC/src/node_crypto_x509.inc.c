@@ -717,9 +717,9 @@ static int nx509_verify_sig(VM *vm, Obj *st, Obj *pkey) {
     const char *pk = ncok_ctype(vm, pkey);
     int ok = 0;
     if (!strcmp(sk, "ed25519")) {
-        if (!strcmp(pk, "ed25519")) ok = ncok_verify_raw(vm, pkey, hw, tbs, tbsn, sig, siglen) > 0;
+        if (!strcmp(pk, "ed25519")) ok = ncok_verify_raw(vm, pkey, hw, tbs, tbsn, sig, siglen, 1, 0) > 0;
     } else if (!strcmp(sk, "rsa") || !strcmp(sk, "ec")) {
-        if (!strcmp(pk, sk) && hw >= 0) ok = ncok_verify_raw(vm, pkey, hw, tbs, tbsn, sig, siglen) > 0;
+        if (!strcmp(pk, sk) && hw >= 0) ok = ncok_verify_raw(vm, pkey, hw, tbs, tbsn, sig, siglen, 1, 0) > 0;
     } else if (!strcmp(sk, "pss")) {
         if ((!strcmp(pk, "rsa") || !strcmp(pk, "rsa-pss")) && hw >= 0) {
             RBig N, E;
