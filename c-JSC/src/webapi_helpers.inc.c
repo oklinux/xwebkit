@@ -7299,7 +7299,8 @@ static Obj *ws_sockets[64];
 static void modnet_gc_mark(void);
 static void moddg_gc_mark(void);
 static void modmore_gc_mark(void);
-static void gc_mark_extra_roots(void) { for (int i = 0; i < 64; i++) if (ws_sockets[i]) gc_mark_obj(ws_sockets[i]); modnet_gc_mark(); moddg_gc_mark(); modmore_gc_mark(); }
+static void es_gc_mark(void);
+static void gc_mark_extra_roots(void) { for (int i = 0; i < 64; i++) if (ws_sockets[i]) gc_mark_obj(ws_sockets[i]); es_gc_mark(); modnet_gc_mark(); moddg_gc_mark(); modmore_gc_mark(); }
 static char *ws_rbuf[64];
 static size_t ws_rlen[64];
 static int ws_count = 0;
@@ -9751,3 +9752,5 @@ static void matrix_set_self(Value dst, double a, double b, double c, double d, d
     if (dst.t != V_OBJ) return; obj_set(dst.u.o, "a", v_num(a)); obj_set(dst.u.o, "b", v_num(b)); obj_set(dst.u.o, "c", v_num(c)); obj_set(dst.u.o, "d", v_num(d)); obj_set(dst.u.o, "e", v_num(e)); obj_set(dst.u.o, "f", v_num(f));
     obj_set(dst.u.o, "m11", v_num(a)); obj_set(dst.u.o, "m12", v_num(b)); obj_set(dst.u.o, "m21", v_num(c)); obj_set(dst.u.o, "m22", v_num(d)); obj_set(dst.u.o, "m41", v_num(e)); obj_set(dst.u.o, "m42", v_num(f)); obj_set(dst.u.o, "is2D", v_bool(1)); obj_set(dst.u.o, "isIdentity", v_bool(a == 1 && b == 0 && c == 0 && d == 1 && e == 0 && f == 0));
 }
+
+#include "webapi_eventsource.inc.c"

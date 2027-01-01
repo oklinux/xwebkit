@@ -4,6 +4,9 @@ static void spread_values(VM *vm, Obj *a, Value v);
 static void ws_pump(VM *vm);
 static int ws_wait(VM *vm);
 static int ws_has_open(VM *vm);
+static void es_pump(VM *vm);
+static int es_wait(VM *vm);
+static int es_has_open(VM *vm);
 static void modnet_pump(VM *vm);
 static int modnet_wait(VM *vm);
 static int modnet_has_open(void);
@@ -12,10 +15,11 @@ static int moddg_wait(VM *vm);
 static int moddg_has_open(void);
 static void run_tasks(VM *vm) {
     int guard = 0;
-    while ((vm->task_count > 0 || ws_has_open(vm) || modnet_has_open() || moddg_has_open()) && !vm->failed && ++guard < 200000) {
+    while ((vm->task_count > 0 || ws_has_open(vm) || es_has_open(vm) || modnet_has_open() || moddg_has_open()) && !vm->failed && ++guard < 200000) {
         if (vm->task_count == 0) {
             int did = 0;
             if (ws_has_open(vm)) { if (ws_wait(vm)) did = 1; }
+            if (es_has_open(vm)) { if (es_wait(vm)) did = 1; }
             if (modnet_has_open()) { if (modnet_wait(vm)) did = 1; }
             if (moddg_has_open()) { if (moddg_wait(vm)) did = 1; }
             if (!did) break;
@@ -29,6 +33,7 @@ static void run_tasks(VM *vm) {
             call_value(vm, t.fn, v_undef(), t.argc, t.argv);
         promise_drain(vm);
         ws_pump(vm);
+        es_pump(vm);
         modnet_pump(vm);
         moddg_pump(vm);
         promise_drain(vm);

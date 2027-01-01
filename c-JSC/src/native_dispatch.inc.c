@@ -16391,14 +16391,8 @@ double w = 0, h = 0; if (argc > 0 && argv[0].t == V_OBJ) { Value wv = get_proper
         obj_set(o, "onerror", v_null()); obj_set(o, "onpause", v_null()); obj_set(o, "onresume", v_null()); obj_set(o, "onboundary", v_null()); obj_set(o, "onmark", v_null());
         return v_obj(o);
     }
-    case B_EVENTSOURCE_CTOR: {
-        Obj *o = obj_new(OBJ_OBJECT);
-        obj_set(o, "url", argc > 0 ? value_to_string(vm, argv[0]) : v_str("")); obj_set(o, "readyState", v_num(0)); obj_set(o, "withCredentials", v_bool(0));
-        obj_set(o, "onopen", v_null()); obj_set(o, "onmessage", v_null()); obj_set(o, "onerror", v_null()); obj_set(o, "onclose", v_null()); obj_set(o, "__listeners", v_obj(obj_new(OBJ_ARRAY)));
-        def_native(o, "close", B_ES_CLOSE); def_native(o, "addEventListener", B_ET_ADD); def_native(o, "removeEventListener", B_ET_REMOVE);
-        return v_obj(o);
-    }
-    case B_ES_CLOSE: { if (thisv.t == V_OBJ) obj_set(thisv.u.o, "readyState", v_num(2)); return v_undef(); }
+    case B_EVENTSOURCE_CTOR: return es_construct(vm, argc, argv);
+    case B_ES_CLOSE: return es_close(vm, thisv);
     case B_SPEECH_SPEAK: {
         Value u = argc ? argv[0] : v_undef();
         Value gss = env_get(vm->global, "speechSynthesis");

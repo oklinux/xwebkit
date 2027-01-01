@@ -753,7 +753,14 @@ static void init_builtins(VM *vm) {
     def_native(ss, "speak", B_SPEECH_SPEAK); def_native(ss, "cancel", B_SPEECH_CANCEL); def_native(ss, "pause", B_NAV_OP); def_native(ss, "resume", B_NAV_OP); def_native(ss, "getVoices", B_SPEECH_GETVOICES);
     env_define(g, "speechSynthesis", v_obj(ss));
     Obj *ssu = obj_new(OBJ_NATIVE); ssu->native_id = B_SSU_CTOR; ssu->name = xstrdup("SpeechSynthesisUtterance"); env_define(g, "SpeechSynthesisUtterance", v_obj(ssu));
-    Obj *es = obj_new(OBJ_NATIVE); es->native_id = B_EVENTSOURCE_CTOR; es->name = xstrdup("EventSource"); env_define(g, "EventSource", v_obj(es));
+    Obj *es = obj_new(OBJ_NATIVE); es->native_id = B_EVENTSOURCE_CTOR; es->name = xstrdup("EventSource");
+    { Obj *esp = obj_new(OBJ_OBJECT);
+      def_native(esp, "close", B_ES_CLOSE); def_native(esp, "addEventListener", B_ET_ADD); def_native(esp, "removeEventListener", B_ET_REMOVE); def_native(esp, "dispatchEvent", B_ET_DISPATCH);
+      obj_set(esp, "constructor", v_obj(es)); { Prop *cp = obj_find_prop(esp, "constructor"); if (cp) cp->enumerable = 0; }
+      obj_set(esp, "Symbol.\037toStringTag", v_str("EventSource")); { Prop *tp = obj_find_prop(esp, "Symbol.\037toStringTag"); if (tp) { tp->writable = 0; tp->enumerable = 0; tp->configurable = 1; } }
+      obj_set(es, "prototype", v_obj(esp)); }
+    obj_set(es, "CONNECTING", v_num(0)); obj_set(es, "OPEN", v_num(1)); obj_set(es, "CLOSED", v_num(2));
+    env_define(g, "EventSource", v_obj(es));
     Obj *crypto_proto = obj_new(OBJ_OBJECT); vm->crypto_proto = crypto_proto;
     Obj *crypto_ctor = obj_new(OBJ_NATIVE); crypto_ctor->native_id = B_CRYPTO_CTOR; crypto_ctor->name = xstrdup("Crypto");
     init_builtin_ctor_meta(crypto_ctor, "Crypto", 0);
