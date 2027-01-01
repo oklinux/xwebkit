@@ -2214,6 +2214,8 @@ static Obj *mwt_make_module(VM *vm);
 static Value mwt_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value mte_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *mte_make_module(VM *vm);
+static Value mw_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Obj *mw_make_module(VM *vm);
 static Obj *nconst_make_constants_module(VM *vm);
 static void nconst_augment_os(VM *vm, Obj *os);
 static void nconst_augment_fs(VM *vm, Obj *fs);
@@ -2244,7 +2246,7 @@ static Obj *modn_get_builtin_map(VM *vm) {
 static const char *mod_node_builtin_name(const char *spec) {
     if (!spec) return NULL;
     if (!strncmp(spec, "node:", 5)) spec += 5;
-    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events",NULL};
+    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events","wasi",NULL};
     for (int i = 0; names[i]; i++) if (!strcmp(spec, names[i])) return names[i];
     return NULL;
 }
@@ -2304,7 +2306,7 @@ static Obj *modn_make_os(VM *vm) {
 static Obj *modn_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     Obj *names = obj_new(OBJ_ARRAY);
-    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events",NULL};
+    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events","wasi",NULL};
     for (int i = 0; bnames[i]; i++) array_push_raw(names, v_str(bnames[i]));
     obj_set(m, "builtinModules", v_obj(names));
     modn_def(m, "isBuiltin", 0);
@@ -6281,6 +6283,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     else if (!strcmp(name, "test")) exp = mctr_make_test_module(vm);
     else if (!strcmp(name, "worker_threads")) exp = mwt_make_module(vm);
     else if (!strcmp(name, "trace_events")) exp = mte_make_module(vm);
+    else if (!strcmp(name, "wasi")) exp = mw_make_module(vm);
     else if (!strcmp(name, "constants")) exp = nconst_make_constants_module(vm);
     else if (!strcmp(name, "sys")) {
         Value uv = mod_node_builtin_exports(vm, "util");
@@ -6458,6 +6461,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 14100 && mode < 14200) return murl_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 14200 && mode < 14300) return mwt_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 14300 && mode < 14400) return mte_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 14400 && mode < 14500) return mw_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 14000 && mode < 14100) return mutil_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13950 && mode < 14000) return ncleg_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13800 && mode < 13900) return ncok_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7455,3 +7459,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_worker_extra.inc.c"
 #include "node_constants_extra.inc.c"
 #include "node_trace_events.inc.c"
+#include "node_wasi.inc.c"
