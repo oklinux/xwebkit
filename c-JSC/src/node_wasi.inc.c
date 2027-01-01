@@ -525,6 +525,57 @@ static Value mw_import(VM *vm, const char *name, Value state, int argc, Value *a
         int e = rc == 0 ? 0 : mw_errno(errno); free(full);
         return v_num(e);
     }
+    if (!strcmp(name, "path_rename")) {
+        Obj *de = mw_fd_entry(state, a0);
+        uint32_t nfd = mw_argi(vm, argc, argv, 3);
+        Obj *nde = mw_fd_entry(state, nfd);
+        if (!de || !nde) return v_num(8);
+        char rel[1024], rel2[1024]; char *full = NULL, *full2 = NULL;
+        if (mw_guest_path(state, mem, a1, a2, rel, sizeof(rel), de, &full) != 0 || !full) return v_num(21);
+        if (mw_guest_path(state, mem, mw_argi(vm, argc, argv, 4), mw_argi(vm, argc, argv, 5), rel2, sizeof(rel2), nde, &full2) != 0 || !full2) { free(full); return v_num(21); }
+        int rc = rename(full, full2); int e = rc == 0 ? 0 : mw_errno(errno);
+        free(full); free(full2); return v_num(e);
+    }
+    if (!strcmp(name, "path_link")) {
+        Obj *de = mw_fd_entry(state, a0);
+        uint32_t nfd = mw_argi(vm, argc, argv, 4);
+        Obj *nde = mw_fd_entry(state, nfd);
+        if (!de || !nde) return v_num(8);
+        char rel[1024], rel2[1024]; char *full = NULL, *full2 = NULL;
+        if (mw_guest_path(state, mem, a2, a3, rel, sizeof(rel), de, &full) != 0 || !full) return v_num(21);
+        if (mw_guest_path(state, mem, mw_argi(vm, argc, argv, 5), mw_argi(vm, argc, argv, 6), rel2, sizeof(rel2), nde, &full2) != 0 || !full2) { free(full); return v_num(21); }
+        int rc = link(full, full2); int e = rc == 0 ? 0 : mw_errno(errno);
+        free(full); free(full2); return v_num(e);
+    }
+    if (!strcmp(name, "path_symlink")) {
+        uint32_t gfd = mw_argi(vm, argc, argv, 2);
+        Obj *de = mw_fd_entry(state, gfd);
+        if (!de) return v_num(8);
+        size_t n; Obj *b = mw_buf(mem, &n);
+        if (!b || a0 > n || a1 > n - a0) return v_num(21);
+        char oldp[1024];
+        if (a1 >= sizeof(oldp)) return v_num(37);
+        for (uint32_t i = 0; i < a1; i++) oldp[i] = (char)((unsigned)b->items[a0 + i].u.n & 0xff);
+        oldp[a1] = 0;
+        char rel[1024]; char *full = NULL;
+        if (mw_guest_path(state, mem, a3, a4, rel, sizeof(rel), de, &full) != 0 || !full) return v_num(21);
+        int rc = symlink(oldp, full); int e = rc == 0 ? 0 : mw_errno(errno);
+        free(full); return v_num(e);
+    }
+    if (!strcmp(name, "path_readlink")) {
+        Obj *de = mw_fd_entry(state, a0);
+        if (!de) return v_num(8);
+        char rel[1024]; char *full = NULL;
+        if (mw_guest_path(state, mem, a1, a2, rel, sizeof(rel), de, &full) != 0 || !full) return v_num(21);
+        char buf[4096]; ssize_t r = readlink(full, buf, sizeof(buf)); int e = r < 0 ? mw_errno(errno) : 0;
+        free(full);
+        if (e) return v_num(e);
+        uint32_t blen = mw_argi(vm, argc, argv, 4);
+        if ((uint64_t)r > blen) r = blen;
+        if (!mw_wrcpy(mem, a3, buf, (size_t)r)) return v_num(21);
+        if (!mw_wr32(mem, mw_argi(vm, argc, argv, 5), (uint32_t)r)) return v_num(21);
+        return v_num(0);
+    }
     return v_num(52);
 }
 static Value mw_method(VM *vm, Value thisv, int argc, Value *argv, const char *name) {
