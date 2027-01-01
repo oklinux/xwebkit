@@ -2795,6 +2795,7 @@ static Value modn_assert_ctor(VM *vm, int argc, Value *argv) {
     }
     return v_obj(e);
 }
+static Obj *modn_ct_proto(VM *vm);
 static Obj *modn_make_assert(VM *vm) {
     Obj *fn = modn_new_fn("assert", 6000).u.o;
     Obj *ctor = modn_new_fn("AssertionError", 6005).u.o;
@@ -2818,6 +2819,21 @@ static Obj *modn_make_assert(VM *vm) {
     obj_set(strict, "equal", modn_new_fn("strictEqual", 6000));
     obj_set(strict, "deepEqual", modn_new_fn("deepStrictEqual", 6000));
     obj_set(strict, "AssertionError", v_obj(ctor));
+    /* Assert + CallTracker compatibility (Node assert/strict shares these keys) */
+    Obj *assert_alias = modn_new_fn("Assert", 6000).u.o;
+    function_define_meta(assert_alias, "Assert", 1);
+    Obj *ctp = modn_ct_proto(vm);
+    Value ctctor = get_property(vm, v_obj(ctp), "constructor");
+    obj_set(fn, "CallTracker", ctctor);
+    obj_set(fn, "Assert", v_obj(assert_alias));
+    obj_set(strict, "CallTracker", ctctor);
+    obj_set(strict, "Assert", v_obj(assert_alias));
+    obj_set(strict, "strictEqual", modn_new_fn("strictEqual", 6000));
+    obj_set(strict, "notStrictEqual", modn_new_fn("notStrictEqual", 6000));
+    obj_set(strict, "deepStrictEqual", modn_new_fn("deepStrictEqual", 6000));
+    obj_set(strict, "notDeepStrictEqual", modn_new_fn("notDeepStrictEqual", 6000));
+    obj_set(strict, "partialDeepStrictEqual", modn_new_fn("partialDeepStrictEqual", 6000));
+    obj_set(strict, "strict", v_obj(strict));
     obj_set(fn, "strict", v_obj(strict));
     return fn;
 }
@@ -6506,6 +6522,94 @@ static int modn_rm_rf(const char *path, int force) {
     closedir(d);
     return rmdir(path);
 }
+static Obj *modn_ct_proto(VM *vm) {
+    Value pv = env_get(vm->global, "\001ct_proto");
+    if (pv.t == V_OBJ && pv.u.o) return pv.u.o;
+    Obj *p = obj_new(OBJ_OBJECT); p->proto = vm->object_proto;
+    Value ctor = modx_fn(vm, "deprecated", 6010, v_undef());
+    function_define_meta(ctor.t == V_OBJ ? ctor.u.o : NULL, "deprecated", 0);
+    if (ctor.t == V_OBJ && ctor.u.o) { obj_set(ctor.u.o, "prototype", v_obj(p)); obj_set(p, "constructor", ctor); }
+    const char *ms[] = {"reset","getCalls","calls","report","verify"};
+    double md[] = {6016, 6012, 6011, 6014, 6015};
+    for (int i = 0; i < 5; i++) obj_set(p, ms[i], modn_new_fn(ms[i], md[i]));
+    env_define(vm->global, "\001ct_proto", v_obj(p));
+    return p;
+}
+static Value modn_ct_entries(VM *vm, Value thisv, int create) {
+    if (thisv.t != V_OBJ || !thisv.u.o) return v_undef();
+    Value ev = get_property(vm, thisv, "\001ct_entries");
+    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); return v_undef(); }
+    if (ev.t == V_OBJ && ev.u.o && ev.u.o->type == OBJ_ARRAY) return ev;
+    if (!create) return v_undef();
+    Obj *a = obj_new(OBJ_ARRAY);
+    obj_set(thisv.u.o, "\001ct_entries", v_obj(a));
+    return v_obj(a);
+}
+static Value modn_ct_native(VM *vm, Value thisv, int argc, Value *argv, double mode, Obj *fn) {
+    if (mode == 6010) {
+        Obj *o = obj_new(OBJ_OBJECT); o->proto = modn_ct_proto(vm);
+        obj_set(o, "\001ct_entries", v_obj(obj_new(OBJ_ARRAY)));
+        return v_obj(o);
+    }
+    if (mode == 6013) { /* returned wrapper from calls(fn, expected) */
+        Value data = modx_fn_data(vm, fn);
+        if (data.t == V_OBJ && data.u.o) {
+            Value cv = get_property(vm, data, "\001count");
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); cv = v_num(0); }
+            obj_set(data.u.o, "\001count", v_num((cv.t == V_NUM ? cv.u.n : 0) + 1));
+            Value org = get_property(vm, data, "\001fn");
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+            else if (value_is_callable_value(org)) return call_value(vm, org, v_undef(), argc, argv);
+        }
+        return v_undef();
+    }
+    Obj *entries = NULL;
+    Value ev = modn_ct_entries(vm, thisv, mode == 6011 ? 1 : 0);
+    if (ev.t == V_OBJ && ev.u.o) entries = ev.u.o;
+    if (mode == 6011) { /* calls(fn, expectedCalls) */
+        if (argc < 1 || !value_is_callable_value(argv[0])) {
+            modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"fn\" argument must be of type function");
+            return v_undef();
+        }
+        Obj *e = obj_new(OBJ_OBJECT);
+        obj_set(e, "\001fn", argv[0]);
+        double expected = -1;
+        if (argc > 1 && argv[1].t == V_NUM) expected = argv[1].u.n;
+        obj_set(e, "\001expected", v_num(expected));
+        obj_set(e, "\001count", v_num(0));
+        if (entries) array_push_raw(entries, v_obj(e));
+        return modx_fn(vm, "calls", 6013, v_obj(e));
+    }
+    if (mode == 6016) { if (entries) entries->len = 0; return v_undef(); }
+    if (mode == 6012) { /* getCalls(fn) */
+        if (entries && argc > 0) for (int i = 0; i < entries->len; i++) {
+            Value ef = entries->items[i].t == V_OBJ ? get_property(vm, entries->items[i], "\001fn") : v_undef();
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); ef = v_undef(); }
+            if (ef.t == V_OBJ && argv[0].t == V_OBJ && ef.u.o == argv[0].u.o) return entries->items[i];
+        }
+        return v_undef();
+    }
+    Obj *errs = obj_new(OBJ_ARRAY);
+    if (entries) for (int i = 0; i < entries->len; i++) {
+        Value evv = entries->items[i];
+        Value expv = get_property(vm, evv, "\001expected");
+        Value cv = get_property(vm, evv, "\001count");
+        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); break; }
+        double exp = expv.t == V_NUM ? expv.u.n : -1, got = cv.t == V_NUM ? cv.u.n : 0;
+        if (exp >= 0 && (int)exp != (int)got) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Expected the calls function to be executed %d time(s) but was executed %d time(s).", (int)exp, (int)got);
+            Value er = modx_make_error(vm, "AssertionError", msg, "ERR_ASSERTION");
+            array_push_raw(errs, er);
+        }
+    }
+    if (mode == 6014) return v_obj(errs);
+    if (mode == 6015) {
+        if (errs->len > 0) { vm->throwing = 1; vm->thrown = errs->items[0]; return v_undef(); }
+        return v_undef();
+    }
+    return v_undef();
+}
 static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv) {
     Obj *fn = vm->active_native;
     const char *name = (fn && fn->name) ? fn->name : "";
@@ -6879,6 +6983,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         return v_undef();
     }
     /* assert */
+    if (mode >= 6010 && mode < 6020) return modn_ct_native(vm, thisv, argc, argv, mode, fn);
     if (mode >= 6000 && mode < 6010) {
         if (mode >= 6005 && mode < 6006) return modn_assert_ctor(vm, argc, argv);
         Value a = argc > 0 ? argv[0] : v_undef(), b = argc > 1 ? argv[1] : v_undef();
