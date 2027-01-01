@@ -327,6 +327,7 @@ static int obj_internal_hidden_key(Obj *o, const char *key) {
     if (o->is_cs && !strncmp(key, "__cs_", 5)) return 1;
     if (o->is_ds && !strncmp(key, "__ds_", 5)) return 1;
     if (o->is_rawjson && !strcmp(key, "__rawJSON")) return 1;
+    if (o->is_module_namespace && !strcmp(key, "__module_ambig")) return 1;
     if (o->type == OBJ_ARRAY && (!strcmp(key, "__wasm_struct_type") || !strcmp(key, "__wasm_array_type"))) return 1;
     if (o->is_disposable && !strncmp(key, "__ds_", 5)) return 1;
     if ((o->is_rs || o->is_rs_ctl || o->is_ws || o->is_ws_ctl || o->is_ts || o->is_ts_ctl) && key[0] == '_' && key[1] == '_') return 1;

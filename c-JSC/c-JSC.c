@@ -44,6 +44,7 @@
 #include "src/hvml.inc.c"
 #include "src/webapi_helpers.inc.c"
 #include "src/intl.inc.c"
+static Value module_meta_resolve(VM *vm, Obj *rec, Value spec);
 #include "src/native_dispatch.inc.c"
 #include "src/interpreter.inc.c"
 #include "src/builtins.inc.c"

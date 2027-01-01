@@ -523,6 +523,7 @@ static int object_target_integrity(Obj *o, int freeze_mode) {
     }
     for (Prop *p = o->props; p; p = p->next) {
         if (p->configurable) return 0;
+        if (o->is_module_namespace && freeze_mode && p->enumerable) return 0;
         if (freeze_mode && !p->accessor && p->writable) return 0;
     }
     return 1;
@@ -10018,6 +10019,12 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
             return env_get_checked(fn->closure, fn->name ? fn->name : "", 0);
         return v_undef();
     }
+    case B_MODULE_RESOLVE: {
+        Obj *fn = vm->active_native;
+        Obj *rec = (fn && fn->helper_items.t == V_OBJ) ? fn->helper_items.u.o : NULL;
+        Value specv = argc > 0 ? argv[0] : v_undef();
+        return module_meta_resolve(vm, rec, specv);
+    }
     case B_GC_COLLECT: if (vm) vm->gc_requested = 1; return v_undef();
     case B_GC_STATS: {
         Obj *o = obj_new(OBJ_OBJECT);
@@ -13132,7 +13139,12 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
             Prop *p = obj_find_prop(o, key);
             if (p) {
                 Obj *d = obj_new(OBJ_OBJECT);
-                if (p->accessor) {
+                if (o->is_module_namespace && p->enumerable && !p->configurable) {
+                    Value mv = get_property(vm, objv, key);
+                    if (vm_stopped(vm)) { free(key); return v_undef(); }
+                    obj_set(d, "value", mv);
+                    obj_set(d, "writable", v_bool(1));
+                } else if (p->accessor) {
                     obj_set(d, "get", p->getter); obj_set(d, "set", p->setter);
                 } else {
                     obj_set(d, "value", o->is_arguments ? args_prop_value(o, key, p->val) : p->val); obj_set(d, "writable", v_bool(p->writable));

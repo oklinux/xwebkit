@@ -4021,6 +4021,7 @@ static Value gen_delegate(VM *vm, Value iterable) {
 
 static Value module_import_meta(VM *vm, Env *env);
 static Value module_dynamic_import_from(VM *vm, Env *env, Value spec);
+static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value options);
 static Value eval(VM *vm, Env *env, Node *n) {
     if (!n || vm_stopped(vm)) return v_undef();
     switch (n->kind) {
@@ -4067,7 +4068,12 @@ static Value eval(VM *vm, Env *env, Node *n) {
     case N_DYNAMIC_IMPORT: {
         Value sv = eval(vm, env, n->a);
         if (vm_stopped(vm)) return v_undef();
-        return module_dynamic_import_from(vm, env, sv);
+        Value optv = v_undef();
+        if (n->b) {
+            optv = eval(vm, env, n->b);
+            if (vm_stopped(vm)) return v_undef();
+        }
+        return module_dynamic_import_from_ex(vm, env, sv, optv);
     }
     case N_THIS: {
         return env_get_this_checked(vm, env);

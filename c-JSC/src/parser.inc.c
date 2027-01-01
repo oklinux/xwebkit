@@ -1865,6 +1865,10 @@ static Node *parse_primary(Parser *p) {
             lex_next(p);
             Node *n = node_new(N_DYNAMIC_IMPORT);
             n->a = parse_assignment(p);
+            if (match_punct(p, ",")) {
+                if (!is_punct(p, ")")) n->b = parse_assignment(p);
+                if (match_punct(p, ",")) { if (!is_punct(p, ")")) parse_error(p, "dynamic import accepts at most two arguments at byte %zu", p->cur.pos); }
+            }
             expect_punct(p, ")");
             return n;
         }
@@ -2452,6 +2456,36 @@ static char *mod_parse_specifier(Parser *p) {
     lex_next(p);
     return sp;
 }
+static void mod_parse_attrs(Parser *p, Node *decl) {
+    if (!decl) return;
+    if (!is_word(p, "with") && !is_word(p, "assert")) return;
+    lex_next(p);
+    if (!is_punct(p, "{")) { parse_error(p, "expected '{' after import attributes at byte %zu", p->cur.pos); return; }
+    lex_next(p);
+    while (!p->failed && !is_punct(p, "}")) {
+        char *key = NULL;
+        if (p->cur.type == TK_IDENT) { key = xstrdup(p->cur.str); lex_next(p); }
+        else if (p->cur.type == TK_STR) { key = xstrdup(p->cur.str ? p->cur.str : ""); lex_next(p); }
+        else { parse_error(p, "expected import attribute name at byte %zu", p->cur.pos); free(key); return; }
+        if (!is_punct(p, ":")) { parse_error(p, "expected ':' in import attributes at byte %zu", p->cur.pos); free(key); return; }
+        lex_next(p);
+        if (p->cur.type != TK_STR) { parse_error(p, "import attribute value must be a string at byte %zu", p->cur.pos); free(key); return; }
+        char *val = xstrdup(p->cur.str ? p->cur.str : "");
+        lex_next(p);
+        if (!strcmp(key, "type")) {
+            if (!decl->b) decl->b = node_new(N_STR);
+            free(decl->b->str);
+            decl->b->str = xstrdup(val);
+        } else {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Import attribute \"%s\" is not supported", key);
+            parse_error(p, msg);
+        }
+        free(key); free(val);
+        if (!match_punct(p, ",")) break;
+    }
+    expect_punct(p, "}");
+}
 static int mod_is_binding_ident(Parser *p) {
     return p->cur.type == TK_IDENT && !token_reserved_word(p);
 }
@@ -2460,6 +2494,7 @@ static Node *mod_parse_import_decl(Parser *p) {
     lex_next(p); /* import */
     if (p->cur.type == TK_STR) {
         n->str = mod_parse_specifier(p);
+        mod_parse_attrs(p, n);
         if (!match_punct(p, ";") && !p->failed && !asi_terminator_ok(p))
             parse_error(p, "missing semicolon after import at byte %zu", p->cur.pos);
         return n;
@@ -2511,6 +2546,7 @@ static Node *mod_parse_import_decl(Parser *p) {
         if (!is_word(p, "from")) parse_error(p, "expected 'from' in import declaration at byte %zu", p->cur.pos);
         else lex_next(p);
         n->str = mod_parse_specifier(p);
+        mod_parse_attrs(p, n);
     }
     if (!match_punct(p, ";") && !p->failed && !asi_terminator_ok(p))
         parse_error(p, "missing semicolon after import at byte %zu", p->cur.pos);
@@ -2543,6 +2579,7 @@ static Node *mod_parse_export_decl(Parser *p) {
         if (!is_word(p, "from")) parse_error(p, "expected 'from' after export * at byte %zu", p->cur.pos);
         else lex_next(p);
         n->str = mod_parse_specifier(p);
+        mod_parse_attrs(p, n);
         if (!match_punct(p, ";") && !p->failed && !asi_terminator_ok(p))
             parse_error(p, "missing semicolon after export at byte %zu", p->cur.pos);
         return n;
@@ -2570,6 +2607,7 @@ static Node *mod_parse_export_decl(Parser *p) {
             lex_next(p);
             n->flags |= 1;
             n->str = mod_parse_specifier(p);
+            mod_parse_attrs(p, n);
         }
         if (!match_punct(p, ";") && !p->failed && !asi_terminator_ok(p))
             parse_error(p, "missing semicolon after export at byte %zu", p->cur.pos);
