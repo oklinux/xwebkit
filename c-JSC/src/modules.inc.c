@@ -2183,7 +2183,7 @@ static Obj *modn_get_builtin_map(VM *vm) {
 static const char *mod_node_builtin_name(const char *spec) {
     if (!spec) return NULL;
     if (!strncmp(spec, "node:", 5)) spec += 5;
-    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises",NULL};
+    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","zlib",NULL};
     for (int i = 0; names[i]; i++) if (!strcmp(spec, names[i])) return names[i];
     return NULL;
 }
@@ -2242,7 +2242,7 @@ static Obj *modn_make_os(VM *vm) {
 static Obj *modn_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     Obj *names = obj_new(OBJ_ARRAY);
-    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises",NULL};
+    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","zlib",NULL};
     for (int i = 0; bnames[i]; i++) array_push_raw(names, v_str(bnames[i]));
     obj_set(m, "builtinModules", v_obj(names));
     modn_def(m, "isBuiltin", 0);
@@ -4809,6 +4809,449 @@ static Value mods_native(VM *vm, Value thisv, int argc, Value *argv, double mode
     return v_undef();
 }
 
+/* ===================== Node zlib (gzip/deflate/raw, sync/async/stream, crc32) ===================== */
+static const char *zlib_detect_fmt(const unsigned char *in, size_t n) {
+    if (n >= 2 && in[0] == 0x1f && in[1] == 0x8b) return "gzip";
+    if (n >= 2 && (in[0] & 0x0f) == 8 && (in[0] >> 4) <= 7 && (((unsigned)in[0] * 256u + (unsigned)in[1]) % 31u) == 0) return "deflate";
+    return "raw";
+}
+static int zlib_input_bytes(VM *vm, Value v, unsigned char **out, size_t *outlen) {
+    *out = NULL; *outlen = 0;
+    if (v.t == V_STR) {
+        Buf b; buf_init(&b);
+        modb_enc_str(v.u.s ? v.u.s : "", MODB_ENC_UTF8, &b);
+        size_t n = b.len;
+        char *p = buf_take(&b);
+        if (!p) p = (char *)calloc(1, 1);
+        *out = (unsigned char *)p; *outlen = n;
+        return 1;
+    }
+    if (v.t == V_OBJ && v.u.o) {
+        unsigned char *p = NULL; int n = 0;
+        if (modb_get_ta_bytes(vm, v, &p, &n)) {
+            if (!p && n == 0) p = (unsigned char *)calloc(1, 1);
+            *out = p; *outlen = (size_t)n;
+            return 1;
+        }
+        if (vm_stopped(vm)) return 0;
+        if (v.u.o->type == OBJ_ARRAY) {
+            size_t len = (size_t)v.u.o->len;
+            unsigned char *q = (unsigned char *)malloc(len + 1);
+            if (!q) { vm_throw_named(vm, "RangeError", "Out of memory"); return 0; }
+            for (size_t i = 0; i < len; i++) q[i] = (unsigned char)((unsigned)value_to_number(v.u.o->items[i]) & 0xffu);
+            q[len] = 0;
+            *out = q; *outlen = len;
+            return 1;
+        }
+    }
+    vm_throw_type(vm, "The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer");
+    return 0;
+}
+static Value zlib_buffer_from(VM *vm, const unsigned char *p, size_t n) {
+    if (n > 0x7fffffff) n = 0x7fffffff;
+    Value out = modb_alloc_raw(vm, (int)n);
+    Obj *o = out.t == V_OBJ ? out.u.o : NULL;
+    if (o) for (size_t i = 0; i < n; i++) modb_byte_set(o, (int)i, p ? p[i] : 0);
+    return out;
+}
+static int zlib_do_compress(const char *fmt, const unsigned char *in, size_t n, Buf *out) {
+    buf_init(out);
+    cs_emit_comp_header(out, fmt);
+    uint32_t crc = 0xffffffffu, adler = 1;
+    unsigned bb = 0; int bc = 0;
+    if (n > 0) {
+        crc = cs_crc32_update(crc, in, n);
+        adler = cs_adler32_update(adler, in, n);
+        unsigned nb = 0; int nc = 0;
+        if (!cs_emit_compressed(out, in, n, bb, bc, &nb, &nc)) { free(out->data); out->data = NULL; out->len = 0; return 0; }
+        bb = nb; bc = nc;
+    }
+    unsigned fb = 0; int fc = 0;
+    cs_emit_stored_bits(out, NULL, 0, 1, bb, bc, &fb, &fc);
+    cs_emit_comp_trailer(out, fmt, crc, adler, (uint32_t)n);
+    return 1;
+}
+static int zlib_do_decompress(const char *fmt, const unsigned char *in, size_t n, Buf *out, int *need, const char **err) {
+    buf_init(out);
+    int nd = 0; const char *e = NULL;
+    int ok = ds_try_decode(fmt, in, n, out, &nd, &e);
+    if (need) *need = nd;
+    if (err) *err = e;
+    if (!ok) { free(out->data); out->data = NULL; out->len = 0; return 0; }
+    return 1;
+}
+static Value zlib_error_value(VM *vm, const char *code, const char *msg) {
+    int oldt = vm->throwing; Value oldth = vm->thrown;
+    vm->throwing = 0; vm->thrown = v_undef();
+    modn_throw_code(vm, "Error", code, msg);
+    if (vm->thrown.t == V_OBJ && vm->thrown.u.o) {
+        int en = (code && strstr(code, "BUF")) ? -5 : (code && strstr(code, "MEM") ? -4 : -3);
+        obj_set(vm->thrown.u.o, "errno", v_num(en));
+    }
+    Value e = vm->thrown;
+    vm->thrown = oldth; vm->throwing = oldt;
+    return e;
+}
+static void zlib_throw_data(VM *vm, int need, const char *err) {
+    const char *code = need ? "Z_BUF_ERROR" : "Z_DATA_ERROR";
+    const char *msg = need ? "unexpected end of file" : (err ? err : "Invalid compressed data");
+    vm_throw_named(vm, "Error", msg);
+    if (vm->thrown.t == V_OBJ && vm->thrown.u.o) {
+        obj_set(vm->thrown.u.o, "code", v_str(code));
+        obj_set(vm->thrown.u.o, "errno", v_num(need ? -5 : -3));
+    }
+}
+static const char *zlib_fmt_for_sync(const char *name, int decomp, const unsigned char *in, size_t n) {
+    if (!decomp) {
+        if (strstr(name, "Raw")) return "raw";
+        if (!strncmp(name, "gzip", 4)) return "gzip";
+        return "deflate";
+    }
+    if (strstr(name, "gunzip")) return "gzip";
+    if (strstr(name, "inflateRaw")) return "raw";
+    if (strstr(name, "unzip")) return zlib_detect_fmt(in, n);
+    return "deflate";
+}
+static Value zlib_sync_native(VM *vm, int argc, Value *argv, const char *name) {
+    if (argc < 1) { vm_throw_type(vm, "The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer"); return v_undef(); }
+    unsigned char *in = NULL; size_t n = 0;
+    if (!zlib_input_bytes(vm, argv[0], &in, &n)) return v_undef();
+    int decomp = strstr(name, "inflate") != NULL || strstr(name, "gunzip") != NULL || strstr(name, "unzip") != NULL;
+    const char *fmt = zlib_fmt_for_sync(name, decomp, in, n);
+    Buf out; buf_init(&out);
+    if (!decomp) {
+        if (!zlib_do_compress(fmt, in, n, &out)) {
+            free(in);
+            modn_throw_code(vm, "RangeError", "Z_MEM_ERROR", "Out of memory");
+            return v_undef();
+        }
+    } else {
+        int need = 0; const char *err = NULL;
+        if (!zlib_do_decompress(fmt, in, n, &out, &need, &err)) {
+            free(in);
+            zlib_throw_data(vm, need, err);
+            return v_undef();
+        }
+    }
+    free(in);
+    Value res = zlib_buffer_from(vm, (const unsigned char *)out.data, out.len);
+    free(out.data);
+    return res;
+}
+static void zlib_schedule_cb(VM *vm, Value cb, Value err, Value result) {
+    Obj *h = NULL;
+    Value fn = mods_make_helper("zlibCallback", 9100, &h);
+    obj_set(h, "\001cb", cb);
+    obj_set(h, "\001err", err);
+    obj_set(h, "\001result", result);
+    task_push_fn(vm, fn, 0, NULL);
+}
+static Value zlib_async_native(VM *vm, int argc, Value *argv, const char *name) {
+    Value cb = v_undef();
+    for (int i = argc - 1; i >= 0; i--) if (value_is_callable_value(argv[i])) { cb = argv[i]; break; }
+    if (!value_is_callable_value(cb)) {
+        vm_throw_type(vm, "The \"callback\" argument must be of type function. Received undefined");
+        return v_undef();
+    }
+    if (argc < 1) { vm_throw_type(vm, "The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer"); return v_undef(); }
+    unsigned char *in = NULL; size_t n = 0;
+    if (!zlib_input_bytes(vm, argv[0], &in, &n)) return v_undef();
+    int decomp = strstr(name, "inflate") != NULL || strstr(name, "gunzip") != NULL || strstr(name, "unzip") != NULL;
+    const char *fmt = zlib_fmt_for_sync(name, decomp, in, n);
+    Buf out; buf_init(&out);
+    if (!decomp) {
+        if (!zlib_do_compress(fmt, in, n, &out)) {
+            free(in);
+            Value e = zlib_error_value(vm, "Z_MEM_ERROR", "Out of memory");
+            zlib_schedule_cb(vm, cb, e, v_undef());
+            return v_undef();
+        }
+        free(in);
+        Value res = zlib_buffer_from(vm, (const unsigned char *)out.data, out.len);
+        free(out.data);
+        zlib_schedule_cb(vm, cb, v_null(), res);
+        return v_undef();
+    }
+    int need = 0; const char *err = NULL;
+    if (!zlib_do_decompress(fmt, in, n, &out, &need, &err)) {
+        free(in);
+        Value e = zlib_error_value(vm, need ? "Z_BUF_ERROR" : "Z_DATA_ERROR", need ? "unexpected end of file" : (err ? err : "Invalid compressed data"));
+        zlib_schedule_cb(vm, cb, e, v_undef());
+        return v_undef();
+    }
+    free(in);
+    Value res = zlib_buffer_from(vm, (const unsigned char *)out.data, out.len);
+    free(out.data);
+    zlib_schedule_cb(vm, cb, v_null(), res);
+    return v_undef();
+}
+static Value zlib_create_stream(VM *vm, int argc, Value *argv, const char *name) {
+    const char *fmt = "gzip"; int decomp = 0;
+    if (!strcmp(name, "createGzip")) { fmt = "gzip"; }
+    else if (!strcmp(name, "createGunzip")) { fmt = "gzip"; decomp = 1; }
+    else if (!strcmp(name, "createDeflate")) { fmt = "deflate"; }
+    else if (!strcmp(name, "createInflate")) { fmt = "deflate"; decomp = 1; }
+    else if (!strcmp(name, "createDeflateRaw")) { fmt = "raw"; }
+    else if (!strcmp(name, "createInflateRaw")) { fmt = "raw"; decomp = 1; }
+    else if (!strcmp(name, "createUnzip")) { fmt = "auto"; decomp = 1; }
+    Value sv = mod_node_builtin_exports(vm, "stream");
+    Value tv = get_property(vm, sv, "Transform");
+    Value pv = (tv.t == V_OBJ && tv.u.o) ? get_property(vm, tv, "prototype") : v_undef();
+    Obj *o = obj_new(OBJ_OBJECT);
+    if (pv.t == V_OBJ && pv.u.o) o->proto = pv.u.o;
+    Value selfv = v_obj(o);
+    Obj *st = mods_state_new(vm, selfv, MODS_K_TRANSFORM);
+    if (st && argc > 0 && argv[0].t == V_OBJ && argv[0].u.o) {
+        Value h = get_property(vm, argv[0], "highWaterMark");
+        if (!vm_stopped(vm) && h.t == V_NUM && h.u.n > 0) obj_set(st, "\001highWaterMark", h);
+        Value enc = get_property(vm, argv[0], "encoding");
+        if (vm_stopped(vm)) { vm->thrown = v_undef(); vm->throwing = 0; }
+        else if (enc.t == V_STR && enc.u.s && *enc.u.s) { obj_set(st, "\001encoding", enc); }
+    }
+    obj_set(o, "\001_z_fmt", v_str(fmt));
+    obj_set(o, "\001_z_decomp", v_bool(decomp));
+    obj_set(o, "\001_z_started", v_bool(0));
+    obj_set(o, "\001_z_crc", v_num(4294967295.0));
+    obj_set(o, "\001_z_adler", v_num(1));
+    obj_set(o, "\001_z_total", v_num(0));
+    obj_set(o, "\001_z_bitbuf", v_num(0));
+    obj_set(o, "\001_z_bitcnt", v_num(0));
+    obj_set(o, "\001_z_done", v_bool(0));
+    obj_set(o, "\001_z_buf", v_obj(obj_new(OBJ_ARRAY)));
+    Obj *h1 = NULL;
+    Value tr = mods_make_helper("zlibTransform", decomp ? 9051 : 9050, &h1);
+    obj_set(o, "_transform", tr);
+    Obj *h2 = NULL;
+    Value fl = mods_make_helper("zlibFlush", decomp ? 9053 : 9052, &h2);
+    obj_set(o, "_flush", fl);
+    mods_sync_props(vm, selfv, st);
+    return selfv;
+}
+static int zlib_obj_bool(VM *vm, Obj *o, const char *key) {
+    Value v = get_property(vm, v_obj(o), key);
+    if (vm_stopped(vm)) return 0;
+    return value_to_bool(v);
+}
+static double zlib_obj_num(VM *vm, Obj *o, const char *key) {
+    Value v = get_property(vm, v_obj(o), key);
+    if (vm_stopped(vm) || v.t != V_NUM) return 0;
+    return v.u.n;
+}
+static Value zlib_stream_step(VM *vm, Value thisv, int argc, Value *argv, int decomp, int flush) {
+    if (thisv.t != V_OBJ || !thisv.u.o) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
+    Obj *o = thisv.u.o;
+    Obj *st = mods_state(vm, thisv);
+    Value cb = flush ? (argc > 0 ? argv[0] : v_undef()) : (argc > 2 ? argv[2] : v_undef());
+    Value fv = get_property(vm, thisv, "\001_z_fmt");
+    const char *fmt = (fv.t == V_STR && fv.u.s) ? fv.u.s : "gzip";
+    if (flush) {
+        if (decomp) {
+            if (!zlib_obj_bool(vm, o, "\001_z_done")) {
+                Value bv = get_property(vm, thisv, "\001_z_buf");
+                Obj *arr = (bv.t == V_OBJ && bv.u.o && bv.u.o->type == OBJ_ARRAY) ? bv.u.o : NULL;
+                size_t len = arr ? (size_t)arr->len : 0;
+                unsigned char *in = (unsigned char *)malloc(len + 1);
+                if (!in) { vm_throw_named(vm, "RangeError", "Out of memory"); return v_undef(); }
+                for (size_t i = 0; i < len; i++) in[i] = (unsigned char)((unsigned)value_to_number(arr->items[i]) & 0xffu);
+                in[len] = 0;
+                const char *dfmt = strcmp(fmt, "auto") ? fmt : zlib_detect_fmt(in, len);
+                Buf out; int need = 0; const char *err = NULL;
+                int ok = zlib_do_decompress(dfmt, in, len, &out, &need, &err);
+                free(in);
+                if (!ok) {
+                    Value e = zlib_error_value(vm, need ? "Z_BUF_ERROR" : "Z_DATA_ERROR", need ? "unexpected end of file" : (err ? err : "Invalid compressed data"));
+                    if (value_is_callable_value(cb)) call_value(vm, cb, v_undef(), 1, &e);
+                    return v_undef();
+                }
+                obj_set(o, "\001_z_done", v_bool(1));
+                if (arr) arr->len = 0;
+                if (out.len > 0 && st) {
+                    Value ob = zlib_buffer_from(vm, (const unsigned char *)out.data, out.len);
+                    mods_push_value(vm, thisv, st, ob);
+                }
+                free(out.data);
+            }
+            if (vm_stopped(vm)) return v_undef();
+            if (value_is_callable_value(cb)) call_value(vm, cb, v_undef(), 0, NULL);
+            return v_undef();
+        }
+        Buf out; buf_init(&out);
+        if (!zlib_obj_bool(vm, o, "\001_z_started")) {
+            cs_emit_comp_header(&out, fmt);
+            obj_set(o, "\001_z_started", v_bool(1));
+        }
+        unsigned bb = (unsigned)zlib_obj_num(vm, o, "\001_z_bitbuf");
+        int bc = (int)zlib_obj_num(vm, o, "\001_z_bitcnt");
+        unsigned nb = 0; int nc = 0;
+        cs_emit_stored_bits(&out, NULL, 0, 1, bb, bc, &nb, &nc);
+        obj_set(o, "\001_z_bitbuf", v_num((double)nb));
+        obj_set(o, "\001_z_bitcnt", v_num((double)nc));
+        uint32_t crc = (uint32_t)zlib_obj_num(vm, o, "\001_z_crc");
+        uint32_t adler = (uint32_t)zlib_obj_num(vm, o, "\001_z_adler");
+        uint32_t total = (uint32_t)zlib_obj_num(vm, o, "\001_z_total");
+        cs_emit_comp_trailer(&out, fmt, crc, adler, total);
+        obj_set(o, "\001_z_done", v_bool(1));
+        if (out.len > 0 && st) {
+            Value ob = zlib_buffer_from(vm, (const unsigned char *)out.data, out.len);
+            mods_push_value(vm, thisv, st, ob);
+        }
+        free(out.data);
+        if (vm_stopped(vm)) return v_undef();
+        if (value_is_callable_value(cb)) call_value(vm, cb, v_undef(), 0, NULL);
+        return v_undef();
+    }
+    Value chunk = argc > 0 ? argv[0] : v_undef();
+    unsigned char *in = NULL; size_t n = 0;
+    if (!zlib_input_bytes(vm, chunk, &in, &n)) return v_undef();
+    if (decomp) {
+        if (zlib_obj_bool(vm, o, "\001_z_done")) {
+            if (n > 0) {
+                free(in);
+                Value e = zlib_error_value(vm, "Z_DATA_ERROR", "Unexpected trailing compressed data");
+                if (value_is_callable_value(cb)) call_value(vm, cb, v_undef(), 1, &e);
+                return v_undef();
+            }
+            free(in);
+            if (value_is_callable_value(cb)) call_value(vm, cb, v_undef(), 0, NULL);
+            return v_undef();
+        }
+        Value bv = get_property(vm, thisv, "\001_z_buf");
+        Obj *arr = (bv.t == V_OBJ && bv.u.o && bv.u.o->type == OBJ_ARRAY) ? bv.u.o : NULL;
+        if (!arr) { arr = obj_new(OBJ_ARRAY); obj_set(o, "\001_z_buf", v_obj(arr)); }
+        for (size_t i = 0; i < n; i++) array_push_raw(arr, v_num((double)in[i]));
+        free(in);
+        size_t len = (size_t)arr->len;
+        if (len == 0) { if (value_is_callable_value(cb)) call_value(vm, cb, v_undef(), 0, NULL); return v_undef(); }
+        if (!strcmp(fmt, "auto") && len < 2) { if (value_is_callable_value(cb)) call_value(vm, cb, v_undef(), 0, NULL); return v_undef(); }
+        unsigned char *buf = (unsigned char *)malloc(len + 1);
+        if (!buf) { vm_throw_named(vm, "RangeError", "Out of memory"); return v_undef(); }
+        for (size_t i = 0; i < len; i++) buf[i] = (unsigned char)((unsigned)value_to_number(arr->items[i]) & 0xffu);
+        buf[len] = 0;
+        const char *dfmt = strcmp(fmt, "auto") ? fmt : zlib_detect_fmt(buf, len);
+        Buf out; int need = 0; const char *err = NULL;
+        int ok = zlib_do_decompress(dfmt, buf, len, &out, &need, &err);
+        free(buf);
+        if (ok) {
+            obj_set(o, "\001_z_done", v_bool(1));
+            arr->len = 0;
+            if (out.len > 0) {
+                Value ob = zlib_buffer_from(vm, (const unsigned char *)out.data, out.len);
+                free(out.data);
+                if (value_is_callable_value(cb)) { Value a[2]; a[0] = v_null(); a[1] = ob; call_value(vm, cb, v_undef(), 2, a); }
+            } else {
+                free(out.data);
+                if (value_is_callable_value(cb)) call_value(vm, cb, v_undef(), 0, NULL);
+            }
+            return v_undef();
+        }
+        free(out.data);
+        if (need) {
+            if (value_is_callable_value(cb)) call_value(vm, cb, v_undef(), 0, NULL);
+            return v_undef();
+        }
+        Value e = zlib_error_value(vm, "Z_DATA_ERROR", err ? err : "Invalid compressed data");
+        if (value_is_callable_value(cb)) call_value(vm, cb, v_undef(), 1, &e);
+        return v_undef();
+    }
+    Buf out; buf_init(&out);
+    if (!zlib_obj_bool(vm, o, "\001_z_started")) {
+        cs_emit_comp_header(&out, fmt);
+        obj_set(o, "\001_z_started", v_bool(1));
+    }
+    if (n > 0) {
+        uint32_t crc = (uint32_t)zlib_obj_num(vm, o, "\001_z_crc");
+        uint32_t adler = (uint32_t)zlib_obj_num(vm, o, "\001_z_adler");
+        uint32_t total = (uint32_t)zlib_obj_num(vm, o, "\001_z_total");
+        crc = cs_crc32_update(crc, in, n);
+        adler = cs_adler32_update(adler, in, n);
+        total = (uint32_t)(total + (uint32_t)n);
+        obj_set(o, "\001_z_crc", v_num((double)crc));
+        obj_set(o, "\001_z_adler", v_num((double)adler));
+        obj_set(o, "\001_z_total", v_num((double)total));
+        unsigned bb = (unsigned)zlib_obj_num(vm, o, "\001_z_bitbuf");
+        int bc = (int)zlib_obj_num(vm, o, "\001_z_bitcnt");
+        unsigned nb = 0; int nc = 0;
+        if (!cs_emit_compressed(&out, in, n, bb, bc, &nb, &nc)) {
+            free(in); free(out.data);
+            Value e = zlib_error_value(vm, "Z_MEM_ERROR", "Out of memory");
+            if (value_is_callable_value(cb)) call_value(vm, cb, v_undef(), 1, &e);
+            return v_undef();
+        }
+        obj_set(o, "\001_z_bitbuf", v_num((double)nb));
+        obj_set(o, "\001_z_bitcnt", v_num((double)nc));
+    }
+    free(in);
+    if (out.len > 0) {
+        Value ob = zlib_buffer_from(vm, (const unsigned char *)out.data, out.len);
+        free(out.data);
+        if (value_is_callable_value(cb)) { Value a[2]; a[0] = v_null(); a[1] = ob; call_value(vm, cb, v_undef(), 2, a); }
+    } else {
+        free(out.data);
+        if (value_is_callable_value(cb)) call_value(vm, cb, v_undef(), 0, NULL);
+    }
+    return v_undef();
+}
+static Value zlib_crc32_native(VM *vm, int argc, Value *argv) {
+    if (argc < 1) { vm_throw_type(vm, "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer"); return v_undef(); }
+    unsigned char *in = NULL; size_t n = 0;
+    if (!zlib_input_bytes(vm, argv[0], &in, &n)) return v_undef();
+    uint32_t seed = 0;
+    if (argc > 1 && argv[1].t != V_UNDEF) {
+        if (argv[1].t != V_NUM) { free(in); vm_throw_type(vm, "The \"value\" argument must be of type number"); return v_undef(); }
+        seed = (uint32_t)(long long)argv[1].u.n;
+    }
+    uint32_t res = cs_crc32_update(seed ^ 0xffffffffu, in, n) ^ 0xffffffffu;
+    free(in);
+    return v_num((double)res);
+}
+static Obj *modn_make_zlib(VM *vm) {
+    Obj *m = obj_new(OBJ_OBJECT);
+    if (vm->object_proto) m->proto = vm->object_proto;
+    const char *syncs[] = {"gzipSync","gunzipSync","deflateSync","inflateSync","deflateRawSync","inflateRawSync","unzipSync",NULL};
+    const char *asyncs[] = {"gzip","gunzip","deflate","inflate","deflateRaw","inflateRaw","unzip",NULL};
+    const char *creates[] = {"createGzip","createGunzip","createDeflate","createInflate","createDeflateRaw","createInflateRaw","createUnzip",NULL};
+    for (int i = 0; syncs[i]; i++) modn_def(m, syncs[i], 9000);
+    for (int i = 0; asyncs[i]; i++) modn_def(m, asyncs[i], 9001);
+    for (int i = 0; creates[i]; i++) modn_def(m, creates[i], 9002);
+    modn_def(m, "crc32", 9003);
+    Obj *c = obj_new(OBJ_OBJECT);
+    static const struct { const char *n; double v; } kvs[] = {
+        {"Z_NO_FLUSH",0},{"Z_PARTIAL_FLUSH",1},{"Z_SYNC_FLUSH",2},{"Z_FULL_FLUSH",3},{"Z_FINISH",4},{"Z_BLOCK",5},
+        {"Z_OK",0},{"Z_STREAM_END",1},{"Z_NEED_DICT",2},{"Z_ERRNO",-1},{"Z_STREAM_ERROR",-2},{"Z_DATA_ERROR",-3},
+        {"Z_MEM_ERROR",-4},{"Z_BUF_ERROR",-5},{"Z_VERSION_ERROR",-6},{"Z_NO_COMPRESSION",0},{"Z_BEST_SPEED",1},
+        {"Z_BEST_COMPRESSION",9},{"Z_DEFAULT_COMPRESSION",-1},{"Z_FILTERED",1},{"Z_HUFFMAN_ONLY",2},{"Z_RLE",3},
+        {"Z_FIXED",4},{"Z_DEFAULT_STRATEGY",0},{"ZLIB_VERNUM",5120},{"DEFLATE",1},{"INFLATE",2},{"GZIP",3},
+        {"GUNZIP",4},{"DEFLATERAW",5},{"INFLATERAW",6},{"UNZIP",7},{"BROTLI_DECODE",8},{"BROTLI_ENCODE",9},
+        {"ZSTD_COMPRESS",10},{"ZSTD_DECOMPRESS",11},{"Z_MIN_WINDOWBITS",8},{"Z_MAX_WINDOWBITS",15},
+        {"Z_DEFAULT_WINDOWBITS",15},{"Z_MIN_CHUNK",64},{"Z_DEFAULT_CHUNK",16384},{"Z_MIN_MEMLEVEL",1},
+        {"Z_MAX_MEMLEVEL",9},{"Z_DEFAULT_MEMLEVEL",8},{"Z_MIN_LEVEL",-1},{"Z_MAX_LEVEL",9},{"Z_DEFAULT_LEVEL",-1},
+        {NULL,0}
+    };
+    for (int i = 0; kvs[i].n; i++) { obj_set(c, kvs[i].n, v_num(kvs[i].v)); obj_set(m, kvs[i].n, v_num(kvs[i].v)); }
+    obj_set(m, "constants", v_obj(c));
+    obj_set(m, "codes", v_obj(c));
+    return m;
+}
+static Value zlib_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn) {
+    if (mode >= 9100 && mode < 9101) {
+        Value cb = mods_ctx_get(vm, fn, "\001cb");
+        Value err = mods_ctx_get(vm, fn, "\001err");
+        Value res = mods_ctx_get(vm, fn, "\001result");
+        Value a[2]; a[0] = err; a[1] = res;
+        mods_call_cb(vm, cb, 2, a);
+        return v_undef();
+    }
+    if (mode >= 9050 && mode < 9060) {
+        int decomp = (mode >= 9051 && mode < 9052) || (mode >= 9053 && mode < 9054);
+        int flush = (mode >= 9052 && mode < 9054);
+        return zlib_stream_step(vm, thisv, argc, argv, decomp, flush);
+    }
+    if (mode >= 9000 && mode < 9001) return zlib_sync_native(vm, argc, argv, name);
+    if (mode >= 9001 && mode < 9002) return zlib_async_native(vm, argc, argv, name);
+    if (mode >= 9002 && mode < 9003) return zlib_create_stream(vm, argc, argv, name);
+    if (mode >= 9003 && mode < 9004) return zlib_crc32_native(vm, argc, argv);
+    return v_undef();
+}
 static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     const char *name = mod_node_builtin_name(spec);
     if (!name) return v_undef();
@@ -4845,6 +5288,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
         }
         if (exp) { obj_set(map, name, v_obj(exp)); return v_obj(exp); }
     }
+    else if (!strcmp(name, "zlib")) exp = modn_make_zlib(vm);
     else if (!strcmp(name, "url")) {
         exp = obj_new(OBJ_OBJECT);
         exp->proto = vm->object_proto;
@@ -4985,6 +5429,8 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         else if (!strcmp(name, "isOther")) want = 0;
         return v_bool(k == want);
     }
+    /* zlib */
+    if (mode >= 9000 && mode < 9200) return zlib_native(vm, thisv, argc, argv, mode, name, fn);
     /* stream */
     if (mode >= 4100 && mode < 4400) return mods_native(vm, thisv, argc, argv, mode, name);
     /* buffer */
