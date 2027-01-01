@@ -4800,7 +4800,7 @@
 
 ## w271: Node http2 模块（兼容层）
 
-- 新增 `src/node_http2.inc.c`（1249 行，native mode 14900–14999）：
+- 新增 `src/node_http2.inc.c`（1250 行，native mode 14900–14999）：
   - `http2` 按 Node 导出键序实现 `connect`、`constants`（240 项，完整 Node v22 常量表）、`createServer`、`createSecureServer`、`getDefaultSettings`、`getPackedSettings`、`getUnpackedSettings`、`performServerHandshake`、`sensitiveHeaders`（独立 Symbol("sensitiveHeaders")）、`Http2ServerRequest`、`Http2ServerResponse`。
   - 设置：`getDefaultSettings` 8 个默认项键序/值对齐 Node；`getPackedSettings` 按 0x01–0x08 设置 id 生成 6 字节大端项（空对象返回空 Buffer）；`getUnpackedSettings` 解码并还原 maxHeaderSize/maxHeaderListSize 等字段。
   - `Http2Server`：包装真实 `http.createServer()`，自有字段按 Node 顺序（_events…timeout/listening），原型链分两层：`Http2Server.prototype`（constructor,setTimeout,updateSettings）继承服务端基础原型（constructor,_listen2,listen,listening,address,getConnections,close,_emitCloseIfDrained,_setupWorker,ref,unref）再继承 EventEmitter；listen/close/address/getConnections/ref/unref 代理到真实 http server；底层 request 到达时构造 Http2Stream 与 Http2ServerRequest/Response，先发 `stream(stream,headers)` 再发 `request(req,res)`，支持 `stream.respond`、服务端 `request` 回调内 res.statusCode/setHeader/writeHead/end。
