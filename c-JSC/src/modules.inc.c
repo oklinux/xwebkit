@@ -2205,6 +2205,9 @@ static Value ncok_make_sign_ctor(VM *vm, int verify);
 static Value nx509_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value nx509_make_ctor(VM *vm);
 static Value ncleg_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static void mutil_augment_util(VM *vm, Obj *u);
+static void mutil_augment_events(VM *vm, Obj *ev);
+static Value mutil_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value ncleg_make_cert_ctor(VM *vm);
 static Value ncleg_make_hash_ctor(VM *vm, int hmac);
 static Value ncleg_make_cipher_ctor(VM *vm, int enc);
@@ -2503,6 +2506,7 @@ static Obj *modn_make_events(VM *vm) {
     obj_set(fn, "defaultMaxListeners", v_num(10));
     obj_set(fn, "captureRejections", v_bool(0));
     obj_set(fn, "errorMonitor", v_obj(obj_new(OBJ_SYMBOL)));
+    mutil_augment_events(vm, fn);
     return fn;
 }
 /* util */
@@ -2652,6 +2656,7 @@ static Obj *modn_make_util(VM *vm) {
     if (te.t != V_UNDEF) obj_set(u, "TextEncoder", te);
     Value td = env_get_checked(vm->global, "TextDecoder", 0);
     if (td.t != V_UNDEF) obj_set(u, "TextDecoder", td);
+    mutil_augment_util(vm, u);
     return u;
 }
 /* assert */
@@ -6413,6 +6418,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     }
     /* extra Node modules (timers/readline/punycode/diagnostics_channel/perf_hooks) */
     if (mode >= 13900 && mode < 13950) return nx509_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 14000 && mode < 14100) return mutil_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13950 && mode < 14000) return ncleg_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13800 && mode < 13900) return ncok_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13700 && mode < 13800) return ncea_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7340,3 +7346,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_crypto_keyext.inc.c"
 #include "node_crypto_x509.inc.c"
 #include "node_crypto_legacy.inc.c"
+#include "node_util_extra.inc.c"
