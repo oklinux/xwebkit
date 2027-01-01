@@ -828,7 +828,7 @@ static Value ncok_to_crypto_key(VM *vm, Value thisv, int argc, Value *argv) {
         Value uv;
         if (!ncok_parse_usage_arg(vm, usagesv, use, priv ? 0 : 1, &uv, kind == 1 ? "ECDSA" : "ECDH")) return v_undef();
         int bytes = ec_specs[cid].bytes;
-        unsigned char x[64], y[64], d[64];
+        unsigned char x[128], y[128], d[128];
         if (!ncok_get_fixed(thisv.u.o, "__ec_x", x, (size_t)bytes) || !ncok_get_fixed(thisv.u.o, "__ec_y", y, (size_t)bytes)) {
             modn_throw_code(vm, "Error", "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE", "Invalid EC key");
             return v_undef();

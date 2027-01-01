@@ -1048,7 +1048,7 @@ static Value nx509_to_legacy(VM *vm, Value thisv) {
             int cid = (cv.t == V_STR && cv.u.s) ? ec_curve_id(cv.u.s) : -1;
             if (cid >= 0 && cid < 3) {
                 int bytes = ec_specs[cid].bytes;
-                unsigned char x[64], y[64], pt[1 + 128];
+                unsigned char x[128], y[128], pt[1 + 256];
                 if (ncok_get_fixed(pubv.u.o, "__ec_x", x, (size_t)bytes)
                     && ncok_get_fixed(pubv.u.o, "__ec_y", y, (size_t)bytes)) {
                     pt[0] = 0x04; memcpy(pt + 1, x, (size_t)bytes); memcpy(pt + 1 + bytes, y, (size_t)bytes);

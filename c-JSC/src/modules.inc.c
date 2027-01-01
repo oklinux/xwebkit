@@ -2204,6 +2204,11 @@ static Value ncok_native(VM *vm, Value thisv, int argc, Value *argv, double mode
 static Value ncok_make_sign_ctor(VM *vm, int verify);
 static Value nx509_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value nx509_make_ctor(VM *vm);
+static Value ncleg_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value ncleg_make_cert_ctor(VM *vm);
+static Value ncleg_make_hash_ctor(VM *vm, int hmac);
+static Value ncleg_make_cipher_ctor(VM *vm, int enc);
+static void ncleg_attach_cipher_proto(VM *vm, Obj *o, int enc);
 static Value ncea_dh_make_ctor(VM *vm);
 static Value ncea_dhg_make_ctor(VM *vm);
 static Obj *modmore_make_v8(VM *vm);
@@ -6160,6 +6165,18 @@ static Obj *modn_make_crypto(VM *vm) {
         obj_set(m, "constants", v_obj(cc));
     }
     obj_set(m, "X509Certificate", nx509_make_ctor(vm));
+    obj_set(m, "Certificate", ncleg_make_cert_ctor(vm));
+    modn_def(m, "diffieHellman", 13960);
+    modn_def(m, "generateKeySync", 13961);
+    modn_def(m, "generateKey", 13962);
+    modn_def(m, "secureHeapUsed", 13963);
+    modn_def(m, "setEngine", 13964);
+    obj_set(m, "Cipher", v_undef());
+    obj_set(m, "Decipher", v_undef());
+    obj_set(m, "Hash", ncleg_make_hash_ctor(vm, 0));
+    obj_set(m, "Hmac", ncleg_make_hash_ctor(vm, 1));
+    obj_set(m, "Cipheriv", ncleg_make_cipher_ctor(vm, 1));
+    obj_set(m, "Decipheriv", ncleg_make_cipher_ctor(vm, 0));
     return m;
 }
 static Value mod_node_builtin_exports(VM *vm, const char *spec) {
@@ -6396,6 +6413,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     }
     /* extra Node modules (timers/readline/punycode/diagnostics_channel/perf_hooks) */
     if (mode >= 13900 && mode < 13950) return nx509_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 13950 && mode < 14000) return ncleg_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13800 && mode < 13900) return ncok_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13700 && mode < 13800) return ncea_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13500 && mode < 13700) return modfs_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7321,3 +7339,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_crypto_keys.inc.c"
 #include "node_crypto_keyext.inc.c"
 #include "node_crypto_x509.inc.c"
+#include "node_crypto_legacy.inc.c"

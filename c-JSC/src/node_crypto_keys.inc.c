@@ -150,7 +150,7 @@ static Value ncok_public_from_priv(VM *vm, Obj *priv) {
         int cid = (cv.t == V_STR && cv.u.s) ? ec_curve_id(cv.u.s) : -1;
         if (cid < 0) return v_undef();
         int bytes = ec_specs[cid].bytes;
-        unsigned char x[64], y[64];
+        unsigned char x[128], y[128];
         if (!ncok_get_fixed(priv, "__ec_x", x, (size_t)bytes) || !ncok_get_fixed(priv, "__ec_y", y, (size_t)bytes)) return v_undef();
         return v_obj(ncok_new_ec(vm, 0, cid, NULL, x, y));
     }
@@ -305,7 +305,7 @@ static Obj *ncok_parse_pkcs1_priv(VM *vm, const unsigned char *v, size_t l) {
     return ncok_new_rsa(vm, 1, &N, &E, &D, &P, &Q, &DP, &DQ, &QI);
 }
 static Obj *ncok_parse_ec_priv_sec1(VM *vm, const unsigned char *v, size_t l, int cid_hint) {
-    unsigned char d[64], x[64], y[64]; int cid = cid_hint;
+    unsigned char d[128], x[128], y[128]; int cid = cid_hint;
     if (!ncok_sec1_body(v, l, cid_hint, d, &cid, x, y)) return NULL;
     return ncok_new_ec(vm, 1, cid, d, x, y);
 }
@@ -408,7 +408,7 @@ static Obj *ncok_parse_pub_der(VM *vm, const unsigned char *der, size_t n) {
         if (kn != (size_t)(1 + 2 * c.bytes) || kb[0] != 0x04) return NULL;
         RBig xm, ym; if (!ec_parse_point_m(&c, kb, kn, &xm, &ym)) return NULL;
         RBig xx, yy; ec_from_mont(&c, &xm, &xx); ec_from_mont(&c, &ym, &yy);
-        unsigned char x[64], y[64]; rb_to_bytes(&xx, x, (size_t)c.bytes); rb_to_bytes(&yy, y, (size_t)c.bytes);
+        unsigned char x[128], y[128]; rb_to_bytes(&xx, x, (size_t)c.bytes); rb_to_bytes(&yy, y, (size_t)c.bytes);
         return ncok_new_ec(vm, 0, cid, NULL, x, y);
     }
     if (ncok_oid_eq(o, ol, ncok_oid_ed25519, sizeof(ncok_oid_ed25519))) {
@@ -482,7 +482,7 @@ static Obj *ncok_import_jwk(VM *vm, Obj *jwk, int want_priv) {
         if (crv) { if (!strcmp(crv, "P-256")) cid = 0; else if (!strcmp(crv, "P-384")) cid = 1; else if (!strcmp(crv, "P-521")) cid = 2; }
         if (cid >= 0) {
             int bytes = ec_specs[cid].bytes;
-            unsigned char x[64], y[64], d[64];
+            unsigned char x[128], y[128], d[128];
             Value vx = get_property(vm, v_obj(jwk), "x"), vy = get_property(vm, v_obj(jwk), "y"), vd = get_property(vm, v_obj(jwk), "d");
             size_t xn = 0, yn = 0, dn = 0;
             unsigned char *xb = (vx.t == V_STR) ? rsa_b64url_dec(vx.u.s, &xn) : NULL;
@@ -524,7 +524,7 @@ static Value ncok_from_cryptokey(VM *vm, Value cv) {
     int kind = -1, cid = -1, is_priv = 0;
     if (ec_key_info(vm, cv, &kind, &cid, &is_priv)) {
         int bytes = ec_specs[cid].bytes;
-        unsigned char x[64], y[64], d[64];
+        unsigned char x[128], y[128], d[128];
         if (!ncok_get_fixed(k, "__ec_x", x, (size_t)bytes) || !ncok_get_fixed(k, "__ec_y", y, (size_t)bytes)) return v_undef();
         if (is_priv) { if (!ncok_get_fixed(k, "__ec_d", d, (size_t)bytes)) return v_undef(); return v_obj(ncok_new_ec(vm, 1, cid, d, x, y)); }
         return v_obj(ncok_new_ec(vm, 0, cid, NULL, x, y));
@@ -847,7 +847,7 @@ static int ncok_build_der(VM *vm, Obj *key, const char *type, const char *kind, 
         int cid = (cv.t == V_STR && cv.u.s) ? ec_curve_id(cv.u.s) : -1;
         if (cid < 0) { *err = "Invalid EC key"; return 0; }
         int bytes = ec_specs[cid].bytes;
-        unsigned char x[64], y[64], d[64];
+        unsigned char x[128], y[128], d[128];
         if (!ncok_get_fixed(key, "__ec_x", x, (size_t)bytes) || !ncok_get_fixed(key, "__ec_y", y, (size_t)bytes)) { *err = "Invalid EC key"; return 0; }
         if (is_priv && !ncok_get_fixed(key, "__ec_d", d, (size_t)bytes)) { *err = "Invalid EC key"; return 0; }
         const unsigned char *coid = ncok_curve_oid_tlv(cid);
@@ -1032,13 +1032,13 @@ static int ncok_digest_id(const char *s) {
     return -1;
 }
 static int ncok_ec_priv_scalar(VM *vm, EcCtx *c, Obj *key, RBig *d) {
-    (void)vm; unsigned char db[64];
+    (void)vm; unsigned char db[128];
     if (!ncok_get_fixed(key, "__ec_d", db, (size_t)c->bytes)) return 0;
     rb_from_bytes(d, db, (size_t)c->bytes);
     return d->n > 0 && rb_cmp(d, &c->n) < 0;
 }
 static int ncok_ec_pub_point(VM *vm, EcCtx *c, Obj *key, EcPoint *Q) {
-    (void)vm; unsigned char x[64], y[64];
+    (void)vm; unsigned char x[128], y[128];
     if (!ncok_get_fixed(key, "__ec_x", x, (size_t)c->bytes) || !ncok_get_fixed(key, "__ec_y", y, (size_t)c->bytes)) return 0;
     RBig XM, YM; ec_to_mont(c, &(RBig){0}, &XM);
     RBig xr, yr; rb_from_bytes(&xr, x, (size_t)c->bytes); rb_from_bytes(&yr, y, (size_t)c->bytes);
@@ -1675,7 +1675,7 @@ static int ncok_generate_pair_values(VM *vm, const char *type, Value optv, Value
         EcCtx c; ec_ctx_init(&c, cid);
         RBig d, x, y; EcPoint G, Q; ec_rand_scalar(&c, &d); ec_gpoint(&c, &G); ec_pmul(&c, &G, &d, &Q);
         if (!ec_point_affine(&c, &Q, &x, &y)) { modn_throw_code(vm, "Error", "ERR_CRYPTO_KEY_GENERATION_FAILED", "EC key generation failed"); return 0; }
-        int bytes = c.bytes; unsigned char db[64], xb[64], yb[64];
+        int bytes = c.bytes; unsigned char db[128], xb[128], yb[128];
         rb_to_bytes(&d, db, (size_t)bytes); rb_to_bytes(&x, xb, (size_t)bytes); rb_to_bytes(&y, yb, (size_t)bytes);
         priv = ncok_new_ec(vm, 1, cid, db, xb, yb);
         pub = ncok_new_ec(vm, 0, cid, NULL, xb, yb);

@@ -499,6 +499,7 @@ static Value cm_cipher_create(VM *vm, int argc, Value *argv, int enc) {
     int id = cm_cipher_register(st);
     Obj *o = obj_new(OBJ_OBJECT);
     o->proto = cm_cipher_proto_obj(vm);
+    ncleg_attach_cipher_proto(vm, o, enc);
     obj_set(o, "\001_cmcid", v_num(id));
     obj_set(o, "\001_cmcipher_mode", v_str(canon));
     return v_obj(o);
