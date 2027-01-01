@@ -1,0 +1,20 @@
+function check(label,obj,names){ if(!obj){console.log("NOOBJ "+label);return;} const miss=[]; for(const n of names){let v;try{v=obj[n];}catch(e){v=undefined;} if(v===undefined)miss.push(n);} if(miss.length)console.log("MISS "+label+": "+miss.join(",")); }
+let t=document.createElement("table"); check("table",t,["rows","tBodies","tHead","tFoot","caption","createTHead","deleteTHead","createTFoot","deleteTFoot","createTBody","createCaption","deleteCaption","insertRow","deleteRow"]);
+let tr=document.createElement("tr"); check("tr",tr,["cells","rowIndex","sectionRowIndex","insertCell","deleteCell"]);
+let tb=document.createElement("tbody"); check("tbody",tb,["rows","insertRow","deleteRow"]);
+let dl=document.createElement("datalist"); check("datalist",dl,["options"]);
+let ol=document.createElement("ol"); check("ol",ol,["start","type","reversed","compact","value"]);
+let li=document.createElement("li"); check("li",li,["value","type"]);
+let me=document.createElement("meter"); check("meter",me,["value","min","max","low","high","optimum","labels"]);
+let pr=document.createElement("progress"); check("progress",pr,["value","max","position","labels"]);
+let det=document.createElement("details"); check("details",det,["open","name","open","toggle","onToggle"]);
+let dlg=document.createElement("dialog"); check("dialog",dlg,["open","returnValue","show","showModal","close","onclose","oncancel"]);
+let tpl=document.createElement("template"); check("template",tpl,["content"]);
+let slot=document.createElement("slot"); check("slot",slot,["name","assign","assignedNodes","assignedElements"]);
+let style=document.createElement("style"); check("style",style,["sheet","disabled","media","type","title"]);
+let script=document.createElement("script"); check("script",script,["src","type","async","defer","noModule","crossOrigin","integrity","referrerPolicy","text","charset"]);
+let link=document.createElement("link"); check("link",link,["rel","media","type","as","crossOrigin","integrity","href","disabled","sheet","relList"]);
+let meta=document.createElement("meta"); check("meta",meta,["name","content","httpEquiv","charset","scheme"]);
+let ifr=document.createElement("iframe"); check("iframe",ifr,["src","srcdoc","name","width","height","contentWindow","contentDocument","sandbox","allow","loading","referrerPolicy"]);
+let br=document.createElement("br"); check("br",br,["clear"]);
+let hr=document.createElement("hr"); check("hr",hr,["color","size","width","align","noShade"]);
