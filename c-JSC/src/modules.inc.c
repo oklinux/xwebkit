@@ -2183,7 +2183,7 @@ static Obj *modn_get_builtin_map(VM *vm) {
 static const char *mod_node_builtin_name(const char *spec) {
     if (!spec) return NULL;
     if (!strncmp(spec, "node:", 5)) spec += 5;
-    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","zlib",NULL};
+    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto",NULL};
     for (int i = 0; names[i]; i++) if (!strcmp(spec, names[i])) return names[i];
     return NULL;
 }
@@ -2242,7 +2242,7 @@ static Obj *modn_make_os(VM *vm) {
 static Obj *modn_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     Obj *names = obj_new(OBJ_ARRAY);
-    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","zlib",NULL};
+    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto",NULL};
     for (int i = 0; bnames[i]; i++) array_push_raw(names, v_str(bnames[i]));
     obj_set(m, "builtinModules", v_obj(names));
     modn_def(m, "isBuiltin", 0);
@@ -5252,6 +5252,788 @@ static Value zlib_native(VM *vm, Value thisv, int argc, Value *argv, double mode
     if (mode >= 9003 && mode < 9004) return zlib_crc32_native(vm, argc, argv);
     return v_undef();
 }
+/* ===================== Node stream/consumers ===================== */
+static Value modn_consumer_error(VM *vm) {
+    Value err = vm->throwing ? vm->thrown : v_str("stream consumer error");
+    if (vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; }
+    return err;
+}
+static Value modn_consumers_end(VM *vm, Obj *fn) {
+    Value pv = mods_ctx_obj(vm, fn, "\001promise");
+    Obj *p = (pv.t == V_OBJ && pv.u.o) ? pv.u.o : NULL;
+    if (!p) return v_undef();
+    int kind = (int)mods_ctx_get(vm, fn, "\001kind").u.n;
+    int encid = (int)mods_ctx_get(vm, fn, "\001encid").u.n;
+    if (encid <= 0) encid = MODB_ENC_UTF8;
+    Buf all; buf_init(&all);
+    Value chunksv = mods_ctx_obj(vm, fn, "\001chunks");
+    if (chunksv.t == V_OBJ && chunksv.u.o && chunksv.u.o->type == OBJ_ARRAY) {
+        Obj *arr = chunksv.u.o;
+        for (int i = 0; i < arr->len; i++) {
+            if (!mods_chunk_to_bytes(vm, arr->items[i], &all)) {
+                free(all.data);
+                Value e = modn_consumer_error(vm);
+                promise_settle(vm, p, 2, e);
+                return v_undef();
+            }
+        }
+    }
+    Value result = v_undef();
+    if (kind == 1) {
+        result = zlib_buffer_from(vm, (const unsigned char *)all.data, all.len);
+    } else if (kind == 2) {
+        Buf dec; buf_init(&dec);
+        modb_dec_bytes((const unsigned char *)(all.data ? all.data : ""), (int)all.len, encid, &dec);
+        char *str = buf_take(&dec);
+        result = v_str(str ? str : "");
+        free(str);
+    } else if (kind == 3) {
+        Buf dec; buf_init(&dec);
+        modb_dec_bytes((const unsigned char *)(all.data ? all.data : ""), (int)all.len, MODB_ENC_UTF8, &dec);
+        char *str = buf_take(&dec);
+        int ok = 0;
+        Value parsed = json_parse_cstr(vm, str ? str : "", &ok);
+        if (!ok) {
+            free(str);
+            int oldt = vm->throwing; Value oldth = vm->thrown;
+            vm->throwing = 0; vm->thrown = v_undef();
+            vm_throw_named(vm, "SyntaxError", "Unexpected token in JSON");
+            Value e = vm->thrown;
+            vm->thrown = oldth; vm->throwing = oldt;
+            free(all.data);
+            promise_settle(vm, p, 2, e);
+            return v_undef();
+        }
+        free(str);
+        result = parsed;
+    } else if (kind == 4) {
+        Value bv = zlib_buffer_from(vm, (const unsigned char *)all.data, all.len);
+        if (bv.t == V_OBJ && bv.u.o && bv.u.o->ta_buffer) result = v_obj(bv.u.o->ta_buffer);
+        else result = bv;
+    } else if (kind == 5) {
+        result = cs_ta_from_buf(vm, (const unsigned char *)(all.data ? all.data : ""), all.len);
+    } else if (kind == 6) {
+        Value bv = zlib_buffer_from(vm, (const unsigned char *)all.data, all.len);
+        result = body_make_blob_ex(vm, bv, NULL);
+    } else {
+        result = zlib_buffer_from(vm, (const unsigned char *)all.data, all.len);
+    }
+    free(all.data);
+    if (vm_stopped(vm)) {
+        if (vm->throwing) {
+            Value e = modn_consumer_error(vm);
+            promise_settle(vm, p, 2, e);
+        }
+        return v_undef();
+    }
+    promise_resolve_value(vm, p, result);
+    return v_undef();
+}
+static Value modn_consumers_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn) {
+    (void)thisv;
+    if (mode >= 9510 && mode < 9513) {
+        if (mode >= 9510 && mode < 9511) {
+            Value chunksv = mods_ctx_obj(vm, fn, "\001chunks");
+            if (chunksv.t == V_OBJ && chunksv.u.o && chunksv.u.o->type == OBJ_ARRAY && argc > 0)
+                array_push_raw(chunksv.u.o, argv[0]);
+            return v_undef();
+        }
+        if (mode >= 9511 && mode < 9512) {
+            return modn_consumers_end(vm, fn);
+        }
+        Value pv = mods_ctx_obj(vm, fn, "\001promise");
+        Value err = argc > 0 ? argv[0] : v_str("stream error");
+        if (pv.t == V_OBJ && pv.u.o) promise_settle(vm, pv.u.o, 2, err);
+        return v_undef();
+    }
+    if (mode >= 9500 && mode < 9501) {
+        if (argc < 1 || argv[0].t != V_OBJ || !argv[0].u.o) {
+            vm_throw_type(vm, "The \"stream\" argument must be an instance of ReadableStream, or an async iterable");
+            return v_undef();
+        }
+        Value sv = argv[0];
+        int kind = 1;
+        if (!strcmp(name, "text")) kind = 2;
+        else if (!strcmp(name, "json")) kind = 3;
+        else if (!strcmp(name, "arrayBuffer")) kind = 4;
+        else if (!strcmp(name, "bytes")) kind = 5;
+        else if (!strcmp(name, "blob")) kind = 6;
+        int encid = MODB_ENC_UTF8;
+        if (argc > 1 && argv[1].t != V_UNDEF && argv[1].t != V_NULL) {
+            char *e = modn_arg(vm, argc, argv, 1);
+            int id = modb_enc_id(e);
+            free(e);
+            if (id) encid = id;
+        }
+        Obj *p = promise_new(vm);
+        Obj *ctx = obj_new(OBJ_OBJECT);
+        obj_set(ctx, "\001promise", v_obj(p));
+        obj_set(ctx, "\001kind", v_num(kind));
+        obj_set(ctx, "\001encid", v_num(encid));
+        Obj *chunks = obj_new(OBJ_ARRAY);
+        obj_set(ctx, "\001chunks", v_obj(chunks));
+        Obj *h1 = NULL; Value datafn = mods_make_helper("consumerData", 9510, &h1);
+        obj_set(h1, "\001chunks", v_obj(chunks));
+        Obj *h2 = NULL; Value endfn = mods_make_helper("consumerEnd", 9511, &h2);
+        obj_set(h2, "\001promise", v_obj(p)); obj_set(h2, "\001kind", v_num(kind));
+        obj_set(h2, "\001encid", v_num(encid)); obj_set(h2, "\001chunks", v_obj(chunks));
+        Obj *h3 = NULL; Value errfn = mods_make_helper("consumerError", 9512, &h3);
+        obj_set(h3, "\001promise", v_obj(p));
+        Value args[2];
+        args[0] = v_str("data"); args[1] = datafn; modn_events_add(vm, sv, 2, args, 0, 0);
+        args[0] = v_str("end"); args[1] = endfn; modn_events_add(vm, sv, 2, args, 0, 0);
+        args[0] = v_str("error"); args[1] = errfn; modn_events_add(vm, sv, 2, args, 0, 0);
+        Value flow = get_property(vm, sv, "resume");
+        if (!vm_stopped(vm) && value_is_callable_value(flow)) call_value(vm, flow, sv, 0, NULL);
+        if (vm->throwing) {
+            Value e = modn_consumer_error(vm);
+            promise_settle(vm, p, 2, e);
+        }
+        return v_obj(p);
+    }
+    return v_undef();
+}
+static Obj *modn_make_stream_consumers(VM *vm) {
+    Obj *m = obj_new(OBJ_OBJECT);
+    if (vm->object_proto) m->proto = vm->object_proto;
+    const char *names[] = {"buffer","text","json","arrayBuffer","bytes","blob",NULL};
+    for (int i = 0; names[i]; i++) modn_def(m, names[i], 9500);
+    return m;
+}
+
+/* ===================== Node string_decoder ===================== */
+static Value sd_write_impl(VM *vm, Value self, int argc, Value *argv, int is_end) {
+    if (self.t != V_OBJ || !self.u.o) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
+    Obj *o = self.u.o;
+    Value encv = get_property(vm, self, "\001_sd_enc");
+    int enc = (encv.t == V_NUM) ? (int)encv.u.n : MODB_ENC_UTF8;
+    Value pendv = get_property(vm, self, "\001_sd_pend");
+    Obj *pend = (pendv.t == V_OBJ && pendv.u.o && pendv.u.o->type == OBJ_ARRAY) ? pendv.u.o : NULL;
+    if (!pend) { pend = obj_new(OBJ_ARRAY); obj_set(o, "\001_sd_pend", v_obj(pend)); }
+    if (argc > 0 && argv[0].t != V_UNDEF && argv[0].t != V_NULL) {
+        unsigned char *p = NULL; int n = 0;
+        if (!modb_get_ta_bytes(vm, argv[0], &p, &n)) {
+            if (vm_stopped(vm)) return v_undef();
+            vm_throw_type(vm, "The \"buf\" argument must be an instance of Buffer, TypedArray, or DataView");
+            return v_undef();
+        }
+        for (int i = 0; i < n; i++) array_push_raw(pend, v_num((double)p[i]));
+        free(p);
+    }
+    size_t len = (size_t)pend->len;
+    if (len == 0) return v_str("");
+    unsigned char *buf = (unsigned char *)malloc(len + 1);
+    if (!buf) { vm_throw_named(vm, "RangeError", "Out of memory"); return v_undef(); }
+    for (size_t i = 0; i < len; i++) buf[i] = (unsigned char)((unsigned)value_to_number(pend->items[i]) & 0xffu);
+    buf[len] = 0;
+    size_t cut = len;
+    if (!is_end) {
+        if (enc == MODB_ENC_UTF8) {
+            size_t i = 0;
+            while (i < len) {
+                unsigned char c = buf[i];
+                size_t need = 1;
+                if (c < 0x80) need = 1;
+                else if ((c & 0xE0) == 0xC0) need = 2;
+                else if ((c & 0xF0) == 0xE0) need = 3;
+                else if ((c & 0xF8) == 0xF0) need = 4;
+                if (i + need > len) { cut = i; break; }
+                i += need;
+            }
+            if (i >= len) cut = len;
+        } else if (enc == MODB_ENC_UTF16LE) {
+            cut = len & ~(size_t)1;
+        } else if (enc == MODB_ENC_B64 || enc == MODB_ENC_B64URL) {
+            cut = len - (len % 3);
+        } else if (enc == MODB_ENC_HEX) {
+            cut = len - (len % 2);
+        }
+    }
+    Buf dec; buf_init(&dec);
+    if (cut > 0) modb_dec_bytes(buf, (int)cut, enc, &dec);
+    char *str = buf_take(&dec);
+    Value out = v_str(str ? str : "");
+    free(str);
+    if (cut > 0) {
+        size_t remain = len - cut;
+        for (size_t i = 0; i < remain; i++) pend->items[i] = pend->items[cut + i];
+        pend->len = (int)remain;
+        if (pend->present) for (size_t i = 0; i < remain; i++) pend->present[i] = 1;
+    }
+    if (is_end) pend->len = 0;
+    free(buf);
+    return out;
+}
+static Value modn_sd_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name) {
+    if (mode >= 9200 && mode < 9210) {
+        Obj *self = NULL;
+        if (thisv.t == V_OBJ && thisv.u.o && vm->native_constructing) self = thisv.u.o;
+        else {
+            self = obj_new(OBJ_OBJECT);
+            Value pv = vm->active_native ? get_property(vm, v_obj(vm->active_native), "prototype") : v_undef();
+            if (pv.t == V_OBJ && pv.u.o) self->proto = pv.u.o;
+        }
+        int enc = MODB_ENC_UTF8;
+        const char *encname = "utf8";
+        if (argc > 0 && argv[0].t != V_UNDEF && argv[0].t != V_NULL) {
+            char *e = modn_arg(vm, argc, argv, 0);
+            int id = modb_enc_id(e);
+            if (!id) {
+                char msg[128]; snprintf(msg, sizeof(msg), "Unknown encoding: %s", e);
+                free(e);
+                vm_throw_type(vm, msg);
+                return v_undef();
+            }
+            enc = id; encname = e;
+            free(e);
+        }
+        obj_set(self, "\001_sd_enc", v_num(enc));
+        obj_set(self, "\001_sd_encname", v_str(encname));
+        obj_set(self, "\001_sd_pend", v_obj(obj_new(OBJ_ARRAY)));
+        obj_set(self, "encoding", v_str(encname));
+        return v_obj(self);
+    }
+    if (mode >= 9210 && mode < 9220) {
+        if (!strcmp(name, "end")) return sd_write_impl(vm, thisv, argc, argv, 1);
+        return sd_write_impl(vm, thisv, argc, argv, 0);
+    }
+    return v_undef();
+}
+static Obj *modn_make_string_decoder(VM *vm) {
+    Obj *fn = modn_new_fn("StringDecoder", 9200).u.o;
+    Obj *proto = obj_new(OBJ_OBJECT);
+    proto->proto = vm->object_proto;
+    obj_set(fn, "prototype", v_obj(proto));
+    obj_set(proto, "constructor", v_obj(fn));
+    Prop *cp = obj_find_prop(proto, "constructor"); if (cp) cp->enumerable = 0;
+    modn_def(proto, "write", 9210);
+    modn_def(proto, "end", 9210);
+    return fn;
+}
+
+/* ===================== Node querystring ===================== */
+static char *qs_escape_cstr(const char *s) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t n = strlen(s ? s : "");
+    char *out = (char *)malloc(n * 3 + 1);
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~' || c == '!' || c == '\'' || c == '(' || c == ')' || c == '*') {
+            out[k++] = (char)c;
+        } else {
+            out[k++] = '%'; out[k++] = hex[c >> 4]; out[k++] = hex[c & 15];
+        }
+    }
+    out[k] = 0;
+    return out;
+}
+static char *qs_unescape_cstr(const char *s, int plus_space) {
+    size_t n = strlen(s ? s : "");
+    char *tmp = (char *)malloc(n + 1);
+    for (size_t i = 0; i < n; i++) tmp[i] = (plus_space && s[i] == '+') ? ' ' : s[i];
+    tmp[n] = 0;
+    char *dec = modn_pct_decode(tmp);
+    free(tmp);
+    return dec ? dec : xstrdup("");
+}
+static char *qs_utf8_cstr(VM *vm, Value v) {
+    Value sv = value_to_string(vm, v);
+    if (vm_stopped(vm)) return xstrdup("");
+    char *cs = value_to_cstring(vm, sv);
+    if (!cs) return xstrdup("");
+    Buf b; buf_init(&b);
+    modb_enc_str(cs, MODB_ENC_UTF8, &b);
+    free(cs);
+    char *r = (char *)malloc(b.len + 1);
+    if (b.len) memcpy(r, b.data, b.len);
+    r[b.len] = 0;
+    free(b.data);
+    return r;
+}
+static void qs_append_pair(VM *vm, Obj *res, const char *key, const char *val) {
+    Value old = get_property(vm, v_obj(res), key);
+    if (old.t == V_UNDEF) {
+        obj_set(res, key, v_str(val));
+    } else if (old.t == V_OBJ && old.u.o && old.u.o->type == OBJ_ARRAY) {
+        array_push_raw(old.u.o, v_str(val));
+    } else {
+        Obj *arr = obj_new(OBJ_ARRAY);
+        array_push_raw(arr, old);
+        array_push_raw(arr, v_str(val));
+        obj_set(res, key, v_obj(arr));
+    }
+}
+static Value qs_parse_native(VM *vm, int argc, Value *argv) {
+    char *str = modn_arg(vm, argc, argv, 0);
+    char *sep = (argc > 1 && argv[1].t != V_UNDEF) ? modn_arg(vm, argc, argv, 1) : xstrdup("&");
+    char *eq = (argc > 2 && argv[2].t != V_UNDEF) ? modn_arg(vm, argc, argv, 2) : xstrdup("=");
+    int maxKeys = 1000;
+    int decode_plus = 1;
+    if (argc > 3 && argv[3].t == V_OBJ && argv[3].u.o) {
+        Value mk = get_property(vm, argv[3], "maxKeys");
+        if (!vm_stopped(vm) && mk.t == V_NUM) maxKeys = (int)mk.u.n;
+        Value dec = get_property(vm, argv[3], "decodeURIComponent");
+        if (!vm_stopped(vm) && dec.t != V_UNDEF) decode_plus = value_to_bool(dec);
+    }
+    if (!sep[0]) { free(sep); sep = xstrdup("&"); }
+    if (!eq[0]) { free(eq); eq = xstrdup("="); }
+    Obj *res = obj_new(OBJ_OBJECT);
+    res->proto = NULL; res->proto_is_null_explicit = 1;
+    const char *p = str;
+    size_t seplen = strlen(sep), eqlen = strlen(eq);
+    int count = 0;
+    while (*p && (maxKeys <= 0 || count < maxKeys)) {
+        const char *next = strstr(p, sep);
+        size_t partlen = next ? (size_t)(next - p) : strlen(p);
+        if (partlen > 0) {
+            char *part = (char *)malloc(partlen + 1);
+            memcpy(part, p, partlen); part[partlen] = 0;
+            char *cut = strstr(part, eq);
+            char *keyraw, *valraw;
+            if (cut) {
+                *cut = 0;
+                keyraw = part; valraw = cut + eqlen;
+            } else { keyraw = part; valraw = ""; }
+            char *key = qs_unescape_cstr(keyraw, decode_plus ? 1 : 0);
+            char *val = qs_unescape_cstr(valraw, decode_plus ? 1 : 0);
+            qs_append_pair(vm, res, key, val);
+            free(key); free(val); free(part);
+            count++;
+        }
+        if (!next) break;
+        p = next + seplen;
+    }
+    free(str); free(sep); free(eq);
+    return v_obj(res);
+}
+static void qs_stringify_one(VM *vm, Buf *out, const char *key, const char *val, const char *sep, const char *eq, int *first) {
+    if (!*first && sep[0]) buf_append_n(out, sep, strlen(sep));
+    *first = 0;
+    char *ek = qs_escape_cstr(key);
+    char *ev = qs_escape_cstr(val);
+    buf_append_n(out, ek, strlen(ek));
+    buf_append_n(out, eq, strlen(eq));
+    buf_append_n(out, ev, strlen(ev));
+    free(ek); free(ev);
+}
+static Value qs_stringify_native(VM *vm, int argc, Value *argv) {
+    if (argc < 1 || argv[0].t == V_NULL || argv[0].t == V_UNDEF) return v_str("");
+    if (argv[0].t != V_OBJ || !argv[0].u.o) { vm_throw_type(vm, "The \"obj\" argument must be of type object"); return v_undef(); }
+    char *sep = (argc > 1 && argv[1].t != V_UNDEF) ? modn_arg(vm, argc, argv, 1) : xstrdup("&");
+    char *eq = (argc > 2 && argv[2].t != V_UNDEF) ? modn_arg(vm, argc, argv, 2) : xstrdup("=");
+    if (!sep[0]) { free(sep); sep = xstrdup("&"); }
+    if (!eq[0]) { free(eq); eq = xstrdup("="); }
+    Obj *keys = obj_new(OBJ_ARRAY);
+    copy_own_keys_collect(vm, argv[0].u.o, keys);
+    Buf out; buf_init(&out);
+    int first = 1;
+    for (int i = 0; i < keys->len && !vm_stopped(vm); i++) {
+        Value kv = keys->items[i];
+        if (kv.t != V_STR || !kv.u.s) continue;
+        if (is_symbol_key(kv.u.s)) continue;
+        Value val = get_property(vm, argv[0], kv.u.s);
+        if (vm_stopped(vm)) break;
+        if (val.t == V_OBJ && val.u.o && val.u.o->type == OBJ_ARRAY) {
+            for (int j = 0; j < val.u.o->len && !vm_stopped(vm); j++) {
+                Value item = val.u.o->items[j];
+                if (item.t == V_OBJ && item.u.o && (item.u.o->type == OBJ_FUNC || item.u.o->type == OBJ_NATIVE || item.u.o->type == OBJ_SYMBOL)) continue;
+                Value sv = (item.t == V_UNDEF || item.t == V_NULL) ? v_str("") : value_to_string(vm, item);
+                if (vm_stopped(vm)) break;
+                char *vs = value_to_cstring(vm, sv);
+                qs_stringify_one(vm, &out, kv.u.s, vs ? vs : "", sep, eq, &first);
+                free(vs);
+            }
+            continue;
+        }
+        if (val.t == V_OBJ && val.u.o && (val.u.o->type == OBJ_FUNC || val.u.o->type == OBJ_NATIVE || val.u.o->type == OBJ_SYMBOL)) continue;
+        Value sv = (val.t == V_NULL || val.t == V_UNDEF) ? v_str("") : value_to_string(vm, val);
+        if (vm_stopped(vm)) break;
+        char *vs = value_to_cstring(vm, sv);
+        qs_stringify_one(vm, &out, kv.u.s, vs ? vs : "", sep, eq, &first);
+        free(vs);
+    }
+    char *str = buf_take(&out);
+    Value res = v_str(str ? str : "");
+    free(str); free(sep); free(eq);
+    return res;
+}
+static Value modn_querystring_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name) {
+    (void)thisv; (void)name;
+    if (mode >= 9300 && mode < 9301) return qs_parse_native(vm, argc, argv);
+    if (mode >= 9301 && mode < 9302) return qs_stringify_native(vm, argc, argv);
+    if (mode >= 9302 && mode < 9303) {
+        char *s = qs_utf8_cstr(vm, argc > 0 ? argv[0] : v_str(""));
+        char *e = qs_escape_cstr(s);
+        Value r = v_str(e); free(s); free(e); return r;
+    }
+    if (mode >= 9303 && mode < 9304) {
+        char *s = qs_utf8_cstr(vm, argc > 0 ? argv[0] : v_str(""));
+        char *d = qs_unescape_cstr(s, 0);
+        Value r = v_str(d); free(s); free(d); return r;
+    }
+    return v_undef();
+}
+static Obj *modn_make_querystring(VM *vm) {
+    Obj *m = obj_new(OBJ_OBJECT);
+    if (vm->object_proto) m->proto = vm->object_proto;
+    modn_def(m, "parse", 9300);
+    modn_def(m, "stringify", 9301);
+    modn_def(m, "escape", 9302);
+    modn_def(m, "unescape", 9303);
+    obj_set(m, "encode", modn_new_fn("escape", 9302));
+    obj_set(m, "decode", modn_new_fn("unescape", 9303));
+    return m;
+}
+/* ===================== Node crypto (hash/hmac/random/UUID/timingSafeEqual) ===================== */
+static void node_md5_digest(const unsigned char *msg, size_t len, unsigned char out[16]) {
+    size_t total = ((len + 8) / 64 + 1) * 64;
+    unsigned char *buf = (unsigned char *)calloc(1, total);
+    if (!buf) { memset(out, 0, 16); return; }
+    if (len) memcpy(buf, msg, len);
+    buf[len] = 0x80;
+    unsigned long long bits = (unsigned long long)len * 8ULL;
+    for (int i = 0; i < 8; i++) buf[total - 8 + i] = (unsigned char)(bits >> (i * 8));
+    static const uint32_t K[64] = {
+        0xd76aa478u,0xe8c7b756u,0x242070dbu,0xc1bdceeeu,0xf57c0fafu,0x4787c62au,0xa8304613u,0xfd469501u,
+        0x698098d8u,0x8b44f7afu,0xffff5bb1u,0x895cd7beu,0x6b901122u,0xfd987193u,0xa679438eu,0x49b40821u,
+        0xf61e2562u,0xc040b340u,0x265e5a51u,0xe9b6c7aau,0xd62f105du,0x02441453u,0xd8a1e681u,0xe7d3fbc8u,
+        0x21e1cde6u,0xc33707d6u,0xf4d50d87u,0x455a14edu,0xa9e3e905u,0xfcefa3f8u,0x676f02d9u,0x8d2a4c8au,
+        0xfffa3942u,0x8771f681u,0x6d9d6122u,0xfde5380cu,0xa4beea44u,0x4bdecfa9u,0xf6bb4b60u,0xbebfbc70u,
+        0x289b7ec6u,0xeaa127fau,0xd4ef3085u,0x04881d05u,0xd9d4d039u,0xe6db99e5u,0x1fa27cf8u,0xc4ac5665u,
+        0xf4292244u,0x432aff97u,0xab9423a7u,0xfc93a039u,0x655b59c3u,0x8f0ccc92u,0xffeff47du,0x85845dd1u,
+        0x6fa87e4fu,0xfe2ce6e0u,0xa3014314u,0x4e0811a1u,0xf7537e82u,0xbd3af235u,0x2ad7d2bbu,0xeb86d391u
+    };
+    static const int S[64] = {7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21};
+    uint32_t h0=0x67452301u,h1=0xefcdab89u,h2=0x98badcfeu,h3=0x10325476u;
+    for (size_t off=0; off<total; off+=64) {
+        uint32_t w[16];
+        for (int i=0;i<16;i++) w[i]=(uint32_t)buf[off+i*4]|((uint32_t)buf[off+i*4+1]<<8)|((uint32_t)buf[off+i*4+2]<<16)|((uint32_t)buf[off+i*4+3]<<24);
+        uint32_t a=h0,b=h1,c=h2,d=h3;
+        for (int i=0;i<64;i++) {
+            uint32_t f; int g;
+            if (i<16) { f=(b&c)|((~b)&d); g=i; }
+            else if (i<32) { f=(d&b)|((~d)&c); g=(5*i+1)&15; }
+            else if (i<48) { f=b^c^d; g=(3*i+5)&15; }
+            else { f=c^(b|(~d)); g=(7*i)&15; }
+            uint32_t tmp=d; d=c; c=b; b=b+((a+f+K[i]+w[g])<<S[i]|(a+f+K[i]+w[g])>>(32-S[i])); a=tmp;
+        }
+        h0+=a; h1+=b; h2+=c; h3+=d;
+    }
+    free(buf);
+    uint32_t hs[4]={h0,h1,h2,h3};
+    for (int i=0;i<4;i++) for (int j=0;j<4;j++) out[i*4+j]=(unsigned char)(hs[i]>>(j*8));
+}
+static int node_hash_alg_id(const char *name) {
+    if (!name) return -1;
+    char norm[32]; size_t k=0;
+    for (const char *p=name; *p && k+1<sizeof(norm); p++) {
+        char c=(char)tolower((unsigned char)*p);
+        if (c=='-' || c=='_') continue;
+        norm[k++]=c;
+    }
+    norm[k]=0;
+    if (!strcmp(norm,"sha1")) return 0;
+    if (!strcmp(norm,"sha256")) return 1;
+    if (!strcmp(norm,"sha384")) return 2;
+    if (!strcmp(norm,"sha512")) return 3;
+    if (!strcmp(norm,"sha3256")) return 4;
+    if (!strcmp(norm,"sha3384")) return 5;
+    if (!strcmp(norm,"sha3512")) return 6;
+    if (!strcmp(norm,"md5")) return 7;
+    return -1;
+}
+static int node_hash_block_size(int w) {
+    if (w==2||w==3) return 128;
+    if (w==4) return 136;
+    if (w==5) return 104;
+    if (w==6) return 72;
+    return 64;
+}
+static int node_hash_digest_size(int w) {
+    if (w==0) return 20;
+    if (w==1||w==4||w==7) return 32;
+    if (w==2||w==5) return 48;
+    return 64;
+}
+static void node_hash_compute(int w, const unsigned char *in, size_t n, unsigned char *out, size_t *olen) {
+    if (w == 7) { node_md5_digest(in, n, out); *olen = 16; return; }
+    crypto_hash_bytes(w, in, n, out, olen);
+}
+static void node_hmac_compute(int w, const unsigned char *key, size_t klen, const unsigned char *msg, size_t mlen, unsigned char *out, size_t *olen) {
+    int block = node_hash_block_size(w), dlen = node_hash_digest_size(w);
+    unsigned char k[136]; memset(k, 0, sizeof(k));
+    if (klen > (size_t)block) {
+        unsigned char tmp[64]; size_t tl = 0;
+        node_hash_compute(w, key, klen, tmp, &tl);
+        memcpy(k, tmp, tl); dlen = (int)tl;
+    } else if (klen) memcpy(k, key, klen);
+    size_t need = (size_t)block + (mlen > (size_t)dlen ? mlen : (size_t)dlen);
+    unsigned char *buf = (unsigned char *)malloc(need ? need : 1);
+    if (!buf) { *olen = 0; return; }
+    for (int i = 0; i < block; i++) buf[i] = k[i] ^ 0x36;
+    if (mlen) memcpy(buf + block, msg, mlen);
+    unsigned char inner[64]; size_t il = 0;
+    node_hash_compute(w, buf, (size_t)block + mlen, inner, &il);
+    for (int i = 0; i < block; i++) buf[i] = k[i] ^ 0x5c;
+    memcpy(buf + block, inner, il);
+    node_hash_compute(w, buf, (size_t)block + il, out, olen);
+    free(buf);
+}
+static int node_crypto_bytes(VM *vm, Value v, Value encv, unsigned char **out, size_t *outlen) {
+    if (v.t == V_STR) {
+        int enc = MODB_ENC_UTF8;
+        if (encv.t == V_STR && encv.u.s && *encv.u.s) {
+            enc = modb_enc_id(encv.u.s);
+            if (!enc) {
+                char msg[128]; snprintf(msg, sizeof(msg), "Unknown encoding: %s", encv.u.s);
+                vm_throw_type(vm, msg);
+                return 0;
+            }
+        }
+        Buf b; buf_init(&b);
+        modb_enc_str(v.u.s ? v.u.s : "", enc, &b);
+        size_t n = b.len; char *p = buf_take(&b);
+        if (!p) p = (char *)calloc(1, 1);
+        *out = (unsigned char *)p; *outlen = n;
+        return 1;
+    }
+    return zlib_input_bytes(vm, v, out, outlen);
+}
+static void node_buf_append_arr(Obj *arr, const unsigned char *p, size_t n) {
+    for (size_t i = 0; i < n; i++) array_push_raw(arr, v_num((double)p[i]));
+}
+static unsigned char *node_arr_bytes(Obj *arr, size_t *outn) {
+    size_t n = arr ? (size_t)arr->len : 0;
+    unsigned char *p = (unsigned char *)malloc(n + 1);
+    if (!p) { *outn = 0; return NULL; }
+    for (size_t i = 0; i < n; i++) p[i] = (unsigned char)((unsigned)value_to_number(arr->items[i]) & 0xffu);
+    p[n] = 0; *outn = n;
+    return p;
+}
+static Value node_digest_to_value(VM *vm, const unsigned char *dig, size_t dn, Value encv) {
+    if (encv.t == V_STR && encv.u.s && *encv.u.s) {
+        int enc = modb_enc_id(encv.u.s);
+        if (!enc) { char msg[128]; snprintf(msg, sizeof(msg), "Unknown encoding: %s", encv.u.s); vm_throw_type(vm, msg); return v_undef(); }
+        Buf b; buf_init(&b); modb_dec_bytes(dig, (int)dn, enc, &b);
+        char *s = buf_take(&b); Value out = v_str(s ? s : ""); free(s); return out;
+    }
+    return zlib_buffer_from(vm, dig, dn);
+}
+static Obj *node_hash_proto(VM *vm, int is_hmac) {
+    const char *key = is_hmac ? "\001_crypto_hmac_proto" : "\001_crypto_hash_proto";
+    Value pv = env_get(vm->global, key);
+    if (pv.t == V_OBJ && pv.u.o) return pv.u.o;
+    Obj *p = obj_new(OBJ_OBJECT); p->proto = vm->object_proto;
+    modn_def(p, "update", is_hmac ? 9611 : 9610);
+    modn_def(p, "digest", is_hmac ? 9611 : 9610);
+    modn_def(p, "copy", is_hmac ? 9611 : 9610);
+    env_define(vm->global, key, v_obj(p));
+    return p;
+}
+static Value node_make_hash_obj(VM *vm, int alg, int is_hmac, const unsigned char *key, size_t kn) {
+    Obj *o = obj_new(OBJ_OBJECT);
+    o->proto = node_hash_proto(vm, is_hmac);
+    if (is_hmac) {
+        obj_set(o, "\001_hm_alg", v_num(alg));
+        Obj *ka = obj_new(OBJ_ARRAY); node_buf_append_arr(ka, key, kn);
+        obj_set(o, "\001_hm_key", v_obj(ka));
+        obj_set(o, "\001_hm_chunks", v_obj(obj_new(OBJ_ARRAY)));
+    } else {
+        obj_set(o, "\001_h_alg", v_num(alg));
+        obj_set(o, "\001_h_chunks", v_obj(obj_new(OBJ_ARRAY)));
+    }
+    return v_obj(o);
+}
+static Value node_crypto_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name) {
+    if (mode >= 9610 && mode < 9612) {
+        if (thisv.t != V_OBJ || !thisv.u.o) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
+        int is_hmac = mode >= 9611;
+        if (thisv.u.o->proto != node_hash_proto(vm, is_hmac)) {
+            if (vm->object_proto && thisv.u.o->proto == vm->object_proto) { /* tolerate */ }
+        }
+        const char *ckey = is_hmac ? "\001_hm_chunks" : "\001_h_chunks";
+        Value cv = get_property(vm, thisv, ckey);
+        Obj *chunks = (cv.t == V_OBJ && cv.u.o && cv.u.o->type == OBJ_ARRAY) ? cv.u.o : NULL;
+        Value av = get_property(vm, thisv, is_hmac ? "\001_hm_alg" : "\001_h_alg");
+        int alg = (av.t == V_NUM) ? (int)av.u.n : -1;
+        if (!strcmp(name, "update")) {
+            if (!chunks || alg < 0) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
+            if (argc < 1) { vm_throw_type(vm, "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView"); return v_undef(); }
+            unsigned char *p = NULL; size_t n = 0;
+            Value encv = argc > 1 ? argv[1] : v_undef();
+            if (!node_crypto_bytes(vm, argv[0], encv, &p, &n)) return v_undef();
+            node_buf_append_arr(chunks, p, n); free(p);
+            return thisv;
+        }
+        if (!strcmp(name, "copy")) {
+            if (!chunks || alg < 0) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
+            const unsigned char *key = NULL; size_t kn = 0; unsigned char *kb = NULL;
+            if (is_hmac) {
+                Value kv = get_property(vm, thisv, "\001_hm_key");
+                kb = node_arr_bytes((kv.t == V_OBJ && kv.u.o && kv.u.o->type == OBJ_ARRAY) ? kv.u.o : NULL, &kn);
+                key = kb;
+            }
+            Value nv = node_make_hash_obj(vm, alg, is_hmac, key, kn);
+            free(kb);
+            Value ncv = get_property(vm, nv, ckey);
+            if (ncv.t == V_OBJ && ncv.u.o && ncv.u.o->type == OBJ_ARRAY)
+                for (int i = 0; i < chunks->len; i++) array_push_raw(ncv.u.o, chunks->items[i]);
+            return nv;
+        }
+        if (!strcmp(name, "digest")) {
+            if (!chunks || alg < 0) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
+            size_t inlen = 0; unsigned char *in = node_arr_bytes(chunks, &inlen);
+            unsigned char dig[64]; size_t dn = 0;
+            if (is_hmac) {
+                Value kv = get_property(vm, thisv, "\001_hm_key");
+                size_t kn = 0; unsigned char *kb = node_arr_bytes((kv.t == V_OBJ && kv.u.o && kv.u.o->type == OBJ_ARRAY) ? kv.u.o : NULL, &kn);
+                node_hmac_compute(alg, kb, kn, in ? in : (const unsigned char *)"", inlen, dig, &dn);
+                free(kb);
+            } else {
+                node_hash_compute(alg, in ? in : (const unsigned char *)"", inlen, dig, &dn);
+            }
+            free(in);
+            chunks->len = 0;
+            Value encv = argc > 0 ? argv[0] : v_undef();
+            return node_digest_to_value(vm, dig, dn, encv);
+        }
+        return v_undef();
+    }
+    if (mode >= 9600 && mode < 9601) {
+        if (argc < 1) { modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"algorithm\" argument must be of type string"); return v_undef(); }
+        char *an = modn_arg(vm, argc, argv, 0);
+        int alg = node_hash_alg_id(an); free(an);
+        if (alg < 0) { vm_throw_named(vm, "Error", "Digest method not supported"); return v_undef(); }
+        return node_make_hash_obj(vm, alg, 0, NULL, 0);
+    }
+    if (mode >= 9601 && mode < 9602) {
+        if (argc < 2) { modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"algorithm\" and \"key\" arguments are required"); return v_undef(); }
+        char *an = modn_arg(vm, argc, argv, 0); int alg = node_hash_alg_id(an); free(an);
+        if (alg < 0) { vm_throw_named(vm, "Error", "Digest method not supported"); return v_undef(); }
+        unsigned char *kb = NULL; size_t kn = 0;
+        Value encv = argc > 2 ? argv[2] : v_undef();
+        if (!node_crypto_bytes(vm, argv[1], encv, &kb, &kn)) return v_undef();
+        Value r = node_make_hash_obj(vm, alg, 1, kb, kn); free(kb); return r;
+    }
+    if (mode >= 9602 && mode < 9603) {
+        if (argc < 2) { modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"algorithm\" and \"data\" arguments are required"); return v_undef(); }
+        char *an = modn_arg(vm, argc, argv, 0); int alg = node_hash_alg_id(an); free(an);
+        if (alg < 0) { vm_throw_named(vm, "Error", "Digest method not supported"); return v_undef(); }
+        unsigned char *in = NULL; size_t n = 0;
+        if (!node_crypto_bytes(vm, argv[1], argc > 3 ? argv[3] : v_undef(), &in, &n)) return v_undef();
+        unsigned char dig[64]; size_t dn = 0;
+        node_hash_compute(alg, in ? in : (const unsigned char *)"", n, dig, &dn);
+        free(in);
+        return node_digest_to_value(vm, dig, dn, argc > 2 ? argv[2] : v_str("hex"));
+    }
+    if (mode >= 9603 && mode < 9604) {
+        double sz = argc > 0 ? value_to_number(argv[0]) : 0;
+        if (!isfinite(sz) || sz < 0 || sz > 100000000) { modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"size\" is out of range."); return v_undef(); }
+        int n = (int)sz;
+        unsigned char *p = (unsigned char *)malloc((size_t)n + 1);
+        if (!p) { vm_throw_named(vm, "RangeError", "Out of memory"); return v_undef(); }
+        crypto_random_bytes(p, (size_t)n);
+        Value out = zlib_buffer_from(vm, p, (size_t)n);
+        free(p);
+        Value cb = v_undef();
+        if (argc > 1 && value_is_callable_value(argv[1])) cb = argv[1];
+        if (cb.t != V_UNDEF) { zlib_schedule_cb(vm, cb, v_null(), out); return v_undef(); }
+        return out;
+    }
+    if (mode >= 9604 && mode < 9605) {
+        unsigned char r[16]; crypto_random_bytes(r, 16);
+        r[6] = (unsigned char)((r[6] & 0x0F) | 0x40);
+        r[8] = (unsigned char)((r[8] & 0x3F) | 0x80);
+        char ub[40];
+        snprintf(ub, sizeof(ub), "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                 r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9],r[10],r[11],r[12],r[13],r[14],r[15]);
+        return v_str(ub);
+    }
+    if (mode >= 9605 && mode < 9606) {
+        Value cb = v_undef();
+        for (int i = 1; i < argc; i++) if (value_is_callable_value(argv[i])) { cb = argv[i]; break; }
+        double mn = 0, mx = 0;
+        if (argc >= 2 && !value_is_callable_value(argv[1])) { mn = value_to_number(argv[0]); mx = value_to_number(argv[1]); }
+        else { mn = 0; mx = argc > 0 ? value_to_number(argv[0]) : 0; }
+        if (!isfinite(mn) || !isfinite(mx) || floor(mn) != mn || floor(mx) != mx || mx <= mn || mx - mn > 281474976710656.0) {
+            modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"max\" is out of range.");
+            return v_undef();
+        }
+        unsigned char rnd[8]; crypto_random_bytes(rnd, 8);
+        unsigned long long r = 0; for (int i = 0; i < 8; i++) r = (r << 8) | rnd[i];
+        unsigned long long span = (unsigned long long)(mx - mn);
+        double val = mn + (double)(r % span);
+        if (cb.t != V_UNDEF) { zlib_schedule_cb(vm, cb, v_null(), v_num(val)); return v_undef(); }
+        return v_num(val);
+    }
+    if (mode >= 9606 && mode < 9607) {
+        if (argc < 2) { modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"buf1\" and \"buf2\" arguments are required"); return v_undef(); }
+        unsigned char *a = NULL, *b = NULL; size_t an = 0, bn = 0;
+        if (!zlib_input_bytes(vm, argv[0], &a, &an)) return v_undef();
+        if (!zlib_input_bytes(vm, argv[1], &b, &bn)) { free(a); return v_undef(); }
+        if (an != bn) { free(a); free(b); modn_throw_code(vm, "RangeError", "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH", "Input buffers must have the same byte length"); return v_undef(); }
+        unsigned char diff = 0; for (size_t i = 0; i < an; i++) diff |= (unsigned char)(a[i] ^ b[i]);
+        free(a); free(b);
+        return v_bool(diff == 0);
+    }
+    if (mode >= 9608 && mode < 9609) {
+        if (!strcmp(name, "getFips")) return v_num(0);
+        return v_undef();
+    }
+    if (mode >= 9609 && mode < 9610) {
+        if (argc < 1 || argv[0].t != V_OBJ || !argv[0].u.o || argv[0].u.o->ta_kind <= 0) {
+            modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"buf\" argument must be an instance of Buffer, TypedArray, or DataView");
+            return v_undef();
+        }
+        Obj *bo = argv[0].u.o;
+        int total = bo->ta_length * bo->ta_esize;
+        int off = 0, size = -1;
+        int ai = 1;
+        if (argc > ai && argv[ai].t == V_NUM) { off = (int)value_to_number(argv[ai]); ai++; }
+        if (argc > ai && argv[ai].t == V_NUM) { size = (int)value_to_number(argv[ai]); }
+        if (off < 0 || off > total) { modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"offset\" is out of range."); return v_undef(); }
+        if (size < 0) size = total - off;
+        if (size > total - off) { modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"size\" is out of range."); return v_undef(); }
+        unsigned char *rnd = (unsigned char *)malloc((size_t)size + 1);
+        if (!rnd) { vm_throw_named(vm, "RangeError", "Out of memory"); return v_undef(); }
+        crypto_random_bytes(rnd, (size_t)size);
+        int es = bo->ta_esize > 0 ? bo->ta_esize : 1;
+        for (int i = 0; i < size; i++) ta_view_set_num(bo, (off + i) / es, (double)rnd[i]);
+        free(rnd);
+        Value cb = v_undef();
+        for (int i = 1; i < argc; i++) if (value_is_callable_value(argv[i])) { cb = argv[i]; break; }
+        if (cb.t != V_UNDEF) { zlib_schedule_cb(vm, cb, v_null(), argv[0]); return v_undef(); }
+        return argv[0];
+    }
+    if (mode >= 9607 && mode < 9608) {
+        static const char *hs[] = {"md5","sha1","sha256","sha384","sha512","sha3-256","sha3-384","sha3-512",NULL};
+        Obj *arr = obj_new(OBJ_ARRAY);
+        for (int i = 0; hs[i]; i++) array_push_raw(arr, v_str(hs[i]));
+        return v_obj(arr);
+    }
+    return v_undef();
+}
+static Obj *modn_make_crypto(VM *vm) {
+    Obj *m = obj_new(OBJ_OBJECT);
+    if (vm->object_proto) m->proto = vm->object_proto;
+    modn_def(m, "createHash", 9600);
+    modn_def(m, "createHmac", 9601);
+    modn_def(m, "hash", 9602);
+    modn_def(m, "randomBytes", 9603);
+    modn_def(m, "randomUUID", 9604);
+    modn_def(m, "randomInt", 9605);
+    modn_def(m, "randomFillSync", 9609);
+    modn_def(m, "randomFill", 9609);
+    modn_def(m, "timingSafeEqual", 9606);
+    modn_def(m, "getHashes", 9607);
+    modn_def(m, "getFips", 9608);
+    modn_def(m, "setFips", 9608);
+    Value wc = env_get(vm->global, "crypto");
+    if (wc.t == V_OBJ && wc.u.o) obj_set(m, "webcrypto", wc);
+    return m;
+}
 static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     const char *name = mod_node_builtin_name(spec);
     if (!name) return v_undef();
@@ -5288,7 +6070,15 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
         }
         if (exp) { obj_set(map, name, v_obj(exp)); return v_obj(exp); }
     }
+    else if (!strcmp(name, "stream/consumers")) exp = modn_make_stream_consumers(vm);
     else if (!strcmp(name, "zlib")) exp = modn_make_zlib(vm);
+    else if (!strcmp(name, "string_decoder")) {
+        Value sd = v_obj(modn_make_string_decoder(vm));
+        exp = obj_new(OBJ_OBJECT); if (vm->object_proto) exp->proto = vm->object_proto;
+        obj_set(exp, "StringDecoder", sd);
+    }
+    else if (!strcmp(name, "querystring")) exp = modn_make_querystring(vm);
+    else if (!strcmp(name, "crypto")) exp = modn_make_crypto(vm);
     else if (!strcmp(name, "url")) {
         exp = obj_new(OBJ_OBJECT);
         exp->proto = vm->object_proto;
@@ -5431,6 +6221,10 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     }
     /* zlib */
     if (mode >= 9000 && mode < 9200) return zlib_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 9200 && mode < 9300) return modn_sd_native(vm, thisv, argc, argv, mode, name);
+    if (mode >= 9300 && mode < 9400) return modn_querystring_native(vm, thisv, argc, argv, mode, name);
+    if (mode >= 9500 && mode < 9600) return modn_consumers_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 9600 && mode < 9700) return node_crypto_native(vm, thisv, argc, argv, mode, name);
     /* stream */
     if (mode >= 4100 && mode < 4400) return mods_native(vm, thisv, argc, argv, mode, name);
     /* buffer */
