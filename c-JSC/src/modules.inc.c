@@ -2188,6 +2188,7 @@ static Obj *mctr_make_console_module(VM *vm);
 static Obj *mctr_make_repl_module(VM *vm);
 static Obj *mctr_make_test_module(VM *vm);
 static Value mctr_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value modcm_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *modmore_make_v8(VM *vm);
 static Obj *modmore_make_tty(VM *vm);
 static Obj *modmore_make_domain(VM *vm);
@@ -2604,12 +2605,23 @@ static Obj *modn_util_types(VM *vm) {
     Obj *t = obj_new(OBJ_OBJECT);
     const char *names[] = {"isArgumentsObject","isArrayBuffer","isArrayBufferView","isDataView","isDate","isMap","isSet","isWeakMap","isWeakSet","isRegExp","isPromise","isProxy","isNativeError","isTypedArray","isUint8Array","isInt8Array","isUint16Array","isInt16Array","isUint32Array","isInt32Array","isFloat32Array","isFloat64Array","isUint8ClampedArray","isFloat16Array","isBigInt64Array","isBigUint64Array","isSharedArrayBuffer","isBoxedPrimitive","isStringObject","isNumberObject","isBooleanObject","isSymbolObject","isFunction","isBigIntObject",NULL};
     for (int i = 0; names[i]; i++) modn_def(t, names[i], 5100);
+    const char *xt[] = {"isAnyArrayBuffer","isAsyncFunction","isGeneratorFunction","isGeneratorObject","isMapIterator","isSetIterator","isCryptoKey","isKeyObject","isModuleNamespaceObject","isExternal",NULL};
+    for (int i = 0; xt[i]; i++) modn_def(t, xt[i], 13130);
     return t;
 }
 static Obj *modn_make_util(VM *vm) {
     Obj *u = obj_new(OBJ_OBJECT);
     const char *names[] = {"format","inspect","promisify","callbackify","deprecate","inherits","stripVTControlCharacters","isDeepStrictEqual",NULL};
     for (int i = 0; names[i]; i++) modn_def(u, names[i], 5000);
+    modn_def(u, "parseArgs", 13100);
+    modn_def(u, "styleText", 13101);
+    modn_def(u, "parseEnv", 13102);
+    modn_def(u, "formatWithOptions", 13110);
+    modn_def(u, "debuglog", 13111);
+    {
+        const char *ub[] = {"isArray","isBoolean","isBuffer","isDate","isError","isFunction","isNull","isNullOrUndefined","isNumber","isObject","isPrimitive","isRegExp","isString","isSymbol","isUndefined",NULL};
+        for (int i = 0; ub[i]; i++) modn_def(u, ub[i], 13120);
+    }
     obj_set(u, "types", v_obj(modn_util_types(vm)));
     obj_set(u, "promisify", v_obj(modn_new_fn("promisify", 5000).u.o));
     Value te = env_get_checked(vm->global, "TextEncoder", 0);
@@ -6053,6 +6065,12 @@ static Obj *modn_make_crypto(VM *vm) {
     modn_def(m, "getHashes", 9607);
     modn_def(m, "getFips", 9608);
     modn_def(m, "setFips", 9608);
+    modn_def(m, "pbkdf2Sync", 13000);
+    modn_def(m, "pbkdf2", 13001);
+    modn_def(m, "hkdfSync", 13002);
+    modn_def(m, "hkdf", 13003);
+    modn_def(m, "scryptSync", 13004);
+    modn_def(m, "scrypt", 13005);
     Value wc = env_get(vm->global, "crypto");
     if (wc.t == V_OBJ && wc.u.o) obj_set(m, "webcrypto", wc);
     return m;
@@ -6290,6 +6308,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         return v_bool(k == want);
     }
     /* extra Node modules (timers/readline/punycode/diagnostics_channel/perf_hooks) */
+    if (mode >= 13000 && mode < 13200) return modcm_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12800 && mode < 13000) return mctr_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12600 && mode < 12800) return modmore_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12500 && mode < 12600) return moddn_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7193,3 +7212,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_dns.inc.c"
 #include "node_more.inc.c"
 #include "node_console_repl_test.inc.c"
+#include "node_crypto_more.inc.c"
