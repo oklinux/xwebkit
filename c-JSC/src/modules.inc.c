@@ -2171,6 +2171,7 @@ static Obj *modn_make_url_obj(VM *vm, const char *href) {
     obj_set(o, "toJSON", tj);
     return o;
 }
+#include "node_extra.inc.c"
 /* ---------- module factory ---------- */
 static Obj *modn_get_builtin_map(VM *vm) {
     Obj *cache = mod_cjs_cache_get(vm, 1);
@@ -2183,7 +2184,7 @@ static Obj *modn_get_builtin_map(VM *vm) {
 static const char *mod_node_builtin_name(const char *spec) {
     if (!spec) return NULL;
     if (!strncmp(spec, "node:", 5)) spec += 5;
-    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto",NULL};
+    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks",NULL};
     for (int i = 0; names[i]; i++) if (!strcmp(spec, names[i])) return names[i];
     return NULL;
 }
@@ -2242,7 +2243,7 @@ static Obj *modn_make_os(VM *vm) {
 static Obj *modn_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     Obj *names = obj_new(OBJ_ARRAY);
-    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto",NULL};
+    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks",NULL};
     for (int i = 0; bnames[i]; i++) array_push_raw(names, v_str(bnames[i]));
     obj_set(m, "builtinModules", v_obj(names));
     modn_def(m, "isBuiltin", 0);
@@ -6079,6 +6080,28 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     }
     else if (!strcmp(name, "querystring")) exp = modn_make_querystring(vm);
     else if (!strcmp(name, "crypto")) exp = modn_make_crypto(vm);
+    else if (!strcmp(name, "timers")) exp = modn_make_timers(vm);
+    else if (!strcmp(name, "timers/promises")) exp = modn_make_timers_promises(vm);
+    else if (!strcmp(name, "readline")) {
+        exp = modn_make_readline_mod(vm, 0);
+        Value rp = mod_node_builtin_exports(vm, "readline/promises");
+        if (rp.t == V_OBJ && rp.u.o) obj_set(exp, "promises", rp);
+    }
+    else if (!strcmp(name, "readline/promises")) exp = modn_make_readline_mod(vm, 1);
+    else if (!strcmp(name, "punycode")) {
+        exp = obj_new(OBJ_OBJECT);
+        obj_set(exp, "version", v_str("2.1.0"));
+        modn_def(exp, "decode", 10000.2);
+        modn_def(exp, "encode", 10000);
+        modn_def(exp, "toUnicode", 10000.6);
+        modn_def(exp, "toASCII", 10000.4);
+        Obj *u = obj_new(OBJ_OBJECT);
+        modn_def(u, "decode", 10001);
+        modn_def(u, "encode", 10000.8);
+        obj_set(exp, "ucs2", v_obj(u));
+    }
+    else if (!strcmp(name, "diagnostics_channel")) exp = modn_make_diagnostics_channel(vm);
+    else if (!strcmp(name, "perf_hooks")) exp = modn_make_perf_hooks(vm);
     else if (!strcmp(name, "url")) {
         exp = obj_new(OBJ_OBJECT);
         exp->proto = vm->object_proto;
@@ -6219,6 +6242,8 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         else if (!strcmp(name, "isOther")) want = 0;
         return v_bool(k == want);
     }
+    /* extra Node modules (timers/readline/punycode/diagnostics_channel/perf_hooks) */
+    if (mode >= 9800 && mode < 10300) return modn_extra_native(vm, thisv, argc, argv, mode, name, fn);
     /* zlib */
     if (mode >= 9000 && mode < 9200) return zlib_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 9200 && mode < 9300) return modn_sd_native(vm, thisv, argc, argv, mode, name);
