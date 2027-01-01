@@ -11,6 +11,7 @@
 #define PATH_MAX 4096
 #endif
 
+static long long msc_mono_ms(void);
 static Obj *msc_fsw_proto = NULL;
 static Obj *msc_statw_proto = NULL;
 static Obj *msc_pwatch_proto = NULL;
@@ -35,6 +36,8 @@ typedef struct MscStatWatch {
     char *path;
     long long mtime_ms;
     long long size;
+    long long interval_ms;
+    long long last_check_ms;
 } MscStatWatch;
 static MscStatWatch msc_stats[64];
 
@@ -236,14 +239,44 @@ static Value msc_fsw_method(VM *vm, Value thisv, int argc, Value *argv, double m
     return v_undef();
 }
 
+static Value msc_stat_date(VM *vm, double ms) {
+    Value d = env_get(vm->global, "Date");
+    if (value_is_callable_value(d)) {
+        Value arg = v_num(ms);
+        Value dv = construct_value(vm, d, 1, &arg, d);
+        if (!vm_stopped(vm) && dv.t == V_OBJ && dv.u.o) return dv;
+        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+    }
+    return v_num(ms);
+}
 static Obj *msc_stat_obj(VM *vm, const struct stat *st) {
     Obj *o = obj_new(OBJ_OBJECT);
-    double ms = (double)st->st_mtim.tv_sec * 1000.0 + (double)st->st_mtim.tv_nsec / 1e6;
+    double at = (double)st->st_atim.tv_sec * 1000.0 + (double)st->st_atim.tv_nsec / 1e6;
+    double mt = (double)st->st_mtim.tv_sec * 1000.0 + (double)st->st_mtim.tv_nsec / 1e6;
+    double ct = (double)st->st_ctim.tv_sec * 1000.0 + (double)st->st_ctim.tv_nsec / 1e6;
+    obj_set(o, "dev", v_num((double)st->st_dev));
+    obj_set(o, "ino", v_num((double)st->st_ino));
+    obj_set(o, "mode", v_num((double)st->st_mode));
+    obj_set(o, "nlink", v_num((double)st->st_nlink));
+    obj_set(o, "uid", v_num((double)st->st_uid));
+    obj_set(o, "gid", v_num((double)st->st_gid));
+    obj_set(o, "rdev", v_num((double)st->st_rdev));
     obj_set(o, "size", v_num((double)st->st_size));
-    obj_set(o, "mtimeMs", v_num(ms));
-    obj_set(o, "ctimeMs", v_num((double)st->st_ctim.tv_sec * 1000.0 + (double)st->st_ctim.tv_nsec / 1e6));
-    obj_set(o, "atimeMs", v_num((double)st->st_atim.tv_sec * 1000.0 + (double)st->st_atim.tv_nsec / 1e6));
-    obj_set(o, "mtime", v_obj(o)); /* placeholder Date-like; mtimeMs is primary */
+    obj_set(o, "blksize", v_num((double)st->st_blksize));
+    obj_set(o, "blocks", v_num((double)st->st_blocks));
+    obj_set(o, "atimeMs", v_num(at));
+    obj_set(o, "mtimeMs", v_num(mt));
+    obj_set(o, "ctimeMs", v_num(ct));
+    obj_set(o, "birthtimeMs", v_num(ct));
+    obj_set(o, "atime", msc_stat_date(vm, at));
+    obj_set(o, "mtime", msc_stat_date(vm, mt));
+    obj_set(o, "ctime", msc_stat_date(vm, ct));
+    obj_set(o, "birthtime", msc_stat_date(vm, ct));
+    static const struct { const char *k; int mode; } sm[] = {
+        {"isFile", 15830}, {"isDirectory", 15831}, {"isSymbolicLink", 15832}, {"isFIFO", 15833},
+        {"isSocket", 15834}, {"isCharacterDevice", 15835}, {"isBlockDevice", 15836}, {NULL, 0}
+    };
+    for (int i = 0; sm[i].k; i++) obj_set(o, sm[i].k, modx_fn(vm, sm[i].k, sm[i].mode, v_num((double)st->st_mode)));
     return o;
 }
 
@@ -251,7 +284,15 @@ static Value msc_watch_file(VM *vm, int argc, Value *argv) {
     if (argc < 1) return msc_err(vm, "TypeError", "The \"filename\" argument must be of type string", "ERR_INVALID_ARG_TYPE");
     char *path = msc_to_str(vm, argv[0]);
     Value listener = v_undef();
-    for (int i = 1; i < argc; i++) if (value_is_callable_value(argv[i])) listener = argv[i];
+    double interval = 0;
+    for (int i = 1; i < argc; i++) {
+        if (value_is_callable_value(argv[i])) listener = argv[i];
+        else if (argv[i].t == V_OBJ && argv[i].u.o) {
+            Value iv = get_property(vm, argv[i], "interval");
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+            else if (iv.t == V_NUM && iv.u.n > 0) interval = iv.u.n;
+        }
+    }
     if (!value_is_callable_value(listener)) { free(path); return msc_err(vm, "TypeError", "The \"listener\" argument must be of type function", "ERR_INVALID_ARG_TYPE"); }
     struct stat st;
     if (stat(path, &st) != 0) { int e = errno; char msg[PATH_MAX + 128]; snprintf(msg, sizeof(msg), "%s: no such file or directory, watch '%s'", e == ENOENT ? "ENOENT" : "EINVAL", path); free(path); return msc_err(vm, "Error", msg, e == ENOENT ? "ENOENT" : "EINVAL"); }
@@ -265,6 +306,8 @@ static Value msc_watch_file(VM *vm, int argc, Value *argv) {
     w->path = path;
     w->mtime_ms = (long long)st.st_mtim.tv_sec * 1000LL + (long long)st.st_mtim.tv_nsec / 1000000LL;
     w->size = (long long)st.st_size;
+    w->interval_ms = (long long)interval;
+    w->last_check_ms = msc_mono_ms();
     if (w->obj) {
         obj_define_data(w->obj, "\001stat_index", v_num(idx), 1, 0, 1);
         obj_set(w->obj, "listener", listener);
@@ -300,10 +343,17 @@ static Value msc_unwatch_file(VM *vm, int argc, Value *argv) {
     return v_undef();
 }
 
+static long long msc_mono_ms(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + (long long)ts.tv_nsec / 1000000LL;
+}
 static void msc_stat_poll(VM *vm) {
+    long long now = msc_mono_ms();
     for (int i = 0; i < 64; i++) {
         MscStatWatch *w = &msc_stats[i];
         if (!w->used) continue;
+        if (w->interval_ms > 0 && w->last_check_ms > 0 && now - w->last_check_ms < w->interval_ms) continue;
+        w->last_check_ms = now;
         struct stat st;
         if (stat(w->path, &st) != 0) continue;
         long long mt = (long long)st.st_mtim.tv_sec * 1000LL + (long long)st.st_mtim.tv_nsec / 1000000LL;
@@ -377,6 +427,7 @@ static int msc_wait(VM *vm) {
         }
     }
     msc_stat_poll(vm);
+    if (msc_has_open()) did = 1;
     return did;
 }
 
@@ -778,6 +829,20 @@ static Value msc_misc_native(VM *vm, Value thisv, int argc, Value *argv, double 
     }
     if (mode == 15833) { /* timers active/unrefActive/enroll/unenroll */
         return argc > 0 ? argv[0] : v_undef();
+    }
+    if (mode >= 15830 && mode <= 15836) {
+        Value mv = modx_fn_data(vm, fn);
+        unsigned m = (mv.t == V_NUM) ? (unsigned)mv.u.n : 0;
+        unsigned ft = m & 0170000u;
+        int res = 0;
+        if (mode == 15830) res = (ft == 0100000u);
+        else if (mode == 15831) res = (ft == 0040000u);
+        else if (mode == 15832) res = (ft == 0120000u);
+        else if (mode == 15833) res = (ft == 0010000u);
+        else if (mode == 15834) res = (ft == 0140000u);
+        else if (mode == 15835) res = (ft == 0020000u);
+        else if (mode == 15836) res = (ft == 0060000u);
+        return v_bool(res);
     }
     return v_undef();
 }

@@ -4332,11 +4332,19 @@ static void promise_drain(VM *vm) {
     }
 }
 
+static int cjsc_wait_any_open(VM *vm);
+static int cjsc_wait_once(VM *vm);
 static void await_pump(VM *vm, PromiseData *pd) {
     int guard = 0;
     promise_drain(vm);
-    while (pd && pd->state == 0 && !vm->failed && !vm->throwing && guard++ < 100000) {
-        if (vm->task_count == 0) break;
+    while (pd && pd->state == 0 && !vm->failed && !vm->throwing && guard++ < 200000) {
+        if (vm->task_count == 0) {
+            if (!cjsc_wait_any_open(vm)) break;
+            cjsc_wait_once(vm);
+            promise_drain(vm);
+            if (pd->state != 0 && vm->task_count == 0) break;
+            continue;
+        }
         Task t = vm->tasks[0];
         if (vm->task_count > 1) memmove(vm->tasks, vm->tasks + 1, sizeof(Task) * (size_t)(vm->task_count - 1));
         vm->task_count--;

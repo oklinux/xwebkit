@@ -2105,21 +2105,33 @@ static int modn_mkdir_p(const char *path, mode_t mode) {
     if (mkdir(tmp, mode) != 0) { if (errno == EEXIST) { struct stat st; if (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) return 0; } return -1; }
     return 0;
 }
+static Value modn_stat_date(VM *vm, double ms) {
+    Value d = env_get(vm->global, "Date");
+    if (value_is_callable_value(d)) {
+        Value arg = v_num(ms);
+        Value dv = construct_value(vm, d, 1, &arg, d);
+        if (!vm_stopped(vm) && dv.t == V_OBJ && dv.u.o) return dv;
+        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+    }
+    return v_num(ms);
+}
 static Value modn_stat_obj(VM *vm, const struct stat *st) {
     Obj *o = obj_new(OBJ_OBJECT);
+    double at = (double)st->st_atim.tv_sec * 1000.0 + (double)st->st_atim.tv_nsec / 1e6;
+    double mt = (double)st->st_mtim.tv_sec * 1000.0 + (double)st->st_mtim.tv_nsec / 1e6;
+    double ct = (double)st->st_ctim.tv_sec * 1000.0 + (double)st->st_ctim.tv_nsec / 1e6;
     obj_set(o, "dev", v_num((double)st->st_dev)); obj_set(o, "ino", v_num((double)st->st_ino));
     obj_set(o, "mode", v_num((double)st->st_mode)); obj_set(o, "nlink", v_num((double)st->st_nlink));
     obj_set(o, "uid", v_num((double)st->st_uid)); obj_set(o, "gid", v_num((double)st->st_gid));
     obj_set(o, "rdev", v_num((double)st->st_rdev)); obj_set(o, "size", v_num((double)st->st_size));
     obj_set(o, "blksize", v_num((double)st->st_blksize)); obj_set(o, "blocks", v_num((double)st->st_blocks));
-    obj_set(o, "atimeMs", v_num((double)st->st_atime * 1000.0)); obj_set(o, "mtimeMs", v_num((double)st->st_mtime * 1000.0));
-    obj_set(o, "ctimeMs", v_num((double)st->st_ctime * 1000.0)); obj_set(o, "birthtimeMs", v_num((double)st->st_ctime * 1000.0));
-    obj_set(o, "atime", v_str("")); obj_set(o, "mtime", v_str("")); obj_set(o, "ctime", v_str("")); obj_set(o, "birthtime", v_str(""));
+    obj_set(o, "atimeMs", v_num(at)); obj_set(o, "mtimeMs", v_num(mt));
+    obj_set(o, "ctimeMs", v_num(ct)); obj_set(o, "birthtimeMs", v_num(ct));
+    obj_set(o, "atime", modn_stat_date(vm, at)); obj_set(o, "mtime", modn_stat_date(vm, mt));
+    obj_set(o, "ctime", modn_stat_date(vm, ct)); obj_set(o, "birthtime", modn_stat_date(vm, ct));
     int kind = S_ISREG(st->st_mode) ? 1 : S_ISDIR(st->st_mode) ? 2 : S_ISLNK(st->st_mode) ? 3 : S_ISFIFO(st->st_mode) ? 4 : S_ISSOCK(st->st_mode) ? 5 : S_ISCHR(st->st_mode) ? 6 : S_ISBLK(st->st_mode) ? 7 : 0;
     const char *names[] = {"isFile","isDirectory","isSymbolicLink","isFIFO","isSocket","isCharacterDevice","isBlockDevice","isOther"};
-    int kinds[] = {1,2,3,4,5,6,7,0};
     for (int i = 0; i < 8; i++) {
-        (void)kinds;
         Value fv = modn_new_fn(names[i], 1000 + kind);
         obj_set(o, names[i], fv);
     }

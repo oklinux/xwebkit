@@ -19,9 +19,26 @@ static int mcl_has_open(void);
 static void msc_pump(VM *vm);
 static int msc_wait(VM *vm);
 static int msc_has_open(void);
+static void mwt_pump(VM *vm);
+static int mwt_wait(VM *vm);
+static int mwt_has_open(VM *vm);
+static int cjsc_wait_any_open(VM *vm) {
+    return ws_has_open(vm) || es_has_open(vm) || modnet_has_open() || moddg_has_open() || mcl_has_open() || msc_has_open() || mwt_has_open(vm);
+}
+static int cjsc_wait_once(VM *vm) {
+    int did = 0;
+    if (ws_has_open(vm)) { if (ws_wait(vm)) did = 1; }
+    if (es_has_open(vm)) { if (es_wait(vm)) did = 1; }
+    if (modnet_has_open()) { if (modnet_wait(vm)) did = 1; }
+    if (moddg_has_open()) { if (moddg_wait(vm)) did = 1; }
+    if (mcl_has_open()) { if (mcl_wait(vm)) did = 1; }
+    if (msc_has_open()) { if (msc_wait(vm)) did = 1; }
+    if (mwt_has_open(vm)) { if (mwt_wait(vm)) did = 1; }
+    return did;
+}
 static void run_tasks(VM *vm) {
     int guard = 0;
-    while ((vm->task_count > 0 || ws_has_open(vm) || es_has_open(vm) || modnet_has_open() || moddg_has_open() || mcl_has_open() || msc_has_open()) && !vm->failed && ++guard < 200000) {
+    while ((vm->task_count > 0 || ws_has_open(vm) || es_has_open(vm) || modnet_has_open() || moddg_has_open() || mcl_has_open() || msc_has_open() || mwt_has_open(vm)) && !vm->failed && ++guard < 200000) {
         if (vm->task_count == 0) {
             int did = 0;
             if (ws_has_open(vm)) { if (ws_wait(vm)) did = 1; }
@@ -30,6 +47,7 @@ static void run_tasks(VM *vm) {
             if (moddg_has_open()) { if (moddg_wait(vm)) did = 1; }
             if (mcl_has_open()) { if (mcl_wait(vm)) did = 1; }
             if (msc_has_open()) { if (msc_wait(vm)) did = 1; }
+            if (mwt_has_open(vm)) { if (mwt_wait(vm)) did = 1; }
             if (!did) break;
             promise_drain(vm);
             continue;
@@ -46,6 +64,7 @@ static void run_tasks(VM *vm) {
         moddg_pump(vm);
         mcl_pump(vm);
         msc_pump(vm);
+        mwt_pump(vm);
         promise_drain(vm);
         int cleared = 0;
         for (int ci = 0; ci < vm->cleared_count; ci++) if (vm->cleared_ids[ci] == t.id) { cleared = 1; break; }

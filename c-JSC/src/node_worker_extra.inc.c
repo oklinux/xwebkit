@@ -1,3 +1,10 @@
+static Value mwt_json_value(VM *vm, Value v);
+static int mwt_write_all(int fd, const void *buf, size_t n);
+static int mwt_send_json(VM *vm, int fd, Value val);
+static int mwt_write_frame(int fd, const char *data, size_t len);
+static Obj *mwt_worker_list(VM *vm, int create);
+static Value mwt_child_port_obj(VM *vm, int create);
+static int mwt_flag(VM *vm, Obj *o, const char *key);
 /* c-JSC Node worker_threads compatibility (MessageChannel/MessagePort,
  * BroadcastChannel, environment data, transferable markers).
  * Pure C99. Worker execution threads are not available; Worker constructor
@@ -93,6 +100,8 @@ static Value mwt_port_new(VM *vm) {
 static void mwt_port_start_ref(VM *vm, Obj *p) {
     mwt_set_flag(vm, p, "\001wt_started", 1);
     mwt_set_flag(vm, p, "\001wt_ref", 1);
+    Value ipc = mwt_hidden(vm, p, "\001wt_ipc_rd");
+    if (ipc.t == V_NUM) return;
     mwt_schedule_port(vm, p);
 }
 
@@ -267,6 +276,13 @@ static Value mwt_post_message_to_thread(VM *vm, int argc, Value *argv) {
 }
 
 static Value mwt_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn) {
+    if (mode >= 14295 && mode < 14296) {
+        Value wv = modx_fn_data(vm, fn);
+        Value ea[1]; (void)ea;
+        Value args[1]; args[0] = v_str("online");
+        modn_events_method(vm, wv, 1, args, 0, "emit");
+        return v_undef();
+    }
     if (mode >= 14260 && mode < 14261) return mwt_deliver_port(vm, modx_fn_data(vm, fn));
     if (mode >= 14261 && mode < 14262) return mwt_deliver_bc(vm, modx_fn_data(vm, fn));
     if (mode >= 14210 && mode < 14211) {
@@ -294,6 +310,14 @@ static Value mwt_native(VM *vm, Value thisv, int argc, Value *argv, double mode,
         if (!mwt_is_port(thisv)) { vm_throw_type(vm, "The \"this\" value must be a MessagePort"); return v_undef(); }
         Obj *self = thisv.u.o;
         if (mwt_flag(vm, self, "\001wt_closed")) return v_undef();
+        Value ipcw = mwt_hidden(vm, self, "\001wt_ipc_wr");
+        if (ipcw.t == V_NUM) {
+            Value val = argc > 0 ? argv[0] : v_undef();
+            if (mwt_send_json(vm, (int)ipcw.u.n, val) != 0) {
+                modn_throw_code(vm, "Error", "ERR_IPC_CHANNEL_CLOSED", "Channel closed");
+            }
+            return v_undef();
+        }
         Value peer = mwt_hidden(vm, self, "\001wt_peer");
         if (peer.t != V_OBJ || !peer.u.o || mwt_flag(vm, peer.u.o, "\001wt_closed")) return v_undef();
         Value val = argc > 0 ? argv[0] : v_undef();
@@ -330,6 +354,8 @@ static Value mwt_native(VM *vm, Value thisv, int argc, Value *argv, double mode,
         if (!mwt_is_port(thisv)) return v_undef();
         Obj *self = thisv.u.o;
         if (mwt_flag(vm, self, "\001wt_closed")) return v_undef();
+        Value ipcwr = mwt_hidden(vm, self, "\001wt_ipc_wr");
+        if (ipcwr.t == V_NUM && ipcwr.u.n >= 0) { close((int)ipcwr.u.n); obj_define_data(self, "\001wt_ipc_wr", v_num(-1), 1, 0, 1); }
         Value peer = mwt_hidden(vm, self, "\001wt_peer");
         mwt_set_flag(vm, self, "\001wt_closed", 1);
         mwt_emit_port_close(vm, self);
@@ -468,29 +494,218 @@ static Value mwt_native(VM *vm, Value thisv, int argc, Value *argv, double mode,
     if (mode >= 14255 && mode < 14256) return mwt_set_environment_data(vm, argc, argv);
     if (mode >= 14256 && mode < 14257) return mwt_get_environment_data(vm, argc, argv);
     if (mode >= 14257 && mode < 14258) return mwt_post_message_to_thread(vm, argc, argv);
-    if (mode >= 14270 && mode < 14271) { /* Worker constructor: explicit unsupported */
+    if (mode >= 14270 && mode < 14271) { /* Worker constructor via fork+pipe */
         if (!vm->native_constructing) {
             vm_throw_type(vm, "Class constructor Worker cannot be invoked without 'new'");
             return v_undef();
         }
-        if (argc < 1 || argv[0].t == V_UNDEF) {
-            modn_throw_code(vm, "TypeError", "ERR_MISSING_ARGS", "The \"filename\" argument must be specified");
+        if (argc < 1 || argv[0].t == V_UNDEF || argv[0].t == V_NULL) {
+            modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"filename\" argument must be of type string or an instance of URL");
             return v_undef();
         }
-        Value err = modx_make_error(vm, "Error", "Worker threads are not supported in c-JSC", "ERR_WORKER_NOT_SUPPORTED");
-        vm->throwing = 1; vm->thrown = err;
+        char *entry = NULL;
+        if (argv[0].t == V_STR) entry = value_to_cstring(vm, argv[0]);
+        else if (argv[0].t == V_OBJ && argv[0].u.o) {
+            Value pn = get_property(vm, argv[0], "pathname");
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); pn = v_undef(); }
+            if (pn.t == V_STR && pn.u.s) entry = xstrdup(pn.u.s);
+            else {
+                Value hf = get_property(vm, argv[0], "href");
+                if (hf.t == V_STR && hf.u.s) {
+                    const char *hp = hf.u.s;
+                    if (!strncmp(hp, "file://", 7)) entry = xstrdup(hp + 7);
+                    else entry = xstrdup(hp);
+                }
+            }
+        }
+        if (!entry) {
+            modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"filename\" argument must be of type string or an instance of URL");
+            return v_undef();
+        }
+        if (vm_stopped(vm)) { free(entry); return v_undef(); }
+        if (!entry) entry = xstrdup("");
+        Value opts = argc > 1 ? argv[1] : v_undef();
+        int is_eval = 0, ref = 1;
+        Value wd = v_undef();
+        char *wname = NULL;
+        char *wargv[64]; int wargc = 0;
+        Value reslim = v_obj(obj_new(OBJ_OBJECT));
+        if (opts.t == V_OBJ && opts.u.o) {
+            Value av = get_property(vm, opts, "argv");
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+            else if (av.t == V_OBJ && av.u.o && av.u.o->type == OBJ_ARRAY) {
+                for (int ai = 0; ai < av.u.o->len && wargc < 63; ai++) {
+                    char *as = value_to_cstring(vm, av.u.o->items[ai]);
+                    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); free(as); break; }
+                    wargv[wargc++] = as ? as : xstrdup("");
+                }
+            }
+            Value rl = get_property(vm, opts, "resourceLimits");
+            if (!vm_stopped(vm) && rl.t == V_OBJ && rl.u.o) reslim = rl;
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+            Value ev = get_property(vm, opts, "eval");
+            if (!vm_stopped(vm) && value_to_bool(ev)) is_eval = 1;
+            Value wdv = get_property(vm, opts, "workerData");
+            if (!vm_stopped(vm)) wd = wdv;
+            Value nv = get_property(vm, opts, "name");
+            if (!vm_stopped(vm) && nv.t == V_STR && nv.u.s) wname = xstrdup(nv.u.s);
+            Value rfv = get_property(vm, opts, "ref");
+            if (!vm_stopped(vm) && rfv.t == V_BOOL) ref = rfv.u.b;
+        }
+        if (vm_stopped(vm)) { free(entry); free(wname); return v_undef(); }
+        char tmp_entry[PATH_MAX] = "", tmp_wrap[PATH_MAX] = "";
+        if (is_eval) {
+            snprintf(tmp_entry, sizeof(tmp_entry), "/tmp/cjsc-w-XXXXXX.cjs");
+            int tfd = mkstemps(tmp_entry, 4);
+            if (tfd < 0) { free(entry); free(wname); modn_throw_errno(vm, "mkstemps", tmp_entry, errno); return v_undef(); }
+            mwt_write_all(tfd, entry, strlen(entry)); mwt_write_all(tfd, "\n", 1); close(tfd);
+        } else {
+            char cwd[PATH_MAX]; char joined[PATH_MAX * 2];
+            if (entry[0] == '/') snprintf(joined, sizeof(joined), "%s", entry);
+            else { if (!getcwd(cwd, sizeof(cwd))) cwd[0] = 0; snprintf(joined, sizeof(joined), "%s/%s", cwd, entry); }
+            free(entry); entry = xstrdup(joined);
+        }
+        snprintf(tmp_wrap, sizeof(tmp_wrap), "/tmp/cjsc-ww-XXXXXX.cjs");
+        int wfd = mkstemps(tmp_wrap, 4);
+        if (wfd < 0) { free(entry); free(wname); modn_throw_errno(vm, "mkstemps", tmp_wrap, errno); return v_undef(); }
+        {
+            Buf wb; buf_init(&wb);
+            buf_append(&wb, "const __cJSCwt = require('node:worker_threads');\n");
+            buf_append(&wb, "require(\"");
+            for (const char *q = tmp_entry[0] ? tmp_entry : entry; q && *q; q++) {
+                if (*q == '"' || *q == '\\') buf_putc(&wb, '\\');
+                buf_putc(&wb, *q);
+            }
+            buf_append(&wb, "\");\n");
+            mwt_write_all(wfd, wb.data ? wb.data : "", wb.len); free(wb.data);
+        }
+        close(wfd);
+        int p2c[2], c2p[2];
+        if (pipe(p2c) != 0 || pipe(c2p) != 0) {
+            free(entry); free(wname); unlink(tmp_wrap); if (tmp_entry[0]) unlink(tmp_entry);
+            modn_throw_errno(vm, "pipe", "worker", errno); return v_undef();
+        }
+        Value wdv = mwt_json_value(vm, wd);
+        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); wdv = v_undef(); }
+        char *wdstr = (wdv.t == V_STR && wdv.u.s) ? xstrdup(wdv.u.s) : xstrdup("");
+        char exe[PATH_MAX]; ssize_t el = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+        if (el < 0) { snprintf(exe, sizeof(exe), "/proc/self/exe"); el = (ssize_t)strlen(exe); } else exe[el] = 0;
+        static int next_tid = 1; int tid = next_tid++;
+        char **eargv = xmalloc(sizeof(char *) * (size_t)(wargc + 4));
+        eargv[0] = xstrdup(exe); eargv[1] = xstrdup(tmp_wrap);
+        for (int ai = 0; ai < wargc; ai++) eargv[2 + ai] = xstrdup(wargv[ai]);
+        eargv[2 + wargc] = NULL;
+        pid_t pid = fork();
+        if (pid == 0) {
+            dup2(p2c[0], p2c[0]); dup2(c2p[1], c2p[1]);
+            close(p2c[1]); close(c2p[0]);
+            char nbuf[64];
+            setenv("CJSC_WORKER_CHILD", "1", 1);
+            snprintf(nbuf, sizeof(nbuf), "%d", p2c[0]); setenv("CJSC_WORKER_RD", nbuf, 1);
+            snprintf(nbuf, sizeof(nbuf), "%d", c2p[1]); setenv("CJSC_WORKER_WR", nbuf, 1);
+            snprintf(nbuf, sizeof(nbuf), "%d", tid); setenv("CJSC_WORKER_ID", nbuf, 1);
+            setenv("CJSC_WORKER_DATA", wdstr, 1);
+            setenv("CJSC_WORKER_NAME", wname ? wname : "", 1);
+            execv(exe, eargv);
+            _exit(127);
+        }
+        for (int ai = 0; ai < wargc + 2; ai++) free(eargv[ai]);
+        free(eargv);
+        for (int ai = 0; ai < wargc; ai++) free(wargv[ai]);
+        close(p2c[0]); close(c2p[1]);
+        free(wdstr);
+        if (pid < 0) { close(p2c[1]); close(c2p[0]); free(entry); unlink(tmp_wrap); if (tmp_entry[0]) unlink(tmp_entry); modn_throw_errno(vm, "fork", "worker", errno); return v_undef(); }
+        Value proto = env_get(vm->global, "\001wt_worker_proto");
+        Obj *w = obj_new(OBJ_OBJECT);
+        w->proto = (proto.t == V_OBJ && proto.u.o) ? proto.u.o : vm->object_proto;
+        obj_define_data(w, "\001wt_worker", v_bool(1), 1, 0, 1);
+        obj_define_data(w, "\001wt_pid", v_num((double)pid), 1, 0, 1);
+        obj_define_data(w, "\001wt_rd", v_num((double)c2p[0]), 1, 0, 1);
+        obj_define_data(w, "\001wt_wr", v_num((double)p2c[1]), 1, 0, 1);
+        obj_define_data(w, "\001wt_tid", v_num((double)tid), 1, 0, 1);
+        obj_define_data(w, "\001wt_name", v_str(wname ? wname : ""), 1, 0, 1);
+        obj_define_data(w, "\001wt_ref", v_bool(ref), 1, 0, 1);
+        obj_define_data(w, "\001wt_reslim", reslim, 1, 0, 1);
+        obj_define_data(w, "\001wt_exited", v_bool(0), 1, 0, 1);
+        obj_define_data(w, "\001wt_terminating", v_bool(0), 1, 0, 1);
+        obj_define_data(w, "\001wt_rd_closed", v_bool(0), 1, 0, 1);
+        Obj *paths = obj_new(OBJ_ARRAY);
+        array_push_raw(paths, v_str(tmp_wrap));
+        if (tmp_entry[0]) array_push_raw(paths, v_str(tmp_entry));
+        obj_define_data(w, "\001wt_tmpfiles", v_obj(paths), 1, 0, 1);
+        modn_events_obj(vm, v_obj(w), 1);
+        Obj *list = mwt_worker_list(vm, 1);
+        if (list) array_push_raw(list, v_obj(w));
+        task_push_fn(vm, modx_fn(vm, "wtOnline", 14295, v_obj(w)), 0, NULL);
+        free(entry); free(wname);
+        return v_obj(w);
+    }
+    if (mode >= 14271 && mode < 14272) { /* Worker.prototype.postMessage */
+        if (thisv.t != V_OBJ || !thisv.u.o || !mwt_flag(vm, thisv.u.o, "\001wt_worker")) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
+        if (mwt_flag(vm, thisv.u.o, "\001wt_exited")) { modn_throw_code(vm, "Error", "ERR_WORKER_NOT_RUNNING", "Worker is not running"); return v_undef(); }
+        Value wrv = obj_get(thisv.u.o, "\001wt_wr");
+        if (wrv.t != V_NUM || wrv.u.n < 0) { modn_throw_code(vm, "Error", "ERR_WORKER_NOT_RUNNING", "Worker is not running"); return v_undef(); }
+        Value val = argc > 0 ? argv[0] : v_undef();
+        if (mwt_send_json(vm, (int)wrv.u.n, val) != 0) modn_throw_code(vm, "Error", "ERR_IPC_CHANNEL_CLOSED", "Channel closed");
         return v_undef();
     }
-    if (mode >= 14271 && mode < 14272) { /* Worker.prototype.postMessage no-op/throw */
-        Value err = modx_make_error(vm, "Error", "Worker threads are not supported in c-JSC", "ERR_WORKER_NOT_SUPPORTED");
-        vm->throwing = 1; vm->thrown = err;
-        return v_undef();
-    }
-    if (mode >= 14272 && mode < 14273) { /* terminate() resolved promise */
-        Obj *p = promise_new(vm);
-        promise_settle(vm, p, 1, v_num(0));
+    if (mode >= 14272 && mode < 14273) { /* Worker.prototype.terminate */
+        if (thisv.t != V_OBJ || !thisv.u.o || !mwt_flag(vm, thisv.u.o, "\001wt_worker")) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
+        Obj *w = thisv.u.o;
+        Value pv = obj_get(w, "\001wt_term_promise");
+        Obj *p = NULL;
+        if (pv.t == V_OBJ && pv.u.o) p = pv.u.o;
+        if (!p) { p = promise_new(vm); obj_define_data(w, "\001wt_term_promise", v_obj(p), 1, 0, 1); }
+        if (mwt_flag(vm, w, "\001wt_exited")) {
+            Value ec = obj_get(w, "\001wt_exit_code");
+            promise_settle(vm, p, 1, ec.t == V_NUM ? ec : v_num(0));
+            return v_obj(p);
+        }
+        mwt_set_flag(vm, w, "\001wt_terminating", 1);
+        Value pidv = obj_get(w, "\001wt_pid");
+        if (pidv.t == V_NUM && pidv.u.n > 0) kill((pid_t)pidv.u.n, SIGTERM);
         return v_obj(p);
     }
+    if (mode >= 14273 && mode < 14274) { /* ref */
+        if (thisv.t == V_OBJ && thisv.u.o) mwt_set_flag(vm, thisv.u.o, "\001wt_ref", 1);
+        return thisv;
+    }
+    if (mode >= 14274 && mode < 14275) { /* unref */
+        if (thisv.t == V_OBJ && thisv.u.o) mwt_set_flag(vm, thisv.u.o, "\001wt_ref", 0);
+        return thisv;
+    }
+    if (mode >= 14275 && mode < 14276) { /* threadId getter */
+        Value v = (thisv.t == V_OBJ && thisv.u.o) ? obj_get(thisv.u.o, "\001wt_tid") : v_undef();
+        return v.t == V_NUM ? v : v_num(0);
+    }
+    if (mode >= 14276 && mode < 14277) { /* threadName getter */
+        Value v = (thisv.t == V_OBJ && thisv.u.o) ? obj_get(thisv.u.o, "\001wt_name") : v_undef();
+        return v.t == V_STR ? v : v_str("");
+    }
+    if (mode >= 14277 && mode < 14278) { /* resourceLimits getter */
+        if (thisv.t == V_OBJ && thisv.u.o) {
+            Value rl = obj_get(thisv.u.o, "\001wt_reslim");
+            if (rl.t == V_OBJ && rl.u.o) return rl;
+        }
+        return v_obj(obj_new(OBJ_OBJECT));
+    }
+    if (mode >= 14278 && mode < 14281) { /* stdin/stdout/stderr minimal stream objects */
+        Obj *s = obj_new(OBJ_OBJECT);
+        if (vm->object_proto) s->proto = vm->object_proto;
+        return v_obj(s);
+    }
+    if (mode >= 14290 && mode < 14291) { /* getHeapStatistics */
+        Obj *o = obj_new(OBJ_OBJECT);
+        obj_set(o, "jsHeapTotalSize", v_num(0)); obj_set(o, "jsHeapUsedSize", v_num(0));
+        obj_set(o, "total_heap_size", v_num(0)); obj_set(o, "used_heap_size", v_num(0)); obj_set(o, "heap_size_limit", v_num(0));
+        return v_obj(o);
+    }
+    if (mode >= 14291 && mode < 14292) { /* cpuUsage */
+        Obj *o = obj_new(OBJ_OBJECT);
+        obj_set(o, "user", v_num(0)); obj_set(o, "system", v_num(0));
+        return v_obj(o);
+    }
+    if (mode >= 14292 && mode < 14294) return v_undef(); /* getHeapSnapshot / startCpuProfile stubs */
     (void)thisv; (void)name;
     return v_undef();
 }
@@ -522,6 +737,204 @@ static Obj *mwt_port_proto(VM *vm) {
     env_define(vm->global, "\001wt_port_proto", v_obj(proto));
     return proto;
 }
+
+
+/* ---------- real worker processes via fork+pipe ---------- */
+static Value mwt_json_value(VM *vm, Value v) {
+    Value j = env_get(vm->global, "JSON");
+    if (j.t != V_OBJ || !j.u.o) return v_undef();
+    Value f = get_property(vm, j, "stringify");
+    if (vm_stopped(vm) || !value_is_callable_value(f)) return v_undef();
+    return call_value(vm, f, j, 1, &v);
+}
+static Value mwt_json_parse(VM *vm, const char *text) {
+    Value j = env_get(vm->global, "JSON");
+    if (j.t != V_OBJ || !j.u.o) return v_undef();
+    Value f = get_property(vm, j, "parse");
+    if (vm_stopped(vm) || !value_is_callable_value(f)) return v_undef();
+    Value a = v_str(text ? text : "null");
+    return call_value(vm, f, j, 1, &a);
+}
+static int mwt_write_all(int fd, const void *buf, size_t n) {
+    const unsigned char *p = (const unsigned char *)buf;
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        if (w == 0) return -1;
+        p += w; n -= (size_t)w;
+    }
+    return 0;
+}
+static int mwt_write_frame(int fd, const char *data, size_t len) {
+    if (fd < 0) return -1;
+    unsigned char h[4]; h[0] = (unsigned char)((len >> 24) & 255); h[1] = (unsigned char)((len >> 16) & 255);
+    h[2] = (unsigned char)((len >> 8) & 255); h[3] = (unsigned char)(len & 255);
+    if (mwt_write_all(fd, h, 4) != 0) return -1;
+    return len ? mwt_write_all(fd, data, len) : 0;
+}
+static int mwt_read_full(int fd, void *buf, size_t n) {
+    unsigned char *p = (unsigned char *)buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, p + got, n - got);
+        if (r < 0) { if (errno == EINTR) continue; return -1; }
+        if (r == 0) return got == 0 ? 0 : -1;
+        got += (size_t)r;
+    }
+    return 1;
+}
+static char *mwt_read_frame(int fd, size_t *outlen) {
+    unsigned char h[4];
+    int r = mwt_read_full(fd, h, 4);
+    if (r <= 0) return NULL;
+    size_t len = ((size_t)h[0] << 24) | ((size_t)h[1] << 16) | ((size_t)h[2] << 8) | (size_t)h[3];
+    if (len > (64u << 20)) return NULL;
+    char *buf = xmalloc(len + 1);
+    if (len && mwt_read_full(fd, buf, len) <= 0) { free(buf); return NULL; }
+    buf[len] = 0; *outlen = len; return buf;
+}
+static int mwt_send_json(VM *vm, int fd, Value val) {
+    Value sv = mwt_json_value(vm, val);
+    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); return -1; }
+    if (sv.t != V_STR) return mwt_write_frame(fd, "null", 4);
+    const char *str = sv.u.s ? sv.u.s : "null";
+    return mwt_write_frame(fd, str, strlen(str));
+}
+static Obj *mwt_worker_list(VM *vm, int create) {
+    if (!vm->global_object) return NULL;
+    Value lv = get_property(vm, v_obj(vm->global_object), "\001wt_workers");
+    if (!vm_stopped(vm) && lv.t == V_OBJ && lv.u.o && lv.u.o->type == OBJ_ARRAY) return lv.u.o;
+    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+    if (!create) return NULL;
+    Obj *arr = obj_new(OBJ_ARRAY);
+    obj_define_data(vm->global_object, "\001wt_workers", v_obj(arr), 1, 0, 1);
+    return arr;
+}
+static Value mwt_child_port_obj(VM *vm, int create) {
+    Value pv = vm->global_object ? get_property(vm, v_obj(vm->global_object), "\001wt_child_port") : v_undef();
+    if (!vm_stopped(vm) && pv.t == V_OBJ && pv.u.o) return pv;
+    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+    if (!create) return v_undef();
+    const char *rds = getenv("CJSC_WORKER_RD"), *wrs = getenv("CJSC_WORKER_WR");
+    if (!rds || !wrs) return v_undef();
+    Value p = mwt_port_new(vm);
+    if (vm_stopped(vm) || p.t != V_OBJ || !p.u.o) return v_undef();
+    obj_define_data(p.u.o, "\001wt_ipc_rd", v_num((double)atoi(rds)), 1, 0, 1);
+    obj_define_data(p.u.o, "\001wt_ipc_wr", v_num((double)atoi(wrs)), 1, 0, 1);
+    obj_define_data(p.u.o, "\001wt_child", v_bool(1), 1, 0, 1);
+    if (vm->global_object) obj_define_data(vm->global_object, "\001wt_child_port", p, 1, 0, 1);
+    return p;
+}
+static int mwt_worker_alive(Value wv) {
+    if (wv.t != V_OBJ || !wv.u.o) return 0;
+    Value ex = obj_get(wv.u.o, "\001wt_exited");
+    return !(ex.t == V_BOOL && ex.u.b);
+}
+static int mwt_has_open(VM *vm) {
+    Obj *l = mwt_worker_list(vm, 0);
+    if (l) for (int i = 0; i < l->len; i++) if (mwt_worker_alive(l->items[i])) return 1;
+    Value cp = mwt_child_port_obj(vm, 0);
+    if (cp.t == V_OBJ && cp.u.o && !mwt_flag(vm, cp.u.o, "\001wt_closed") && mwt_flag(vm, cp.u.o, "\001wt_started")) return 1;
+    return 0;
+}
+static void mwt_emit_worker_event(VM *vm, Value wv, const char *evname, int argc2, Value *args2) {
+    Value args[4];
+    args[0] = v_str(evname);
+    for (int i = 0; i < argc2 && i < 3; i++) args[i + 1] = args2[i];
+    modn_events_method(vm, wv, argc2 + 1, args, 0, "emit");
+}
+static int mwt_poll_worker(VM *vm, Value wv) {
+    if (wv.t != V_OBJ || !wv.u.o) return 0;
+    Obj *w = wv.u.o;
+    if (!mwt_worker_alive(wv)) return 0;
+    int did = 0, rd = -1, wr = -1, fd_exit = 0;
+    Value rv = obj_get(w, "\001wt_rd"), wv2 = obj_get(w, "\001wt_wr"), pv = obj_get(w, "\001wt_pid");
+    if (rv.t == V_NUM && rv.u.n >= 0) rd = (int)rv.u.n;
+    if (wv2.t == V_NUM && wv2.u.n >= 0) wr = (int)wv2.u.n;
+    if (!mwt_flag(vm, w, "\001wt_rd_closed") && rd >= 0) {
+        struct pollfd pf; pf.fd = rd; pf.events = POLLIN | POLLHUP; pf.revents = 0;
+        if (poll(&pf, 1, 0) > 0) {
+            if (pf.revents & (POLLIN | POLLHUP)) {
+                size_t len = 0; char *frame = mwt_read_frame(rd, &len);
+                if (frame) {
+                    Value msg = mwt_json_parse(vm, frame);
+                    free(frame);
+                    if (!vm_stopped(vm)) { Value m = msg; mwt_emit_worker_event(vm, wv, "message", 1, &m); did = 1; }
+                    else { vm->throwing = 0; vm->thrown = v_undef(); }
+                } else {
+                    close(rd); obj_define_data(w, "\001wt_rd", v_num(-1), 1, 0, 1); mwt_set_flag(vm, w, "\001wt_rd_closed", 1); did = 1;
+                }
+            }
+        }
+    }
+    if (pv.t == V_NUM && pv.u.n > 0) {
+        int status = 0; pid_t wp = waitpid((pid_t)pv.u.n, &status, WNOHANG);
+        if (wp > 0 || (wp < 0 && errno == ECHILD)) {
+            int code = 0;
+            if (wp > 0 && WIFEXITED(status)) code = WEXITSTATUS(status);
+            else if (wp > 0 && WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
+            if (mwt_flag(vm, w, "\001wt_terminating")) code = 1;
+            if (wr >= 0) { close(wr); obj_define_data(w, "\001wt_wr", v_num(-1), 1, 0, 1); }
+            if (rd >= 0 && !mwt_flag(vm, w, "\001wt_rd_closed")) { close(rd); obj_define_data(w, "\001wt_rd", v_num(-1), 1, 0, 1); mwt_set_flag(vm, w, "\001wt_rd_closed", 1); }
+            mwt_set_flag(vm, w, "\001wt_exited", 1);
+            obj_define_data(w, "\001wt_exit_code", v_num((double)code), 1, 0, 1);
+            if (code != 0 && !mwt_flag(vm, w, "\001wt_terminating")) {
+                char ebuf[64]; snprintf(ebuf, sizeof(ebuf), "Worker exited with code %d", code);
+                Value err = modx_make_error(vm, "Error", ebuf, "ERR_WORKER_EXIT");
+                Value ea[1] = { err }; mwt_emit_worker_event(vm, wv, "error", 1, ea);
+            }
+            Value ea[1] = { v_num((double)code) }; mwt_emit_worker_event(vm, wv, "exit", 1, ea);
+            Value tp = obj_get(w, "\001wt_term_promise");
+            if (tp.t == V_OBJ && tp.u.o) promise_settle(vm, tp.u.o, 1, v_num((double)code));
+            Value paths = obj_get(w, "\001wt_tmpfiles");
+            if (paths.t == V_OBJ && paths.u.o && paths.u.o->type == OBJ_ARRAY) {
+                for (int i = 0; i < paths.u.o->len; i++) { Value p = paths.u.o->items[i]; if (p.t == V_STR && p.u.s) unlink(p.u.s); }
+            }
+            fd_exit = 1; did = 1;
+        }
+    }
+    (void)fd_exit;
+    return did;
+}
+static int mwt_poll_child(VM *vm) {
+    Value cp = mwt_child_port_obj(vm, 0);
+    if (cp.t != V_OBJ || !cp.u.o) return 0;
+    Obj *p = cp.u.o;
+    if (mwt_flag(vm, p, "\001wt_closed") || !mwt_flag(vm, p, "\001wt_started")) return 0;
+    Value rdv = obj_get(p, "\001wt_ipc_rd");
+    if (rdv.t != V_NUM || rdv.u.n < 0) return 0;
+    int rd = (int)rdv.u.n, did = 0;
+    struct pollfd pf; pf.fd = rd; pf.events = POLLIN | POLLHUP; pf.revents = 0;
+    if (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLIN | POLLHUP))) {
+        size_t len = 0; char *frame = mwt_read_frame(rd, &len);
+        if (!frame) { mwt_set_flag(vm, p, "\001wt_closed", 1); return 1; }
+        Value msg = mwt_json_parse(vm, frame); free(frame);
+        if (!vm_stopped(vm)) {
+            Value args[2]; args[0] = v_str("message"); args[1] = msg;
+            modn_events_method(vm, cp, 2, args, 0, "emit");
+            if (!vm_stopped(vm)) {
+                Value cb = mwt_hidden(vm, p, "\001wt_onmessage");
+                if (value_is_callable_value(cb)) { Value ev = mwt_make_event(vm, msg, cp); if (!vm_stopped(vm)) call_value(vm, cb, cp, 1, &ev); }
+            }
+        } else { vm->throwing = 0; vm->thrown = v_undef(); }
+        did = 1;
+    }
+    return did;
+}
+static int mwt_wait(VM *vm) {
+    int did = 0;
+    Obj *l = mwt_worker_list(vm, 0);
+    int any = 0;
+    if (l) for (int i = 0; i < l->len; i++) if (mwt_worker_alive(l->items[i])) any = 1;
+    Value cp = mwt_child_port_obj(vm, 0);
+    if (cp.t == V_OBJ && cp.u.o && !mwt_flag(vm, cp.u.o, "\001wt_closed") && mwt_flag(vm, cp.u.o, "\001wt_started")) any = 1;
+    if (!any) return 0;
+    usleep(5000);
+    if (l) for (int i = 0; i < l->len; i++) if (mwt_worker_alive(l->items[i])) { if (mwt_poll_worker(vm, l->items[i])) did = 1; }
+    if (mwt_poll_child(vm)) did = 1;
+    return did ? 1 : 1;
+}
+static void mwt_pump(VM *vm) { (void)vm; }
 
 static Obj *mwt_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
@@ -556,13 +969,35 @@ static Obj *mwt_make_module(VM *vm) {
 
     Value worker_ctor = modn_new_fn("Worker", 14270);
     Obj *wproto = obj_new(OBJ_OBJECT);
-    if (vm->object_proto) wproto->proto = vm->object_proto;
+    {
+        Value em = mod_node_builtin_exports(vm, "events");
+        Obj *ep = (em.t == V_OBJ && em.u.o) ? get_property(vm, em, "prototype").u.o : NULL;
+        wproto->proto = (ep && ep->type == OBJ_OBJECT) ? ep : vm->object_proto;
+    }
     obj_define_data(wproto, "constructor", worker_ctor, 1, 0, 1);
-    static const struct { const char *name; int mode; } wm[] = {
-        {"postMessage", 14271}, {"terminate", 14272}, {NULL, 0}
+    {
+        Prop *cp = obj_find_prop(wproto, "constructor"); if (cp) cp->enumerable = 0;
+    }
+    static const struct { const char *name; int mode; } wm1[] = {
+        {"postMessage", 14271}, {"terminate", 14272}, {"ref", 14273}, {"unref", 14274}, {NULL, 0}
     };
-    for (int i = 0; wm[i].name; i++) obj_define_data(wproto, wm[i].name, modn_new_fn(wm[i].name, (double)wm[i].mode), 1, 0, 1);
-    if (worker_ctor.t == V_OBJ && worker_ctor.u.o) obj_define_data(worker_ctor.u.o, "prototype", v_obj(wproto), 0, 0, 0);
+    for (int i = 0; wm1[i].name; i++) obj_define_data(wproto, wm1[i].name, modn_new_fn(wm1[i].name, (double)wm1[i].mode), 1, 0, 1);
+    obj_define_accessor(wproto, "threadId", modn_new_fn("get threadId", 14275), v_undef());
+    obj_define_accessor(wproto, "threadName", modn_new_fn("get threadName", 14276), v_undef());
+    obj_define_accessor(wproto, "stdin", modn_new_fn("get stdin", 14278), v_undef());
+    obj_define_accessor(wproto, "stdout", modn_new_fn("get stdout", 14279), v_undef());
+    obj_define_accessor(wproto, "stderr", modn_new_fn("get stderr", 14280), v_undef());
+    obj_define_accessor(wproto, "resourceLimits", modn_new_fn("get resourceLimits", 14277), v_undef());
+    static const struct { const char *name; int mode; } wm2[] = {
+        {"getHeapSnapshot", 14292}, {"getHeapStatistics", 14290}, {"cpuUsage", 14291}, {"startCpuProfile", 14293}, {NULL, 0}
+    };
+    for (int i = 0; wm2[i].name; i++) obj_define_data(wproto, wm2[i].name, modn_new_fn(wm2[i].name, (double)wm2[i].mode), 1, 0, 1);
+    { const char *aks[] = {"threadId","threadName","stdin","stdout","stderr","resourceLimits",NULL};
+      for (int ai = 0; aks[ai]; ai++) { Prop *ap = obj_find_prop(wproto, aks[ai]); if (ap) ap->enumerable = 0; } }
+    if (worker_ctor.t == V_OBJ && worker_ctor.u.o) {
+        obj_define_data(worker_ctor.u.o, "prototype", v_obj(wproto), 0, 0, 0);
+        env_define(vm->global, "\001wt_worker_proto", v_obj(wproto));
+    }
 
     Obj *share_env = obj_new(OBJ_SYMBOL);
     share_env->name = xstrdup("nodejs.worker_threads.SHARE_ENV");
@@ -570,8 +1005,20 @@ static Obj *mwt_make_module(VM *vm) {
     share_env->proto = vm->symbol_proto;
     symbol_assign_key(vm, share_env);
 
+    int is_child = getenv("CJSC_WORKER_CHILD") && !strcmp(getenv("CJSC_WORKER_CHILD"), "1");
+    Value child_port = v_null(), child_data = v_null(); double child_tid = 0; char *child_name = NULL;
+    if (is_child) {
+        child_port = mwt_child_port_obj(vm, 1);
+        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); child_port = v_null(); }
+        const char *ds = getenv("CJSC_WORKER_DATA");
+        if (ds && *ds) child_data = mwt_json_parse(vm, ds);
+        else child_data = v_undef();
+        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); child_data = v_undef(); }
+        const char *ids = getenv("CJSC_WORKER_ID"); if (ids) child_tid = atof(ids);
+        const char *nms = getenv("CJSC_WORKER_NAME"); child_name = (nms && *nms) ? xstrdup(nms) : xstrdup("");
+    }
     obj_set(m, "isInternalThread", v_bool(0));
-    obj_set(m, "isMainThread", v_bool(1));
+    obj_set(m, "isMainThread", v_bool(!is_child));
     obj_set(m, "MessagePort", port_ctor);
     obj_set(m, "MessageChannel", mc_ctor);
     obj_set(m, "markAsUncloneable", modn_new_fn("markAsUncloneable", 14253));
@@ -581,12 +1028,13 @@ static Obj *mwt_make_module(VM *vm) {
     obj_set(m, "receiveMessageOnPort", modn_new_fn("receiveMessageOnPort", 14250));
     obj_set(m, "resourceLimits", v_obj(obj_new(OBJ_OBJECT)));
     obj_set(m, "postMessageToThread", modn_new_fn("postMessageToThread", 14257));
-    obj_set(m, "threadId", v_num(0));
-    obj_set(m, "threadName", v_str(""));
+    obj_set(m, "threadId", v_num(child_tid));
+    obj_set(m, "threadName", v_str(child_name ? child_name : ""));
+    free(child_name);
     obj_set(m, "SHARE_ENV", v_obj(share_env));
     obj_set(m, "Worker", worker_ctor);
-    obj_set(m, "parentPort", v_null());
-    obj_set(m, "workerData", v_null());
+    obj_set(m, "parentPort", is_child ? child_port : v_null());
+    obj_set(m, "workerData", is_child ? child_data : v_null());
     obj_set(m, "BroadcastChannel", bc_ctor);
     obj_set(m, "setEnvironmentData", modn_new_fn("setEnvironmentData", 14255));
     obj_set(m, "getEnvironmentData", modn_new_fn("getEnvironmentData", 14256));
