@@ -29,6 +29,8 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <dirent.h>
+#include <sys/utsname.h>
 #include <ucontext.h>
 
 #include "src/util.inc.c"
@@ -48,6 +50,11 @@
 static Value module_meta_resolve(VM *vm, Obj *rec, Value spec);
 static Value mod_cjs_require_native(VM *vm, int argc, Value *argv);
 static Value mod_cjs_require_resolve_native(VM *vm, int argc, Value *argv);
+static Value mod_node_builtin_native(VM *vm, int argc, Value *argv);
+static int mod_is_node_builtin(const char *spec);
+static Value mod_node_builtin_exports(VM *vm, const char *spec);
+static Value mod_node_builtin_esm(VM *vm, const char *spec);
+static void mod_node_init_process(VM *vm);
 #include "src/native_dispatch.inc.c"
 #include "src/interpreter.inc.c"
 #include "src/builtins.inc.c"

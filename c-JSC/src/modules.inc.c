@@ -736,6 +736,13 @@ static void mod_throw_mod_err(VM *vm, const char *code, const char *msg);
 static Value module_meta_resolve(VM *vm, Obj *rec, Value spec) {
     char *sp = value_to_cstring(vm, spec);
     if (!sp) sp = xstrdup("");
+    if (mod_is_node_builtin(sp)) {
+        char nb[128];
+        if (!strncmp(sp, "node:", 5)) snprintf(nb, sizeof(nb), "%s", sp);
+        else snprintf(nb, sizeof(nb), "node:%s", sp);
+        free(sp);
+        return v_str(nb);
+    }
     Value out = v_undef();
     char base[PATH_MAX];
     int have_base = 0;
@@ -1274,6 +1281,7 @@ static Value module_load_spec_full(VM *vm, const char *spec, const char *base_pa
         snprintf(fallback_base, bl, "%s/_", vm->entry_dir);
         base_path = fallback_base;
     }
+    if (spec && mod_is_node_builtin(spec)) { free(fallback_base); return mod_node_builtin_esm(vm, spec); }
     int data_mode = spec && !strncmp(spec, "data:", 5);
     char *data_src = NULL;
     char *data_media = NULL;
@@ -1824,6 +1832,11 @@ static Value mod_cjs_require_native(VM *vm, int argc, Value *argv) {
     if (vm_stopped(vm)) return v_undef();
     char *spec = value_to_cstring(vm, sv);
     if (!spec) return v_undef();
+    if (mod_is_node_builtin(spec)) {
+        Value bv = mod_node_builtin_exports(vm, spec);
+        free(spec);
+        return bv;
+    }
     Value fv = get_property(vm, v_obj(mod), "filename");
     char *from = (fv.t == V_STR && fv.u.s) ? xstrdup(fv.u.s) : xstrdup(".");
     char out[PATH_MAX], err[1024], code[64];
@@ -1858,6 +1871,11 @@ static Value mod_cjs_require_resolve_native(VM *vm, int argc, Value *argv) {
     if (vm_stopped(vm)) return v_undef();
     char *spec = value_to_cstring(vm, sv);
     if (!spec) return v_undef();
+    if (mod_is_node_builtin(spec)) {
+        Value rv = v_str(spec);
+        free(spec);
+        return rv;
+    }
     Value fv = get_property(vm, v_obj(mod), "filename");
     char *from = (fv.t == V_STR && fv.u.s) ? xstrdup(fv.u.s) : xstrdup(".");
     char out[PATH_MAX], err[1024], code[64];
@@ -1869,6 +1887,941 @@ static Value mod_cjs_require_resolve_native(VM *vm, int argc, Value *argv) {
     }
     free(spec); free(from);
     return v_str(out);
+}
+
+/* ===================== Node-compatible core builtins ===================== */
+static Value mod_node_builtin_exports(VM *vm, const char *spec);
+static int mod_is_node_builtin(const char *spec);
+static const char *mod_node_builtin_name(const char *spec);
+
+static Value modn_new_fn(const char *name, double mode) {
+    Value fv = make_native_value(B_NODE_BUILTIN, name);
+    if (fv.t == V_OBJ && fv.u.o) fv.u.o->helper_items = v_num(mode);
+    return fv;
+}
+static void modn_def(Obj *o, const char *name, double mode) {
+    Value fv = modn_new_fn(name, mode);
+    obj_set(o, name, fv);
+}
+static char *modn_arg(VM *vm, int argc, Value *argv, int i) {
+    if (i >= argc) return xstrdup("");
+    Value s = value_to_string(vm, argv[i]);
+    if (vm_stopped(vm)) return xstrdup("");
+    char *c = value_to_cstring(vm, s);
+    return c ? c : xstrdup("");
+}
+static void modn_throw_code(VM *vm, const char *name, const char *code, const char *msg) {
+    vm_throw_named(vm, name, msg);
+    if (code && vm->thrown.t == V_OBJ && vm->thrown.u.o)
+        obj_set(vm->thrown.u.o, "code", v_str(code));
+}
+static const char *modn_err_code(int e) {
+    switch (e) {
+        case ENOENT: return "ENOENT"; case EACCES: return "EACCES"; case EEXIST: return "EEXIST";
+        case ENOTDIR: return "ENOTDIR"; case EISDIR: return "EISDIR"; case EPERM: return "EPERM";
+        case ENOTEMPTY: return "ENOTEMPTY"; case EINVAL: return "EINVAL"; case ENOSPC: return "ENOSPC";
+        case EMFILE: return "EMFILE"; case ENAMETOOLONG: return "ENAMETOOLONG"; case EROFS: return "EROFS";
+        default: return "EIO";
+    }
+}
+static void modn_throw_errno(VM *vm, const char *sc, const char *path, int e) {
+    const char *code = modn_err_code(e);
+    char msg[1500];
+    snprintf(msg, sizeof(msg), "%s: %s, %s '%s'", code, strerror(e), sc ? sc : "open", path ? path : "");
+    vm_throw_named(vm, "Error", msg);
+    if (vm->thrown.t == V_OBJ && vm->thrown.u.o) {
+        Obj *o = vm->thrown.u.o;
+        obj_set(o, "errno", v_num(-e));
+        obj_set(o, "code", v_str(code));
+        obj_set(o, "syscall", v_str(sc ? sc : "open"));
+        if (path) obj_set(o, "path", v_str(path));
+    }
+}
+/* ---------- path ---------- */
+static int modn_is_sep(char c, int win) { return c == '/' || (win && c == '\\'); }
+static int modn_abs(const char *p, int win) {
+    if (!p || !*p) return 0;
+    if (modn_is_sep(p[0], win)) return 1;
+    if (win && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') return 2;
+    return 0;
+}
+static void modn_path_norm(const char *in, int win, char *out, size_t outn) {
+    char sep = win ? '\\' : '/';
+    if (!in || !*in) { snprintf(out, outn, "."); return; }
+    size_t len = strlen(in);
+    char *tmp = xstrdup(in);
+    for (size_t i = 0; i < len; i++) if (modn_is_sep(tmp[i], win)) tmp[i] = '/';
+    int abs = 0, drive = 0;
+    char dc = 0;
+    size_t pos = 0;
+    if (win && len >= 2 && tmp[1] == ':' && ((tmp[0] >= 'A' && tmp[0] <= 'Z') || (tmp[0] >= 'a' && tmp[0] <= 'z'))) {
+        drive = 1; dc = tmp[0]; pos = 2;
+        if (tmp[pos] == '/') abs = 1;
+    } else if (tmp[0] == '/') { abs = 1; pos = 1; }
+    int trailing = len > 1 && tmp[len - 1] == '/';
+    const char *stack[512]; int sp = 0;
+    char *seg = tmp + pos;
+    while (*seg) {
+        while (*seg == '/') seg++;
+        if (!*seg) break;
+        char *start = seg;
+        while (*seg && *seg != '/') seg++;
+        if (*seg) { *seg = 0; seg++; }
+        if (!strcmp(start, ".")) continue;
+        if (!strcmp(start, "..")) {
+            if (sp > 0 && strcmp(stack[sp - 1], "..") != 0) sp--;
+            else if (!abs) stack[sp++] = start;
+            continue;
+        }
+        stack[sp++] = start;
+    }
+    char buf[PATH_MAX * 2]; size_t bn = 0;
+    if (drive) { buf[bn++] = dc; buf[bn++] = ':'; if (abs) buf[bn++] = sep; }
+    else if (abs) buf[bn++] = sep;
+    for (int i = 0; i < sp; i++) {
+        if (i) buf[bn++] = sep;
+        size_t sl = strlen(stack[i]);
+        if (bn + sl + 3 >= sizeof(buf)) break;
+        memcpy(buf + bn, stack[i], sl); bn += sl;
+    }
+    if (bn == 0) { buf[bn++] = '.'; }
+    else if (trailing && buf[bn - 1] != sep && !(drive && bn == 2 && abs)) buf[bn++] = sep;
+    buf[bn] = 0;
+    snprintf(out, outn, "%s", buf);
+    free(tmp);
+}
+static char *modn_path_join_argv(VM *vm, int argc, Value *argv, int win) {
+    char sep = win ? '\\' : '/';
+    char acc[PATH_MAX * 2]; acc[0] = 0;
+    for (int i = 0; i < argc; i++) {
+        char *p = modn_arg(vm, argc, argv, i);
+        if (vm_stopped(vm)) { free(p); return xstrdup(""); }
+        if (!*p) { free(p); continue; }
+        if (acc[0]) {
+            size_t al = strlen(acc);
+            if (al + 1 < sizeof(acc)) { acc[al] = sep; acc[al + 1] = 0; }
+        }
+        strncat(acc, p, sizeof(acc) - strlen(acc) - 1);
+        free(p);
+    }
+    char out[PATH_MAX * 2];
+    modn_path_norm(acc[0] ? acc : ".", win, out, sizeof(out));
+    return xstrdup(out);
+}
+static char *modn_path_resolve_argv(VM *vm, int argc, Value *argv, int win) {
+    char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof(cwd))) snprintf(cwd, sizeof(cwd), "/");
+    char acc[PATH_MAX * 2]; acc[0] = 0; int hit_abs = 0;
+    char sep = win ? '\\' : '/';
+    for (int i = argc - 1; i >= 0; i--) {
+        char *p = modn_arg(vm, argc, argv, i);
+        if (vm_stopped(vm)) { free(p); return xstrdup(""); }
+        if (!*p) { free(p); continue; }
+        char tmp[PATH_MAX * 2];
+        if (acc[0]) snprintf(tmp, sizeof(tmp), "%s%c%s", p, sep, acc);
+        else snprintf(tmp, sizeof(tmp), "%s", p);
+        snprintf(acc, sizeof(acc), "%s", tmp);
+        if (modn_abs(p, win)) { hit_abs = 1; free(p); break; }
+        free(p);
+    }
+    char joined[PATH_MAX * 2];
+    if (!hit_abs) { if (acc[0]) snprintf(joined, sizeof(joined), "%s%c%s", cwd, sep, acc); else snprintf(joined, sizeof(joined), "%s", cwd); }
+    else snprintf(joined, sizeof(joined), "%s", acc);
+    char out[PATH_MAX * 2]; modn_path_norm(joined, win, out, sizeof(out)); return xstrdup(out);
+}
+static char *modn_path_dirname_s(const char *p, int win) {
+    if (!p || !*p) return xstrdup(".");
+    char norm[PATH_MAX * 2]; modn_path_norm(p, win, norm, sizeof(norm));
+    char sep = win ? '\\' : '/';
+    size_t n = strlen(norm);
+    while (n > 1 && norm[n - 1] == sep) norm[--n] = 0;
+    if (n == 1 && norm[0] == sep) return xstrdup(norm);
+    if (win && n == 3 && norm[1] == ':' && norm[2] == sep) return xstrdup(norm);
+    char *q = strrchr(norm, sep);
+    if (!q) return xstrdup(".");
+    if (q == norm) { norm[1] = 0; return xstrdup(norm); }
+    *q = 0;
+    return xstrdup(norm);
+}
+static char *modn_path_basename_s(const char *p, const char *ext, int win) {
+    if (!p || !*p) return xstrdup("");
+    char norm[PATH_MAX * 2]; modn_path_norm(p, win, norm, sizeof(norm));
+    char sep = win ? '\\' : '/';
+    size_t n = strlen(norm);
+    while (n > 1 && norm[n - 1] == sep) norm[--n] = 0;
+    char *q = strrchr(norm, sep);
+    char *b = q ? q + 1 : norm;
+    char *r = xstrdup(b);
+    if (ext && *ext) {
+        size_t bl = strlen(r), el = strlen(ext);
+        if (bl >= el && !strcmp(r + bl - el, ext)) r[bl - el] = 0;
+    }
+    return r;
+}
+static char *modn_path_extname_s(const char *p, int win) {
+    if (!p || !*p) return xstrdup("");
+    char norm[PATH_MAX * 2]; modn_path_norm(p, win, norm, sizeof(norm));
+    char sep = win ? '\\' : '/';
+    size_t n = strlen(norm);
+    while (n > 1 && norm[n - 1] == sep) norm[--n] = 0;
+    char *q = strrchr(norm, sep);
+    char *b = q ? q + 1 : norm;
+    char *dot = strrchr(b, '.');
+    if (!dot || dot == b) return xstrdup("");
+    return xstrdup(dot);
+}
+static char *modn_path_relative(const char *from, const char *to, int win) {
+    char af[PATH_MAX * 2], at[PATH_MAX * 2];
+    modn_path_norm(from, win, af, sizeof(af));
+    modn_path_norm(to, win, at, sizeof(at));
+    char sep = win ? '\\' : '/';
+    if (!strcmp(af, at)) return xstrdup("");
+    const char *fp[512], *tp[512]; int fn = 0, tn = 0;
+    char *fa = xstrdup(af), *ta = xstrdup(at);
+    for (char *s = strtok(fa, win ? "/\\" : "/"); s; s = strtok(NULL, win ? "/\\" : "/")) if (fn < 512) fp[fn++] = s;
+    for (char *s = strtok(ta, win ? "/\\" : "/"); s; s = strtok(NULL, win ? "/\\" : "/")) if (tn < 512) tp[tn++] = s;
+    int c = 0; while (c < fn && c < tn && !strcmp(fp[c], tp[c])) c++;
+    char out[PATH_MAX * 2]; out[0] = 0;
+    for (int i = c; i < fn; i++) { strncat(out, "..", sizeof(out) - strlen(out) - 1); strncat(out, (char[]){sep,0}, sizeof(out) - strlen(out) - 1); }
+    for (int i = c; i < tn; i++) { strncat(out, tp[i], sizeof(out) - strlen(out) - 1); if (i + 1 < tn) strncat(out, (char[]){sep,0}, sizeof(out) - strlen(out) - 1); }
+    free(fa); free(ta);
+    char norm[PATH_MAX * 2]; modn_path_norm(out[0] ? out : ".", win, norm, sizeof(norm));
+    if (!strcmp(norm, ".")) return xstrdup("");
+    return xstrdup(norm);
+}
+/* ---------- fs helpers ---------- */
+static int modn_mkdir_p(const char *path, mode_t mode) {
+    char tmp[PATH_MAX]; snprintf(tmp, sizeof(tmp), "%s", path);
+    size_t n = strlen(tmp);
+    while (n > 1 && tmp[n - 1] == '/') tmp[--n] = 0;
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = 0; if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -1; *p = '/'; }
+    }
+    if (mkdir(tmp, mode) != 0) { if (errno == EEXIST) { struct stat st; if (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) return 0; } return -1; }
+    return 0;
+}
+static Value modn_stat_obj(VM *vm, const struct stat *st) {
+    Obj *o = obj_new(OBJ_OBJECT);
+    obj_set(o, "dev", v_num((double)st->st_dev)); obj_set(o, "ino", v_num((double)st->st_ino));
+    obj_set(o, "mode", v_num((double)st->st_mode)); obj_set(o, "nlink", v_num((double)st->st_nlink));
+    obj_set(o, "uid", v_num((double)st->st_uid)); obj_set(o, "gid", v_num((double)st->st_gid));
+    obj_set(o, "rdev", v_num((double)st->st_rdev)); obj_set(o, "size", v_num((double)st->st_size));
+    obj_set(o, "blksize", v_num((double)st->st_blksize)); obj_set(o, "blocks", v_num((double)st->st_blocks));
+    obj_set(o, "atimeMs", v_num((double)st->st_atime * 1000.0)); obj_set(o, "mtimeMs", v_num((double)st->st_mtime * 1000.0));
+    obj_set(o, "ctimeMs", v_num((double)st->st_ctime * 1000.0)); obj_set(o, "birthtimeMs", v_num((double)st->st_ctime * 1000.0));
+    obj_set(o, "atime", v_str("")); obj_set(o, "mtime", v_str("")); obj_set(o, "ctime", v_str("")); obj_set(o, "birthtime", v_str(""));
+    int kind = S_ISREG(st->st_mode) ? 1 : S_ISDIR(st->st_mode) ? 2 : S_ISLNK(st->st_mode) ? 3 : S_ISFIFO(st->st_mode) ? 4 : S_ISSOCK(st->st_mode) ? 5 : S_ISCHR(st->st_mode) ? 6 : S_ISBLK(st->st_mode) ? 7 : 0;
+    const char *names[] = {"isFile","isDirectory","isSymbolicLink","isFIFO","isSocket","isCharacterDevice","isBlockDevice","isOther"};
+    int kinds[] = {1,2,3,4,5,6,7,0};
+    for (int i = 0; i < 8; i++) {
+        (void)kinds;
+        Value fv = modn_new_fn(names[i], 1000 + kind);
+        obj_set(o, names[i], fv);
+    }
+    return v_obj(o);
+}
+static int modn_read_all(const char *path, char **out, size_t *outn) {
+    int fd = open(path, O_RDONLY); if (fd < 0) return -1;
+    size_t cap = 4096, n = 0; char *buf = xmalloc(cap + 1);
+    for (;;) {
+        if (n + 4096 > cap) { cap *= 2; buf = xrealloc(buf, cap + 1); }
+        ssize_t r = read(fd, buf + n, 4096);
+        if (r < 0) { int e = errno; close(fd); free(buf); errno = e; return -1; }
+        if (r == 0) break; n += (size_t)r;
+    }
+    close(fd); buf[n] = 0; *out = buf; if (outn) *outn = n; return 0;
+}
+/* ---------- URL helpers ---------- */
+static int modn_hex(int c) { if (c >= '0' && c <= '9') return c - '0'; if (c >= 'a' && c <= 'f') return c - 'a' + 10; if (c >= 'A' && c <= 'F') return c - 'A' + 10; return -1; }
+static char *modn_pct_decode(const char *s) {
+    size_t n = strlen(s); char *o = xmalloc(n + 1); size_t j = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '%' && i + 2 < n && modn_hex(s[i+1]) >= 0 && modn_hex(s[i+2]) >= 0) { o[j++] = (char)((modn_hex(s[i+1]) << 4) | modn_hex(s[i+2])); i += 2; }
+        else o[j++] = s[i];
+    }
+    o[j] = 0; return o;
+}
+static char *modn_pct_encode(const char *s) {
+    static const char *hexd = "0123456789ABCDEF";
+    size_t n = strlen(s); char *o = xmalloc(n * 3 + 1); size_t j = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '/') o[j++] = (char)c;
+        else { o[j++] = '%'; o[j++] = hexd[c >> 4]; o[j++] = hexd[c & 15]; }
+    }
+    o[j] = 0; return o;
+}
+static Obj *modn_make_url_obj(VM *vm, const char *href) {
+    Obj *o = obj_new(OBJ_OBJECT);
+    obj_set(o, "href", v_str(href));
+    obj_set(o, "origin", v_str("null"));
+    obj_set(o, "protocol", v_str("file:"));
+    obj_set(o, "username", v_str("")); obj_set(o, "password", v_str(""));
+    obj_set(o, "host", v_str("")); obj_set(o, "hostname", v_str("")); obj_set(o, "port", v_str(""));
+    const char *p = strlen(href) >= 7 && !strncmp(href, "file://", 7) ? href + 7 : href;
+    char path[PATH_MAX * 2]; snprintf(path, sizeof(path), "%s", p);
+    char *q = strpbrk(path, "?#"); if (q) *q = 0;
+    char *dec = modn_pct_decode(path);
+    obj_set(o, "pathname", v_str(path)); free(dec);
+    obj_set(o, "search", v_str("")); obj_set(o, "hash", v_str(""));
+    Value tv = modn_new_fn("toString", 2000);
+    tv.u.o->helper_items = v_obj(o);
+    obj_set(o, "toString", tv);
+    Value tj = modn_new_fn("toJSON", 2000);
+    tj.u.o->helper_items = v_obj(o);
+    obj_set(o, "toJSON", tj);
+    return o;
+}
+/* ---------- module factory ---------- */
+static Obj *modn_get_builtin_map(VM *vm) {
+    Obj *cache = mod_cjs_cache_get(vm, 1);
+    Value mv = get_property(vm, v_obj(cache), "\001node_builtins");
+    if (mv.t == V_OBJ && mv.u.o) return mv.u.o;
+    Obj *m = obj_new(OBJ_OBJECT);
+    obj_set(cache, "\001node_builtins", v_obj(m));
+    return m;
+}
+static const char *mod_node_builtin_name(const char *spec) {
+    if (!spec) return NULL;
+    if (!strncmp(spec, "node:", 5)) spec += 5;
+    static const char *names[] = {"fs","path","url","os","module","process","fs/promises",NULL};
+    for (int i = 0; names[i]; i++) if (!strcmp(spec, names[i])) return names[i];
+    return NULL;
+}
+static int mod_is_node_builtin(const char *spec) { return mod_node_builtin_name(spec) != NULL; }
+static Obj *modn_make_path(VM *vm, int win) {
+    Obj *p = obj_new(OBJ_OBJECT);
+    double w = win ? 1 : 0;
+    obj_set(p, "sep", v_str(win ? "\\" : "/"));
+    obj_set(p, "delimiter", v_str(win ? ";" : ":"));
+    const char *names[] = {"normalize","join","resolve","dirname","basename","extname","relative","isAbsolute","parse","format","toNamespacedPath","matchesGlob",NULL};
+    for (int i = 0; names[i]; i++) modn_def(p, names[i], 3000 + w);
+    return p;
+}
+static Obj *modn_make_fs(VM *vm) {
+    Obj *f = obj_new(OBJ_OBJECT);
+    const char *names[] = {"readFileSync","writeFileSync","appendFileSync","existsSync","mkdirSync","rmdirSync","rmSync","unlinkSync","renameSync","copyFileSync","realpathSync","statSync","lstatSync","readdirSync","mkdtempSync","chmodSync","accessSync","truncateSync","readlinkSync","symlinkSync",NULL};
+    for (int i = 0; names[i]; i++) modn_def(f, names[i], 0);
+    Obj *c = obj_new(OBJ_OBJECT);
+    obj_set(c, "F_OK", v_num(0)); obj_set(c, "R_OK", v_num(4)); obj_set(c, "W_OK", v_num(2)); obj_set(c, "X_OK", v_num(1));
+    obj_set(c, "O_RDONLY", v_num(O_RDONLY)); obj_set(c, "O_WRONLY", v_num(O_WRONLY)); obj_set(c, "O_RDWR", v_num(O_RDWR));
+    obj_set(c, "O_CREAT", v_num(O_CREAT)); obj_set(c, "O_TRUNC", v_num(O_TRUNC)); obj_set(c, "O_APPEND", v_num(O_APPEND));
+    obj_set(c, "COPYFILE_EXCL", v_num(1)); obj_set(c, "COPYFILE_FICLONE", v_num(2));
+    obj_set(f, "constants", v_obj(c));
+    obj_set(f, "F_OK", v_num(0)); obj_set(f, "R_OK", v_num(4)); obj_set(f, "W_OK", v_num(2)); obj_set(f, "X_OK", v_num(1));
+    return f;
+}
+static Obj *modn_make_os(VM *vm) {
+    Obj *o = obj_new(OBJ_OBJECT);
+    struct utsname u; memset(&u, 0, sizeof(u)); uname(&u);
+    const char *arch = "x64";
+#ifdef __aarch64__
+    arch = "arm64";
+#elif defined(__i386__)
+    arch = "ia32";
+#elif defined(__arm__)
+    arch = "arm";
+#elif defined(__riscv)
+    arch = "riscv64";
+#elif defined(__loongarch64)
+    arch = "loong64";
+#endif
+    obj_set(o, "EOL", v_str("\n")); obj_set(o, "platform", v_str("linux")); obj_set(o, "arch", v_str(arch));
+    obj_set(o, "type", v_str(u.sysname[0] ? u.sysname : "Linux"));
+    obj_set(o, "release", v_str(u.release)); obj_set(o, "version", v_str(u.version));
+    obj_set(o, "machine", v_str(u.machine));
+    char hn[256]; if (gethostname(hn, sizeof(hn)) != 0) snprintf(hn, sizeof(hn), "localhost"); hn[sizeof(hn)-1] = 0;
+    obj_set(o, "hostname", v_str(hn));
+    const char *home = getenv("HOME"); obj_set(o, "homedir", v_str(home ? home : "/root"));
+    const char *tmp = getenv("TMPDIR"); obj_set(o, "tmpdir", v_str(tmp && *tmp ? tmp : "/tmp"));
+    obj_set(o, "devNull", v_str("/dev/null"));
+    obj_set(o, "endianness", v_str("LE"));
+    const char *names[] = {"tmpdir","homedir","hostname","release","version","type","machine","arch","platform","cpus","totalmem","freemem","uptime","loadavg","networkInterfaces","userInfo","constants",NULL};
+    for (int i = 0; names[i]; i++) modn_def(o, names[i], 0);
+    return o;
+}
+static Obj *modn_make_module(VM *vm) {
+    Obj *m = obj_new(OBJ_OBJECT);
+    Obj *names = obj_new(OBJ_ARRAY);
+    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process",NULL};
+    for (int i = 0; bnames[i]; i++) array_push_raw(names, v_str(bnames[i]));
+    obj_set(m, "builtinModules", v_obj(names));
+    modn_def(m, "isBuiltin", 0);
+    modn_def(m, "createRequire", 0);
+    obj_set(m, "syncBuiltinESMExports", v_obj(modn_new_fn("noop", 0).u.o));
+    Obj *modcls = obj_new(OBJ_OBJECT);
+    obj_set(modcls, "_cache", v_undef());
+    obj_set(modcls, "_extensions", v_obj(obj_new(OBJ_OBJECT)));
+    obj_set(modcls, "isBuiltin", modn_new_fn("isBuiltin", 0));
+    obj_set(m, "Module", v_obj(modcls));
+    return m;
+}
+static Value mod_node_builtin_exports(VM *vm, const char *spec) {
+    const char *name = mod_node_builtin_name(spec);
+    if (!name) return v_undef();
+    Obj *map = modn_get_builtin_map(vm);
+    Value cached = get_property(vm, v_obj(map), name);
+    if (cached.t == V_OBJ && cached.u.o) return cached;
+    Obj *exp = NULL;
+    if (!strcmp(name, "path")) {
+        Obj *pp = modn_make_path(vm, 0), *pw = modn_make_path(vm, 1);
+        obj_set(pp, "posix", v_obj(pp)); obj_set(pp, "win32", v_obj(pw));
+        obj_set(pw, "posix", v_obj(pp)); obj_set(pw, "win32", v_obj(pw));
+        exp = pp;
+    } else if (!strcmp(name, "fs") || !strcmp(name, "fs/promises")) exp = modn_make_fs(vm);
+    else if (!strcmp(name, "url")) {
+        exp = obj_new(OBJ_OBJECT);
+        exp->proto = vm->object_proto;
+        modn_def(exp, "fileURLToPath", 0);
+        modn_def(exp, "pathToFileURL", 0);
+        modn_def(exp, "format", 0);
+        modn_def(exp, "resolve", 0);
+        Value uv = env_get_checked(vm->global, "URL", 0);
+        if (uv.t != V_UNDEF) obj_set(exp, "URL", uv);
+        Value sv = env_get_checked(vm->global, "URLSearchParams", 0);
+        if (sv.t != V_UNDEF) obj_set(exp, "URLSearchParams", sv);
+    } else if (!strcmp(name, "os")) exp = modn_make_os(vm);
+    else if (!strcmp(name, "module")) exp = modn_make_module(vm);
+    else if (!strcmp(name, "process")) {
+        Value pv = env_get_checked(vm->global, "process", 0);
+        if (pv.t == V_OBJ && pv.u.o) exp = pv.u.o;
+        else exp = obj_new(OBJ_OBJECT);
+    }
+    if (!exp) exp = obj_new(OBJ_OBJECT);
+    obj_set(map, name, v_obj(exp));
+    return v_obj(exp);
+}
+static Value mod_node_require_builtin(VM *vm, const char *spec) {
+    return mod_node_builtin_exports(vm, spec);
+}
+static Value mod_node_builtin_esm(VM *vm, const char *spec) {
+    const char *name = mod_node_builtin_name(spec);
+    if (!name) return v_undef();
+    if (!vm->module_cache) { vm->module_cache = obj_new(OBJ_OBJECT); vm->module_cache->proto = NULL; vm->module_cache->proto_is_null_explicit = 1; }
+    char key[128]; snprintf(key, sizeof(key), "node\001%s", name);
+    Value cv = get_property(vm, v_obj(vm->module_cache), key);
+    if (cv.t == V_OBJ && cv.u.o) return cv;
+    Value ev = mod_node_builtin_exports(vm, name);
+    Obj *ns = obj_new(OBJ_OBJECT);
+    ns->proto = NULL; ns->proto_is_null_explicit = 1; ns->is_module_namespace = 1;
+    obj_define_data(ns, "Symbol.\037toStringTag", v_str("Module"), 0, 0, 0);
+    obj_define_data(ns, "default", ev, 0, 1, 0);
+    if (ev.t == V_OBJ && ev.u.o) {
+        for (Prop *pr = ev.u.o->props; pr; pr = pr->next) {
+            if (!pr->key || pr->accessor || !*pr->key || !strcmp(pr->key, "default") || !strncmp(pr->key, "Symbol.", 7)) continue;
+            if (!obj_find_prop(ns, pr->key)) obj_define_data(ns, pr->key, pr->val, 0, 1, 0);
+        }
+    }
+    ns->non_extensible = 1;
+    obj_set(vm->module_cache, key, v_obj(ns));
+    return v_obj(ns);
+}
+static void mod_node_init_process(VM *vm) {
+    if (!vm || !vm->global) return;
+    Obj *p = obj_new(OBJ_OBJECT);
+    p->proto = vm->object_proto;
+    obj_set(p, "title", v_str("c-JSC"));
+    obj_set(p, "version", v_str("v22.0.0"));
+    obj_set(p, "versions", v_obj(obj_new(OBJ_OBJECT)));
+    obj_set(p, "platform", v_str("linux"));
+    struct utsname u; memset(&u, 0, sizeof(u)); uname(&u);
+    const char *arch = "x64";
+#ifdef __aarch64__
+    arch = "arm64";
+#endif
+    obj_set(p, "arch", v_str(arch));
+    obj_set(p, "pid", v_num((double)getpid()));
+    obj_set(p, "ppid", v_num((double)getppid()));
+    char exe[PATH_MAX]; ssize_t el = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (el > 0) { exe[el] = 0; obj_set(p, "execPath", v_str(exe)); } else obj_set(p, "execPath", v_str("c-JSC"));
+    obj_set(p, "argv0", v_str("c-JSC"));
+    Obj *argv = obj_new(OBJ_ARRAY); array_push_raw(argv, v_str("c-JSC")); obj_set(p, "argv", v_obj(argv));
+    Obj *env = obj_new(OBJ_OBJECT);
+    extern char **environ;
+    if (environ) for (char **e = environ; *e; e++) {
+        const char *eq = strchr(*e, '='); if (!eq) continue;
+        size_t kl = (size_t)(eq - *e); if (kl > 500) continue;
+        char key[512]; memcpy(key, *e, kl); key[kl] = 0;
+        obj_set(env, key, v_str(eq + 1));
+    }
+    obj_set(p, "env", v_obj(env));
+    const char *names[] = {"cwd","chdir","exit","nextTick","uptime","hrtime","memoryUsage","emitWarning","on","binding",NULL};
+    for (int i = 0; names[i]; i++) modn_def(p, names[i], 0);
+    Obj *out = obj_new(OBJ_OBJECT);
+    obj_set(out, "write", modn_new_fn("stdout.write", 0));
+    obj_set(p, "stdout", v_obj(out));
+    Obj *err = obj_new(OBJ_OBJECT);
+    obj_set(err, "write", modn_new_fn("stderr.write", 0));
+    obj_set(p, "stderr", v_obj(err));
+    env_define(vm->global, "process", v_obj(p));
+    if (vm->global_object) obj_set(vm->global_object, "process", v_obj(p));
+}
+static int modn_rm_rf(const char *path, int force) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (force && errno == ENOENT) return 0;
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode)) return unlink(path);
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char child[PATH_MAX];
+        if (snprintf(child, sizeof(child), "%s/%s", path, de->d_name) >= (int)sizeof(child)) continue;
+        modn_rm_rf(child, force);
+    }
+    closedir(d);
+    return rmdir(path);
+}
+static Value mod_node_builtin_native(VM *vm, int argc, Value *argv) {
+    Obj *fn = vm->active_native;
+    const char *name = (fn && fn->name) ? fn->name : "";
+    double mode = (fn && fn->helper_items.t == V_NUM) ? fn->helper_items.u.n : 0;
+    if (fn && fn->helper_items.t == V_OBJ && (!strcmp(name, "toString") || !strcmp(name, "toJSON"))) {
+        Obj *self = fn->helper_items.u.o;
+        Value hv = get_property(vm, v_obj(self), "href");
+        if (!strcmp(name, "toJSON")) obj_set(self, "toJSON", hv);
+        return hv;
+    }
+    /* statSync result predicates */
+    if (mode >= 1000 && mode < 2000) {
+        int k = (int)(mode - 1000);
+        int want = 0;
+        if (!strcmp(name, "isFile")) want = 1;
+        else if (!strcmp(name, "isDirectory")) want = 2;
+        else if (!strcmp(name, "isSymbolicLink")) want = 3;
+        else if (!strcmp(name, "isFIFO")) want = 4;
+        else if (!strcmp(name, "isSocket")) want = 5;
+        else if (!strcmp(name, "isCharacterDevice")) want = 6;
+        else if (!strcmp(name, "isBlockDevice")) want = 7;
+        else if (!strcmp(name, "isOther")) want = 0;
+        return v_bool(k == want);
+    }
+    /* path */
+    if (mode >= 3000 && mode < 3001) {
+        int win = mode >= 3000.5 ? 1 : 0;
+        char out[PATH_MAX * 2];
+        if (!strcmp(name, "normalize")) {
+            char *p = modn_arg(vm, argc, argv, 0);
+            modn_path_norm(p, win, out, sizeof(out)); free(p);
+            return v_str(out);
+        }
+        if (!strcmp(name, "join")) { char *r = modn_path_join_argv(vm, argc, argv, win); Value v = v_str(r); free(r); return v; }
+        if (!strcmp(name, "resolve")) { char *r = modn_path_resolve_argv(vm, argc, argv, win); Value v = v_str(r); free(r); return v; }
+        if (!strcmp(name, "dirname")) { char *p = modn_arg(vm, argc, argv, 0); char *r = modn_path_dirname_s(p, win); free(p); Value v = v_str(r); free(r); return v; }
+        if (!strcmp(name, "basename")) { char *p = modn_arg(vm, argc, argv, 0); char *e = argc > 1 ? modn_arg(vm, argc, argv, 1) : xstrdup(""); char *r = modn_path_basename_s(p, e, win); free(p); free(e); Value v = v_str(r); free(r); return v; }
+        if (!strcmp(name, "extname")) { char *p = modn_arg(vm, argc, argv, 0); char *r = modn_path_extname_s(p, win); free(p); Value v = v_str(r); free(r); return v; }
+        if (!strcmp(name, "isAbsolute")) { char *p = modn_arg(vm, argc, argv, 0); int b = modn_abs(p, win) != 0; free(p); return v_bool(b); }
+        if (!strcmp(name, "relative")) {
+            char *a = modn_arg(vm, argc, argv, 0), *b = modn_arg(vm, argc, argv, 1);
+            Value va = v_str(a), vb = v_str(b);
+            char *ra = modn_path_resolve_argv(vm, 1, &va, win);
+            char *rb = modn_path_resolve_argv(vm, 1, &vb, win);
+            char *r = modn_path_relative(ra, rb, win);
+            free(a); free(b); free(ra); free(rb); Value v = v_str(r); free(r); return v;
+        }
+        if (!strcmp(name, "parse")) {
+            char *p = modn_arg(vm, argc, argv, 0);
+            modn_path_norm(p, win, out, sizeof(out));
+            char *base = modn_path_basename_s(out, "", win);
+            char *ext = modn_path_extname_s(out, win);
+            char *dir = modn_path_dirname_s(out, win);
+            Obj *o = obj_new(OBJ_OBJECT);
+            char root[8]; root[0] = 0;
+            if (modn_abs(out, win) == 1) snprintf(root, sizeof(root), "%c", win ? '\\' : '/');
+            if (win && strlen(out) >= 2 && out[1] == ':') { root[0] = out[0]; root[1] = ':'; root[2] = win ? '\\' : '/'; root[3] = 0; }
+            obj_set(o, "root", v_str(root));
+            obj_set(o, "dir", v_str(dir));
+            obj_set(o, "base", v_str(base));
+            obj_set(o, "ext", v_str(ext));
+            char nm[PATH_MAX]; snprintf(nm, sizeof(nm), "%s", base);
+            size_t bl = strlen(nm), el = strlen(ext); if (el && bl >= el) nm[bl - el] = 0;
+            obj_set(o, "name", v_str(nm));
+            free(p); free(base); free(ext); free(dir);
+            return v_obj(o);
+        }
+        if (!strcmp(name, "format")) {
+            if (argc < 1 || argv[0].t != V_OBJ || !argv[0].u.o) return v_str("");
+            Obj *o = argv[0].u.o;
+            char buf[PATH_MAX * 2]; buf[0] = 0;
+            Value dv = get_property(vm, v_obj(o), "dir"), rv = get_property(vm, v_obj(o), "root");
+            Value bv = get_property(vm, v_obj(o), "base"), nv = get_property(vm, v_obj(o), "name"), ev = get_property(vm, v_obj(o), "ext");
+            char *ds = (dv.t == V_STR && dv.u.s) ? xstrdup(dv.u.s) : xstrdup("");
+            char *rs = (rv.t == V_STR && rv.u.s) ? xstrdup(rv.u.s) : xstrdup("");
+            char *bs = (bv.t == V_STR && bv.u.s) ? xstrdup(bv.u.s) : xstrdup("");
+            char *ns = (nv.t == V_STR && nv.u.s) ? xstrdup(nv.u.s) : xstrdup("");
+            char *es = (ev.t == V_STR && ev.u.s) ? xstrdup(ev.u.s) : xstrdup("");
+            if (bs && *bs) snprintf(buf, sizeof(buf), "%s", bs);
+            else snprintf(buf, sizeof(buf), "%s%s%s", ns ? ns : "", es ? es : "", "");
+            char joined[PATH_MAX * 2];
+            const char *pre = (ds && *ds) ? ds : ((rs && *rs) ? rs : "");
+            if (pre && *pre) snprintf(joined, sizeof(joined), "%s%s%s", pre, (win ? "\\" : "/"), buf);
+            else snprintf(joined, sizeof(joined), "%s", buf);
+            modn_path_norm(joined, win, out, sizeof(out));
+            free(ds); free(rs); free(bs); free(ns); free(es);
+            return v_str(out);
+        }
+        if (!strcmp(name, "toNamespacedPath")) { char *p = modn_arg(vm, argc, argv, 0); Value v = v_str(p); free(p); return v; }
+        if (!strcmp(name, "matchesGlob")) return v_bool(0);
+        return v_undef();
+    }
+    if (mode >= 3001 && mode < 3002) {
+        int win = 1;
+        char out[PATH_MAX * 2];
+        if (!strcmp(name, "normalize") || !strcmp(name, "join") || !strcmp(name, "resolve") || !strcmp(name, "dirname") || !strcmp(name, "basename") || !strcmp(name, "extname") || !strcmp(name, "isAbsolute") || !strcmp(name, "relative")) {
+            /* adjust helper mode to posix logic by using local implementation with win=1 */
+            if (!strcmp(name, "normalize")) { char *p = modn_arg(vm, argc, argv, 0); modn_path_norm(p, win, out, sizeof(out)); free(p); return v_str(out); }
+            if (!strcmp(name, "join")) { char *r = modn_path_join_argv(vm, argc, argv, win); Value v = v_str(r); free(r); return v; }
+            if (!strcmp(name, "resolve")) { char *r = modn_path_resolve_argv(vm, argc, argv, win); Value v = v_str(r); free(r); return v; }
+            if (!strcmp(name, "dirname")) { char *p = modn_arg(vm, argc, argv, 0); char *r = modn_path_dirname_s(p, win); free(p); Value v = v_str(r); free(r); return v; }
+            if (!strcmp(name, "basename")) { char *p = modn_arg(vm, argc, argv, 0); char *e = argc > 1 ? modn_arg(vm, argc, argv, 1) : xstrdup(""); char *r = modn_path_basename_s(p, e, win); free(p); free(e); Value v = v_str(r); free(r); return v; }
+            if (!strcmp(name, "extname")) { char *p = modn_arg(vm, argc, argv, 0); char *r = modn_path_extname_s(p, win); free(p); Value v = v_str(r); free(r); return v; }
+            if (!strcmp(name, "isAbsolute")) { char *p = modn_arg(vm, argc, argv, 0); int b = modn_abs(p, win) != 0; free(p); return v_bool(b); }
+            if (!strcmp(name, "relative")) { char *a = modn_arg(vm, argc, argv, 0), *b = modn_arg(vm, argc, argv, 1); char *r = modn_path_relative(a, b, win); free(a); free(b); Value v = v_str(r); free(r); return v; }
+        }
+        if (!strcmp(name, "parse")) {
+            char *p = modn_arg(vm, argc, argv, 0);
+            modn_path_norm(p, win, out, sizeof(out));
+            char *base = modn_path_basename_s(out, "", win);
+            char *ext = modn_path_extname_s(out, win);
+            char *dir = modn_path_dirname_s(out, win);
+            Obj *o = obj_new(OBJ_OBJECT);
+            char root[8]; root[0] = 0;
+            if (win && strlen(out) >= 2 && out[1] == ':') { root[0] = out[0]; root[1] = ':'; root[2] = '\\'; root[3] = 0; }
+            obj_set(o, "root", v_str(root)); obj_set(o, "dir", v_str(dir));
+            obj_set(o, "base", v_str(base)); obj_set(o, "ext", v_str(ext));
+            char nm[PATH_MAX]; snprintf(nm, sizeof(nm), "%s", base);
+            size_t bl = strlen(nm), el = strlen(ext); if (el && bl >= el) nm[bl - el] = 0;
+            obj_set(o, "name", v_str(nm));
+            free(p); free(base); free(ext); free(dir);
+            return v_obj(o);
+        }
+        if (!strcmp(name, "format")) {
+            if (argc < 1 || argv[0].t != V_OBJ || !argv[0].u.o) return v_str("");
+            Obj *o = argv[0].u.o;
+            Value dv = get_property(vm, v_obj(o), "dir"), rv = get_property(vm, v_obj(o), "root");
+            Value bv = get_property(vm, v_obj(o), "base"), nv = get_property(vm, v_obj(o), "name"), ev = get_property(vm, v_obj(o), "ext");
+            char *ds = (dv.t == V_STR && dv.u.s) ? xstrdup(dv.u.s) : xstrdup("");
+            char *rs = (rv.t == V_STR && rv.u.s) ? xstrdup(rv.u.s) : xstrdup("");
+            char *bs = (bv.t == V_STR && bv.u.s) ? xstrdup(bv.u.s) : xstrdup("");
+            char *ns = (nv.t == V_STR && nv.u.s) ? xstrdup(nv.u.s) : xstrdup("");
+            char *es = (ev.t == V_STR && ev.u.s) ? xstrdup(ev.u.s) : xstrdup("");
+            char buf[PATH_MAX * 2]; buf[0] = 0;
+            if (bs && *bs) snprintf(buf, sizeof(buf), "%s", bs);
+            else snprintf(buf, sizeof(buf), "%s%s", ns ? ns : "", es ? es : "");
+            char joined[PATH_MAX * 2]; const char *pre = (ds && *ds) ? ds : ((rs && *rs) ? rs : "");
+            if (pre && *pre) snprintf(joined, sizeof(joined), "%s\\%s", pre, buf);
+            else snprintf(joined, sizeof(joined), "%s", buf);
+            modn_path_norm(joined, win, out, sizeof(out));
+            free(ds); free(rs); free(bs); free(ns); free(es);
+            return v_str(out);
+        }
+        return v_undef();
+    }
+    /* fs */
+    if (!strcmp(name, "readFileSync")) {
+        char *p = modn_arg(vm, argc, argv, 0);
+        char *buf = NULL; size_t n = 0;
+        if (modn_read_all(p, &buf, &n) != 0) { modn_throw_errno(vm, "open", p, errno); free(p); return v_undef(); }
+        free(p); Value out = v_str(buf); free(buf); return out;
+    }
+    if (!strcmp(name, "writeFileSync") || !strcmp(name, "appendFileSync")) {
+        char *p = modn_arg(vm, argc, argv, 0);
+        char *data = modn_arg(vm, argc, argv, 1);
+        int flags = !strcmp(name, "writeFileSync") ? (O_WRONLY | O_CREAT | O_TRUNC) : (O_WRONLY | O_CREAT | O_APPEND);
+        int fd = open(p, flags, 0666);
+        if (fd < 0) { modn_throw_errno(vm, "open", p, errno); free(p); free(data); return v_undef(); }
+        size_t dl = strlen(data), off = 0; int err = 0;
+        while (off < dl) { ssize_t w = write(fd, data + off, dl - off); if (w < 0) { err = errno; break; } off += (size_t)w; }
+        close(fd);
+        if (err) modn_throw_errno(vm, "write", p, err);
+        free(p); free(data); return v_undef();
+    }
+    if (!strcmp(name, "existsSync")) {
+        char *p = modn_arg(vm, argc, argv, 0); int ok = access(p, F_OK) == 0; free(p); return v_bool(ok);
+    }
+    if (!strcmp(name, "mkdirSync")) {
+        char *p = modn_arg(vm, argc, argv, 0);
+        int rec = 0; mode_t md = 0777;
+        if (argc > 1 && argv[1].t == V_OBJ && argv[1].u.o) {
+            Value rv = get_property(vm, argv[1], "recursive");
+            if (!vm_stopped(vm)) rec = value_to_bool(rv);
+            Value mv = get_property(vm, argv[1], "mode");
+            if (!vm_stopped(vm) && mv.t != V_UNDEF) md = (mode_t)mv.u.n;
+        }
+        int rc = rec ? modn_mkdir_p(p, md) : mkdir(p, md);
+        if (rc != 0) { modn_throw_errno(vm, "mkdir", p, errno); free(p); return v_undef(); }
+        free(p); return rec ? v_undef() : v_undef();
+    }
+    if (!strcmp(name, "rmdirSync")) {
+        char *p = modn_arg(vm, argc, argv, 0);
+        int rec = 0;
+        if (argc > 1 && argv[1].t == V_OBJ && argv[1].u.o) rec = value_to_bool(get_property(vm, argv[1], "recursive"));
+        int rc = rec ? modn_rm_rf(p, 0) : rmdir(p);
+        if (rc != 0) { modn_throw_errno(vm, "rmdir", p, errno); free(p); return v_undef(); }
+        free(p); return v_undef();
+    }
+    if (!strcmp(name, "rmSync")) {
+        char *p = modn_arg(vm, argc, argv, 0); int force = 0; int rec = 0;
+        if (argc > 1 && argv[1].t == V_OBJ && argv[1].u.o) { force = value_to_bool(get_property(vm, argv[1], "force")); rec = value_to_bool(get_property(vm, argv[1], "recursive")); }
+        int rc = rec ? modn_rm_rf(p, force) : unlink(p);
+        if (rc != 0) { if (force && errno == ENOENT) { free(p); return v_undef(); } modn_throw_errno(vm, "rm", p, errno); free(p); return v_undef(); }
+        free(p); return v_undef();
+    }
+    if (!strcmp(name, "unlinkSync")) {
+        char *p = modn_arg(vm, argc, argv, 0);
+        if (unlink(p) != 0) { modn_throw_errno(vm, "unlink", p, errno); free(p); return v_undef(); }
+        free(p); return v_undef();
+    }
+    if (!strcmp(name, "renameSync")) {
+        char *a = modn_arg(vm, argc, argv, 0), *b = modn_arg(vm, argc, argv, 1);
+        if (rename(a, b) != 0) { modn_throw_errno(vm, "rename", a, errno); free(a); free(b); return v_undef(); }
+        free(a); free(b); return v_undef();
+    }
+    if (!strcmp(name, "copyFileSync")) {
+        char *a = modn_arg(vm, argc, argv, 0), *b = modn_arg(vm, argc, argv, 1);
+        char *buf = NULL; size_t n = 0;
+        if (modn_read_all(a, &buf, &n) != 0) { modn_throw_errno(vm, "open", a, errno); free(a); free(b); return v_undef(); }
+        int fd = open(b, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd < 0) { modn_throw_errno(vm, "open", b, errno); free(a); free(b); free(buf); return v_undef(); }
+        size_t off = 0; int err = 0;
+        while (off < n) { ssize_t w = write(fd, buf + off, n - off); if (w < 0) { err = errno; break; } off += (size_t)w; }
+        close(fd); if (err) modn_throw_errno(vm, "write", b, err);
+        free(a); free(b); free(buf); return v_undef();
+    }
+    if (!strcmp(name, "realpathSync")) {
+        char *p = modn_arg(vm, argc, argv, 0); char out[PATH_MAX];
+        if (!realpath(p, out)) { modn_throw_errno(vm, "realpath", p, errno); free(p); return v_undef(); }
+        free(p); return v_str(out);
+    }
+    if (!strcmp(name, "statSync") || !strcmp(name, "lstatSync")) {
+        char *p = modn_arg(vm, argc, argv, 0); struct stat st;
+        int rc = !strcmp(name, "statSync") ? stat(p, &st) : lstat(p, &st);
+        if (rc != 0) { modn_throw_errno(vm, !strcmp(name, "statSync") ? "stat" : "lstat", p, errno); free(p); return v_undef(); }
+        free(p); return modn_stat_obj(vm, &st);
+    }
+    if (!strcmp(name, "readdirSync")) {
+        char *p = modn_arg(vm, argc, argv, 0);
+        DIR *d = opendir(p); if (!d) { modn_throw_errno(vm, "scandir", p, errno); free(p); return v_undef(); }
+        Obj *arr = obj_new(OBJ_ARRAY); struct dirent *de;
+        while ((de = readdir(d))) { if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue; array_push_raw(arr, v_str(de->d_name)); }
+        closedir(d); free(p); return v_obj(arr);
+    }
+    if (!strcmp(name, "mkdtempSync")) {
+        char *p = modn_arg(vm, argc, argv, 0);
+        size_t pl = strlen(p);
+        if (pl + 7 < PATH_MAX) strcat(p, "XXXXXX");
+        char *r = mkdtemp(p);
+        if (!r) { modn_throw_errno(vm, "mkdtemp", p, errno); free(p); return v_undef(); }
+        Value v = v_str(r); free(p); return v;
+    }
+    if (!strcmp(name, "chmodSync")) {
+        char *p = modn_arg(vm, argc, argv, 0); mode_t md = argc > 1 ? (mode_t)argv[1].u.n : 0644;
+        if (chmod(p, md) != 0) { modn_throw_errno(vm, "chmod", p, errno); free(p); return v_undef(); }
+        free(p); return v_undef();
+    }
+    if (!strcmp(name, "accessSync")) {
+        char *p = modn_arg(vm, argc, argv, 0); int md = argc > 1 ? (int)argv[1].u.n : F_OK;
+        if (access(p, md) != 0) { modn_throw_errno(vm, "access", p, errno); free(p); return v_undef(); }
+        free(p); return v_undef();
+    }
+    if (!strcmp(name, "truncateSync")) {
+        char *p = modn_arg(vm, argc, argv, 0); off_t len = argc > 1 ? (off_t)argv[1].u.n : 0;
+        if (truncate(p, len) != 0) { modn_throw_errno(vm, "truncate", p, errno); free(p); return v_undef(); }
+        free(p); return v_undef();
+    }
+    if (!strcmp(name, "readlinkSync")) {
+        char *p = modn_arg(vm, argc, argv, 0); char buf[PATH_MAX]; ssize_t n = readlink(p, buf, sizeof(buf) - 1);
+        if (n < 0) { modn_throw_errno(vm, "readlink", p, errno); free(p); return v_undef(); }
+        buf[n] = 0; free(p); return v_str(buf);
+    }
+    if (!strcmp(name, "symlinkSync")) {
+        char *a = modn_arg(vm, argc, argv, 0), *b = modn_arg(vm, argc, argv, 1);
+        if (symlink(a, b) != 0) { modn_throw_errno(vm, "symlink", a, errno); free(a); free(b); return v_undef(); }
+        free(a); free(b); return v_undef();
+    }
+    /* url */
+    if (!strcmp(name, "fileURLToPath")) {
+        char *u = modn_arg(vm, argc, argv, 0);
+        if (!strncmp(u, "file://", 7)) {
+            const char *p = u + 7; const char *slash = strchr(p, '/');
+            char host[256]; size_t hl = slash ? (size_t)(slash - p) : strlen(p);
+            if (hl >= sizeof(host)) hl = sizeof(host) - 1;
+            memcpy(host, p, hl); host[hl] = 0;
+            if (*host && strcmp(host, "localhost")) {
+                free(u); modn_throw_code(vm, "TypeError", "ERR_INVALID_FILE_URL_HOST", "File URL host must be \"localhost\" or empty"); return v_undef();
+            }
+            char *dec = modn_pct_decode(slash ? slash : "/");
+            free(u); Value v = v_str(dec); free(dec); return v;
+        }
+        int isfile = !strncmp(u, "file:", 5);
+        free(u);
+        if (!isfile) { modn_throw_code(vm, "TypeError", "ERR_INVALID_URL_SCHEME", "The URL must be of scheme file"); return v_undef(); }
+        return v_str("/");
+    }
+    if (!strcmp(name, "pathToFileURL")) {
+        char *p = modn_arg(vm, argc, argv, 0);
+        char abs[PATH_MAX];
+        if (p[0] != '/') { char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof(cwd))) snprintf(cwd, sizeof(cwd), "/"); snprintf(abs, sizeof(abs), "%s/%s", cwd, p); }
+        else snprintf(abs, sizeof(abs), "%s", p);
+        char norm[PATH_MAX]; modn_path_norm(abs, 0, norm, sizeof(norm));
+        char *enc = modn_pct_encode(norm);
+        char href[PATH_MAX * 3 + 16]; snprintf(href, sizeof(href), "file://%s", enc[0] == '/' ? enc : (char[]){(char)0});
+        if (enc[0] != '/') snprintf(href, sizeof(href), "file:///%s", enc);
+        Obj *o = modn_make_url_obj(vm, href);
+        free(p); free(enc); return v_obj(o);
+    }
+    if (!strcmp(name, "format")) {
+        if (argc < 1) return v_str("");
+        if (argv[0].t == V_OBJ && argv[0].u.o) {
+            Value hv = get_property(vm, argv[0], "href");
+            if (hv.t == V_STR) return hv;
+            if (hv.t == V_UNDEF) return value_to_string(vm, argv[0]);
+        }
+        Value s = value_to_string(vm, argv[0]); return s;
+    }
+    if (!strcmp(name, "resolve")) {
+        char *a = modn_arg(vm, argc, argv, 0), *b = modn_arg(vm, argc, argv, argc > 1 ? 1 : 0);
+        if (strstr(b, "://")) { free(a); Value v = v_str(b); free(b); return v; }
+        char out[PATH_MAX * 3];
+        if (b[0] == '/') {
+            const char *scheme = strstr(a, "://");
+            if (scheme) { size_t sl = (size_t)(scheme - a) + 3; const char *host_end = strchr(scheme + 3, '/'); size_t hlen = host_end ? (size_t)(host_end - a) : strlen(a); if (hlen < sizeof(out) - strlen(b) - 2) { memcpy(out, a, hlen); snprintf(out + hlen, sizeof(out) - hlen, "%s", b); } else out[0] = 0; }
+            else snprintf(out, sizeof(out), "%s", b);
+        } else {
+            char dir[PATH_MAX * 2]; snprintf(dir, sizeof(dir), "%s", a ? a : "");
+            char *ls = strrchr(dir, '/'); if (ls) *(ls + 1) = 0; else dir[0] = 0;
+            snprintf(out, sizeof(out), "%s%s", dir, b);
+        }
+        free(a); free(b); Value v = v_str(out); return v;
+    }
+    /* os */
+    if (!strcmp(name, "tmpdir")) { const char *t = getenv("TMPDIR"); return v_str(t && *t ? t : "/tmp"); }
+    if (!strcmp(name, "homedir")) { const char *h = getenv("HOME"); return v_str(h ? h : "/root"); }
+    if (!strcmp(name, "hostname")) { char hn[256]; if (gethostname(hn, sizeof(hn)) != 0) snprintf(hn, sizeof(hn), "localhost"); hn[255] = 0; return v_str(hn); }
+    if (!strcmp(name, "release") || !strcmp(name, "version") || !strcmp(name, "type") || !strcmp(name, "machine")) {
+        struct utsname u; memset(&u, 0, sizeof(u)); uname(&u);
+        if (!strcmp(name, "release")) return v_str(u.release);
+        if (!strcmp(name, "version")) return v_str(u.version);
+        if (!strcmp(name, "machine")) return v_str(u.machine);
+        return v_str(u.sysname[0] ? u.sysname : "Linux");
+    }
+    if (!strcmp(name, "platform")) return v_str("linux");
+    if (!strcmp(name, "arch")) {
+#ifdef __aarch64__
+        return v_str("arm64");
+#else
+        return v_str("x64");
+#endif
+    }
+    if (!strcmp(name, "cpus")) {
+        Obj *arr = obj_new(OBJ_ARRAY);
+        long nc = sysconf(_SC_NPROCESSORS_ONLN); if (nc < 1) nc = 1;
+        for (long i = 0; i < nc && i < 64; i++) {
+            Obj *c = obj_new(OBJ_OBJECT);
+            struct utsname u; memset(&u, 0, sizeof(u)); uname(&u);
+            obj_set(c, "model", v_str(u.machine));
+            obj_set(c, "speed", v_num(0));
+            Obj *times = obj_new(OBJ_OBJECT);
+            obj_set(times, "user", v_num(0)); obj_set(times, "nice", v_num(0)); obj_set(times, "sys", v_num(0)); obj_set(times, "idle", v_num(0)); obj_set(times, "irq", v_num(0));
+            obj_set(c, "times", v_obj(times));
+            array_push_raw(arr, v_obj(c));
+        }
+        return v_obj(arr);
+    }
+    if (!strcmp(name, "totalmem") || !strcmp(name, "freemem")) {
+        long pages = sysconf(!strcmp(name, "totalmem") ? _SC_PHYS_PAGES : _SC_AVPHYS_PAGES);
+        long psz = sysconf(_SC_PAGESIZE);
+        return v_num((double)(pages > 0 ? pages : 0) * (double)(psz > 0 ? psz : 4096));
+    }
+    if (!strcmp(name, "uptime")) {
+        FILE *f = fopen("/proc/uptime", "r"); double up = 0;
+        if (f) { if (fscanf(f, "%lf", &up) != 1) up = 0; fclose(f); }
+        return v_num(up);
+    }
+    if (!strcmp(name, "loadavg")) {
+        double a = 0, b = 0, c = 0; FILE *f = fopen("/proc/loadavg", "r");
+        if (f) { if (fscanf(f, "%lf %lf %lf", &a, &b, &c) != 3) { a = b = c = 0; } fclose(f); }
+        Obj *arr = obj_new(OBJ_ARRAY); array_push_raw(arr, v_num(a)); array_push_raw(arr, v_num(b)); array_push_raw(arr, v_num(c));
+        return v_obj(arr);
+    }
+    if (!strcmp(name, "networkInterfaces")) return v_obj(obj_new(OBJ_OBJECT));
+    if (!strcmp(name, "constants")) return v_obj(obj_new(OBJ_OBJECT));
+    if (!strcmp(name, "userInfo")) {
+        Obj *o = obj_new(OBJ_OBJECT);
+        obj_set(o, "uid", v_num((double)getuid())); obj_set(o, "gid", v_num((double)getgid()));
+        const char *home = getenv("HOME");
+        obj_set(o, "homedir", v_str(home ? home : "/root"));
+        obj_set(o, "username", v_str(getenv("USER") ? getenv("USER") : "root"));
+        obj_set(o, "shell", v_str(getenv("SHELL") ? getenv("SHELL") : "/bin/sh"));
+        return v_obj(o);
+    }
+    /* module */
+    if (!strcmp(name, "isBuiltin")) {
+        char *s = modn_arg(vm, argc, argv, 0); int b = mod_is_node_builtin(s); free(s); return v_bool(b);
+    }
+    if (!strcmp(name, "createRequire")) {
+        char *p = modn_arg(vm, argc, argv, 0);
+        if (argc > 0 && argv[0].t == V_OBJ && argv[0].u.o) { free(p); Value hv = get_property(vm, argv[0], "href"); p = value_to_cstring(vm, hv); }
+        if (!strncmp(p, "file://", 7)) { memmove(p, p + 7, strlen(p + 7) + 1); char *dec = modn_pct_decode(p); free(p); p = dec; }
+        char abs[PATH_MAX];
+        char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof(cwd))) snprintf(cwd, sizeof(cwd), "/");
+        if (p[0] != '/') snprintf(abs, sizeof(abs), "%s/%s", cwd, p); else snprintf(abs, sizeof(abs), "%s", p);
+        char norm[PATH_MAX * 2]; modn_path_norm(abs, 0, norm, sizeof(norm));
+        Obj *mod = obj_new(OBJ_OBJECT);
+        obj_set(mod, "filename", v_str(norm)); obj_set(mod, "id", v_str(norm));
+        obj_set(mod, "exports", v_obj(obj_new(OBJ_OBJECT)));
+        obj_set(mod, "loaded", v_bool(1)); obj_set(mod, "parent", v_null());
+        obj_set(mod, "children", v_obj(obj_new(OBJ_ARRAY)));
+        char *dir = modn_path_dirname_s(norm, 0); obj_set(mod, "path", v_str(dir)); free(dir);
+        Value rv = mod_cjs_make_require(vm, mod);
+        free(p);
+        return rv;
+    }
+    if (!strcmp(name, "noop")) return v_undef();
+    /* process */
+    if (!strcmp(name, "cwd")) { char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof(cwd))) snprintf(cwd, sizeof(cwd), "/"); return v_str(cwd); }
+    if (!strcmp(name, "chdir")) {
+        char *p = modn_arg(vm, argc, argv, 0);
+        if (chdir(p) != 0) { modn_throw_errno(vm, "chdir", p, errno); free(p); return v_undef(); }
+        free(p); return v_undef();
+    }
+    if (!strcmp(name, "exit")) { vm->failed = 1; snprintf(vm->err, sizeof(vm->err), "process.exit(%d)", argc > 0 ? (int)argv[0].u.n : 0); return v_undef(); }
+    if (!strcmp(name, "nextTick")) {
+        if (argc > 0) {
+            Value cb = argv[0];
+            if (cb.t == V_OBJ && (cb.u.o->type == OBJ_FUNC || cb.u.o->type == OBJ_NATIVE)) {
+                Value args[1]; (void)args;
+                call_value(vm, cb, v_undef(), argc > 1 ? argc - 1 : 0, argc > 1 ? argv + 1 : NULL);
+            }
+        }
+        return v_undef();
+    }
+    if (!strcmp(name, "uptime")) return v_num((double)time(NULL) * 0.01);
+    if (!strcmp(name, "hrtime")) {
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        Obj *arr = obj_new(OBJ_ARRAY); array_push_raw(arr, v_num((double)ts.tv_sec)); array_push_raw(arr, v_num((double)ts.tv_nsec));
+        return v_obj(arr);
+    }
+    if (!strcmp(name, "memoryUsage")) {
+        Obj *o = obj_new(OBJ_OBJECT);
+        obj_set(o, "rss", v_num(0)); obj_set(o, "heapTotal", v_num(0)); obj_set(o, "heapUsed", v_num(0)); obj_set(o, "external", v_num(0));
+        return v_obj(o);
+    }
+    if (!strcmp(name, "emitWarning")) return v_undef();
+    if (!strcmp(name, "on")) return v_undef();
+    if (!strcmp(name, "binding")) return v_undef();
+    if (!strcmp(name, "stdout.write") || !strcmp(name, "stderr.write")) {
+        char *s = modn_arg(vm, argc, argv, 0);
+        FILE *f = !strcmp(name, "stderr.write") ? stderr : stdout;
+        fwrite(s, 1, strlen(s), f); fflush(f);
+        free(s);
+        Obj *b = obj_new(OBJ_OBJECT);
+        obj_set(b, "ok", v_bool(1));
+        return v_obj(b);
+    }
+    return v_undef();
 }
 
 static Obj *module_record_from_env(VM *vm, Env *env) {

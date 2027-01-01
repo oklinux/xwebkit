@@ -2279,6 +2279,7 @@ static VM *vm_new(void) {
     vm->gc_threshold = 20000;
     { const char *gt = getenv("XCJS_GC_THRESHOLD"); if (gt && atoi(gt) > 0) { vm->gc_threshold_growth = (size_t)atoi(gt); vm->gc_threshold = (size_t)atoi(gt); } }
     init_builtins(vm);
+    mod_node_init_process(vm);
     gc_collect(vm);
     return vm;
 }

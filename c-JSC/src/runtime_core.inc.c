@@ -2229,6 +2229,12 @@ static int native_name_arity(const char *name, int id) {
     if (!name) return 0;
     if (!strcmp(name, "compileStreaming") || !strcmp(name, "instantiateStreaming")) return 1;
     switch (id) {
+    case B_NODE_BUILTIN: {
+        if (!strcmp(name, "join") || !strcmp(name, "resolve")) return 0;
+        if (!strcmp(name, "cwd") || !strcmp(name, "uptime") || !strcmp(name, "tmpdir") || !strcmp(name, "homedir") || !strcmp(name, "hostname") || !strcmp(name, "platform") || !strcmp(name, "arch") || !strcmp(name, "type") || !strcmp(name, "release") || !strcmp(name, "version") || !strcmp(name, "cpus") || !strcmp(name, "totalmem") || !strcmp(name, "freemem") || !strcmp(name, "loadavg") || !strcmp(name, "networkInterfaces") || !strcmp(name, "constants") || !strcmp(name, "userInfo")) return 0;
+        if (!strcmp(name, "relative") || !strcmp(name, "basename") || !strcmp(name, "writeFileSync") || !strcmp(name, "appendFileSync") || !strcmp(name, "renameSync") || !strcmp(name, "copyFileSync") || !strcmp(name, "symlinkSync")) return 2;
+        return 1;
+    }
     case B_UP_TEST: case B_UP_EXEC: return 0;
     case B_CRYPTO_RANDOM: return 1;
     case B_CRYPTO_UUID: return 0;
