@@ -2183,7 +2183,7 @@ static Obj *modn_get_builtin_map(VM *vm) {
 static const char *mod_node_builtin_name(const char *spec) {
     if (!spec) return NULL;
     if (!strncmp(spec, "node:", 5)) spec += 5;
-    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert",NULL};
+    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer",NULL};
     for (int i = 0; names[i]; i++) if (!strcmp(spec, names[i])) return names[i];
     return NULL;
 }
@@ -2242,7 +2242,7 @@ static Obj *modn_make_os(VM *vm) {
 static Obj *modn_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     Obj *names = obj_new(OBJ_ARRAY);
-    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert",NULL};
+    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer",NULL};
     for (int i = 0; bnames[i]; i++) array_push_raw(names, v_str(bnames[i]));
     obj_set(m, "builtinModules", v_obj(names));
     modn_def(m, "isBuiltin", 0);
@@ -2729,6 +2729,909 @@ static Obj *modn_make_assert(VM *vm) {
     return fn;
 }
 
+/* ===================== Node buffer / Buffer ===================== */
+enum { MODB_ENC_UTF8 = 1, MODB_ENC_UTF16LE = 2, MODB_ENC_LATIN1 = 3, MODB_ENC_ASCII = 4, MODB_ENC_HEX = 5, MODB_ENC_B64 = 6, MODB_ENC_B64URL = 7 };
+static Obj *g_modb_proto_cache = NULL;
+static Obj *modb_proto_obj(VM *vm) {
+    if (!vm || !vm->global) return NULL;
+    Value pv = env_get(vm->global, "\001buffer_proto");
+    if (pv.t == V_OBJ && pv.u.o) { g_modb_proto_cache = pv.u.o; return pv.u.o; }
+    Value zv = v_num(0);
+    Value bv = make_typed_array(vm, B_UINT8ARRAY, 1, &zv);
+    if (bv.t != V_OBJ || !bv.u.o) return NULL;
+    Obj *bp = bv.u.o;
+    if (vm->ta_protos[1]) bp->proto = vm->ta_protos[1];
+    env_define(vm->global, "\001buffer_proto", v_obj(bp));
+    g_modb_proto_cache = bp;
+    return bp;
+}
+static void modb_def_method(Obj *o, const char *name, double mode) {
+    Value fv = modn_new_fn(name, mode);
+    obj_set(o, name, fv);
+    Prop *pr = obj_find_prop(o, name);
+    if (pr) pr->enumerable = 0;
+}
+static Obj *modb_ctor_obj(VM *vm);
+static int modb_is_buf_value(Value v) {
+    if (v.t != V_OBJ || !v.u.o || v.u.o->ta_kind != 1) return 0;
+    return g_modb_proto_cache && v.u.o->proto == g_modb_proto_cache;
+}
+static Value modb_mark(VM *vm, Obj *o) {
+    if (!o) return v_undef();
+    Obj *bp = modb_proto_obj(vm);
+    if (bp) o->proto = bp;
+    return v_obj(o);
+}
+static Value modb_alloc_raw(VM *vm, int n) {
+    if (n < 0) n = 0;
+    Value capv = v_num((double)n);
+    Value v = make_typed_array(vm, B_UINT8ARRAY, 1, &capv);
+    if (v.t != V_OBJ || !v.u.o) return v;
+    return modb_mark(vm, v.u.o);
+}
+static unsigned char modb_byte_at(Obj *o, int i) {
+    if (!o || !o->ta_buffer || i < 0 || i >= o->ta_length) return 0;
+    Obj *b = ta_buffer_bytes(o->ta_buffer);
+    int off = o->ta_offset + i;
+    if (!b || off < 0 || off >= b->len) return 0;
+    return (unsigned char)(((unsigned long long)value_to_number(b->items[off])) & 0xffu);
+}
+static void modb_byte_set(Obj *o, int i, unsigned char c) { ta_view_set_num(o, i, (double)c); }
+static int modb_enc_id(const char *e) {
+    if (!e || !*e) return MODB_ENC_UTF8;
+    char b[32]; size_t n = strlen(e); if (n >= sizeof(b)) return 0;
+    for (size_t i = 0; i <= n; i++) b[i] = (char)tolower((unsigned char)e[i]);
+    if (!strcmp(b, "utf8") || !strcmp(b, "utf-8")) return MODB_ENC_UTF8;
+    if (!strcmp(b, "utf16le") || !strcmp(b, "utf-16le") || !strcmp(b, "ucs2") || !strcmp(b, "ucs-2")) return MODB_ENC_UTF16LE;
+    if (!strcmp(b, "latin1") || !strcmp(b, "binary")) return MODB_ENC_LATIN1;
+    if (!strcmp(b, "ascii")) return MODB_ENC_ASCII;
+    if (!strcmp(b, "hex")) return MODB_ENC_HEX;
+    if (!strcmp(b, "base64")) return MODB_ENC_B64;
+    if (!strcmp(b, "base64url")) return MODB_ENC_B64URL;
+    return 0;
+}
+static int modb_enc_arg(VM *vm, int argc, Value *argv, int idx, int def) {
+    if (idx >= argc || argv[idx].t == V_UNDEF || argv[idx].t == V_NULL) return def;
+    if (argv[idx].t == V_STR) {
+        int id = modb_enc_id(argv[idx].u.s ? argv[idx].u.s : "");
+        if (!id) { char msg[128]; snprintf(msg, sizeof(msg), "Unknown encoding: %s", argv[idx].u.s ? argv[idx].u.s : ""); vm_throw_type(vm, msg); return 0; }
+        return id;
+    }
+    return def;
+}
+static int modb_last_enc_arg(VM *vm, int argc, Value *argv, int from, int def) {
+    for (int i = argc - 1; i >= from; i--) {
+        if (argv[i].t == V_STR) {
+            int id = modb_enc_id(argv[i].u.s ? argv[i].u.s : "");
+            if (!id) { char msg[128]; snprintf(msg, sizeof(msg), "Unknown encoding: %s", argv[i].u.s ? argv[i].u.s : ""); vm_throw_type(vm, msg); return 0; }
+            return id;
+        }
+    }
+    return def;
+}
+static int modb_hexval(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static void modb_b64_encode(const unsigned char *p, int n, int url, int pad, Buf *out) {
+    static const char tb_std[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static const char tb_url[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const char *tb = url ? tb_url : tb_std;
+    int i = 0;
+    while (i + 2 < n) {
+        unsigned x = ((unsigned)p[i] << 16) | ((unsigned)p[i + 1] << 8) | (unsigned)p[i + 2];
+        buf_putc(out, tb[(x >> 18) & 63]); buf_putc(out, tb[(x >> 12) & 63]);
+        buf_putc(out, tb[(x >> 6) & 63]); buf_putc(out, tb[x & 63]);
+        i += 3;
+    }
+    if (i < n) {
+        unsigned x = (unsigned)p[i] << 16; int rem = n - i;
+        if (rem == 2) x |= (unsigned)p[i + 1] << 8;
+        buf_putc(out, tb[(x >> 18) & 63]); buf_putc(out, tb[(x >> 12) & 63]);
+        if (pad || rem == 2) {
+            buf_putc(out, rem == 2 ? tb[(x >> 6) & 63] : '=');
+            if (pad) buf_putc(out, '=');
+        } else if (rem == 2) {
+            buf_putc(out, tb[(x >> 6) & 63]);
+        }
+    }
+}
+static void modb_b64_decode(const char *s, int url, Buf *out) {
+    static const char tb_std[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static const char tb_url[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const char *tb = url ? tb_url : tb_std;
+    unsigned long acc = 0; int bits = 0;
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        if (*p == '=') break;
+        const char *q = strchr(tb, (int)*p);
+        if (!q) continue;
+        int v = (int)(q - tb);
+        acc = (acc << 6) | (unsigned long)v; bits += 6;
+        if (bits >= 8) { bits -= 8; buf_putc(out, (char)((acc >> bits) & 0xffu)); }
+    }
+}
+static void modb_enc_str(const char *s, int enc, Buf *out) {
+    size_t n = s ? strlen(s) : 0;
+    if (enc == MODB_ENC_UTF8) {
+        text_encode_utf8_string(s ? s : "", n, out);
+        return;
+    }
+    if (enc == MODB_ENC_UTF16LE) {
+        size_t u = string_utf16_length(s ? s : "");
+        for (size_t i = 0; i < u; i++) {
+            unsigned unit = 0; string_utf16_unit_at(s ? s : "", i, &unit);
+            buf_putc(out, (char)(unit & 0xff)); buf_putc(out, (char)((unit >> 8) & 0xff));
+        }
+        return;
+    }
+    if (enc == MODB_ENC_LATIN1 || enc == MODB_ENC_ASCII) {
+        size_t u = string_utf16_length(s ? s : "");
+        for (size_t i = 0; i < u; i++) {
+            unsigned unit = 0; string_utf16_unit_at(s ? s : "", i, &unit);
+            buf_putc(out, (char)(unit & 0xff));
+        }
+        return;
+    }
+    if (enc == MODB_ENC_HEX) {
+        size_t i = 0;
+        while (i + 1 < n) {
+            int hi = modb_hexval((unsigned char)s[i]), lo = modb_hexval((unsigned char)s[i + 1]);
+            if (hi < 0 || lo < 0) break;
+            buf_putc(out, (char)((hi << 4) | lo)); i += 2;
+        }
+        return;
+    }
+    if (enc == MODB_ENC_B64 || enc == MODB_ENC_B64URL) modb_b64_decode(s ? s : "", enc == MODB_ENC_B64URL, out);
+}
+static void modb_dec_utf8(const unsigned char *p, int n, Buf *out) {
+    int i = 0;
+    while (i < n) {
+        unsigned b = p[i];
+        if (b < 0x80) { string_append_wtf8_cp(out, b); i++; continue; }
+        int need = 0; unsigned cp = 0, min = 0;
+        if (b >= 0xC2 && b <= 0xDF) { need = 1; cp = b & 0x1F; min = 0x80; }
+        else if (b >= 0xE0 && b <= 0xEF) { need = 2; cp = b & 0x0F; min = 0x800; }
+        else if (b >= 0xF0 && b <= 0xF4) { need = 3; cp = b & 0x07; min = 0x10000; }
+        else { string_append_wtf8_cp(out, 0xFFFD); i++; continue; }
+        int j = 1;
+        for (; j <= need; j++) {
+            if (i + j >= n || (p[i + j] & 0xC0) != 0x80) break;
+            cp = (cp << 6) | (p[i + j] & 0x3F);
+        }
+        if (j <= need) { string_append_wtf8_cp(out, 0xFFFD); i += j; continue; }
+        if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) { string_append_wtf8_cp(out, 0xFFFD); i += need + 1; continue; }
+        string_append_wtf8_cp(out, cp); i += need + 1;
+    }
+}
+static void modb_dec_bytes(const unsigned char *p, int n, int enc, Buf *out) {
+    if (enc == MODB_ENC_UTF8) { modb_dec_utf8(p, n, out); return; }
+    if (enc == MODB_ENC_UTF16LE) {
+        for (int i = 0; i + 1 < n; i += 2) {
+            unsigned u = (unsigned)p[i] | ((unsigned)p[i + 1] << 8);
+            if (u >= 0xD800 && u <= 0xDBFF && i + 3 < n) {
+                unsigned lo = (unsigned)p[i + 2] | ((unsigned)p[i + 3] << 8);
+                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                    unsigned cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+                    string_append_wtf8_cp(out, cp); i += 2; continue;
+                }
+            }
+            string_append_wtf8_cp(out, u);
+        }
+        return;
+    }
+    if (enc == MODB_ENC_LATIN1) { for (int i = 0; i < n; i++) string_append_wtf8_cp(out, p[i]); return; }
+    if (enc == MODB_ENC_ASCII) { for (int i = 0; i < n; i++) string_append_wtf8_cp(out, p[i] & 0x7F); return; }
+    if (enc == MODB_ENC_HEX) {
+        static const char hx[] = "0123456789abcdef";
+        for (int i = 0; i < n; i++) { buf_putc(out, hx[p[i] >> 4]); buf_putc(out, hx[p[i] & 15]); }
+        return;
+    }
+    if (enc == MODB_ENC_B64 || enc == MODB_ENC_B64URL) {
+        modb_b64_encode(p, n, enc == MODB_ENC_B64URL, enc == MODB_ENC_B64, out);
+        return;
+    }
+}
+static int modb_get_ta_bytes(VM *vm, Value v, unsigned char **out, int *outlen) {
+    *out = NULL; *outlen = 0;
+    if (v.t != V_OBJ || !v.u.o) return 0;
+    Obj *o = v.u.o;
+    if (o->ta_kind > 0 && o->ta_kind < 13) {
+        Obj *b = o->ta_buffer ? ta_buffer_bytes(o->ta_buffer) : NULL;
+        int n = o->ta_length * o->ta_esize;
+        unsigned char *p = n > 0 ? (unsigned char *)malloc((size_t)n) : NULL;
+        if (!p && n > 0) { vm_throw_type(vm, "Out of memory"); return 0; }
+        for (int i = 0; i < n; i++) {
+            int off = o->ta_offset + i;
+            p[i] = (b && off >= 0 && off < b->len) ? (unsigned char)((unsigned long long)value_to_number(b->items[off]) & 0xffu) : 0;
+        }
+        *out = p; *outlen = n; return 1;
+    }
+    if (o->is_dataview) {
+        Obj *b = o->dv_buffer ? ta_buffer_bytes(o->dv_buffer) : NULL;
+        int n = o->dv_length;
+        unsigned char *p = n > 0 ? (unsigned char *)malloc((size_t)n) : NULL;
+        if (!p && n > 0) { vm_throw_type(vm, "Out of memory"); return 0; }
+        for (int i = 0; i < n; i++) {
+            int off = o->dv_offset + i;
+            p[i] = (b && off >= 0 && off < b->len) ? (unsigned char)((unsigned long long)value_to_number(b->items[off]) & 0xffu) : 0;
+        }
+        *out = p; *outlen = n; return 1;
+    }
+    if (o->is_arraybuffer) {
+        Obj *b = ta_buffer_bytes(o);
+        int n = b ? b->len : 0;
+        unsigned char *p = n > 0 ? (unsigned char *)malloc((size_t)n) : NULL;
+        if (!p && n > 0) { vm_throw_type(vm, "Out of memory"); return 0; }
+        for (int i = 0; i < n; i++) p[i] = (unsigned char)((unsigned long long)value_to_number(b->items[i]) & 0xffu);
+        *out = p; *outlen = n; return 1;
+    }
+    return 0;
+}
+static int modb_size_arg(VM *vm, Value v, int *out) {
+    double d = value_to_number(v);
+    if (!isfinite(d) || d < 0 || floor(d) != d || d > 100000000.0) {
+        modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"size\" is out of range.");
+        return 0;
+    }
+    *out = (int)d; return 1;
+}
+static int modb_off_arg(VM *vm, Value v, const char *what, int *out) {
+    double d = value_to_number(v);
+    if (!isfinite(d) || d < 0 || floor(d) != d || d > 100000000.0) {
+        char msg[160]; snprintf(msg, sizeof(msg), "The value of \"%s\" is out of range.", what ? what : "offset");
+        modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", msg);
+        return 0;
+    }
+    *out = (int)d; return 1;
+}
+static int modb_int_range(VM *vm, Value v, double lo, double hi) {
+    double d = value_to_number(v);
+    if (!isfinite(d) || d < lo || d > hi || floor(d) != d) {
+        modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"value\" is out of range.");
+        return 0;
+    }
+    return 1;
+}
+static Value modb_from_value(VM *vm, Value v, int argc, Value *argv) {
+    if (v.t == V_STR) {
+        int enc = MODB_ENC_UTF8;
+        if (argc > 1 && argv[1].t != V_UNDEF && argv[1].t != V_NULL) {
+            if (argv[1].t == V_STR) {
+                enc = modb_enc_id(argv[1].u.s ? argv[1].u.s : "");
+                if (!enc) { char msg[128]; snprintf(msg, sizeof(msg), "Unknown encoding: %s", argv[1].u.s ? argv[1].u.s : ""); vm_throw_type(vm, msg); return v_undef(); }
+            }
+        }
+        Buf b; buf_init(&b); modb_enc_str(v.u.s ? v.u.s : "", enc, &b);
+        Value out = modb_alloc_raw(vm, (int)b.len);
+        if (vm_stopped(vm)) { free(b.data); return v_undef(); }
+        Obj *o = out.t == V_OBJ ? out.u.o : NULL;
+        if (o) for (size_t i = 0; i < b.len; i++) modb_byte_set(o, (int)i, (unsigned char)b.data[i]);
+        free(b.data); return out;
+    }
+    if (v.t != V_OBJ || !v.u.o) {
+        vm_throw_type(vm, "The first argument must be of type string or an instance of Buffer, ArrayBuffer, Array, or Array-like Object.");
+        return v_undef();
+    }
+    Obj *o = v.u.o;
+    if (o->is_arraybuffer) {
+        Obj *raw = ta_buffer_bytes(o);
+        int blen = raw ? raw->len : 0, off = 0, len = -1;
+        if (argc > 1 && argv[1].t != V_UNDEF) {
+            if (!modb_off_arg(vm, argv[1], "offset", &off)) return v_undef();
+        }
+        if (argc > 2 && argv[2].t != V_UNDEF) {
+            if (!modb_off_arg(vm, argv[2], "length", &len)) return v_undef();
+        }
+        if (off > blen) { modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"offset\" is out of range."); return v_undef(); }
+        if (len < 0) len = blen - off;
+        if (len > blen - off) { modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"length\" is out of range."); return v_undef(); }
+        Obj *view = ta_new_view(vm, 1, o, off, len);
+        return modb_mark(vm, view);
+    }
+    if (o->is_dataview || o->ta_kind > 0) {
+        unsigned char *p = NULL; int n = 0;
+        if (!modb_get_ta_bytes(vm, v, &p, &n)) { vm_throw_type(vm, "The first argument must be of type string or an instance of Buffer, ArrayBuffer, Array, or Array-like Object."); return v_undef(); }
+        Value out = modb_alloc_raw(vm, n);
+        Obj *bo = out.t == V_OBJ ? out.u.o : NULL;
+        if (bo) for (int i = 0; i < n; i++) modb_byte_set(bo, i, p[i]);
+        free(p); return out;
+    }
+    if (o->type == OBJ_ARRAY) {
+        int n = o->len;
+        Value out = modb_alloc_raw(vm, n);
+        Obj *bo = out.t == V_OBJ ? out.u.o : NULL;
+        if (bo) for (int i = 0; i < n; i++) {
+            Value item = o->items[i];
+            double d = item.t == V_UNDEF ? 0 : value_to_number(item);
+            modb_byte_set(bo, i, (unsigned char)(((long long)d) & 0xff));
+        }
+        return out;
+    }
+    Value lv = get_property(vm, v, "length");
+    if (vm_stopped(vm)) return v_undef();
+    int n = 0;
+    if (lv.t != V_UNDEF) {
+        double d = value_to_number(lv);
+        if (!isfinite(d) || d < 0 || d > 100000000.0) d = 0;
+        n = (int)d;
+    }
+    Value out = modb_alloc_raw(vm, n);
+    Obj *bo = out.t == V_OBJ ? out.u.o : NULL;
+    if (bo) for (int i = 0; i < n; i++) {
+        char key[32]; snprintf(key, sizeof(key), "%d", i);
+        Value item = get_property(vm, v, key);
+        if (vm_stopped(vm)) return v_undef();
+        double d = item.t == V_UNDEF ? 0 : value_to_number(item);
+        modb_byte_set(bo, i, (unsigned char)(((long long)d) & 0xff));
+    }
+    return out;
+}
+static Obj *modb_receiver(VM *vm, Value thisv, const char *meth) {
+    if (thisv.t == V_OBJ && thisv.u.o && thisv.u.o->ta_kind == 1) return thisv.u.o;
+    char msg[160]; snprintf(msg, sizeof(msg), "The \"this\" value must be an instance of Buffer for %s", meth ? meth : "method");
+    vm_throw_type(vm, msg); return NULL;
+}
+static int modb_range(VM *vm, Obj *o, int off, int size) {
+    if (off < 0 || size < 0 || off + size > o->ta_length) {
+        modn_throw_code(vm, "RangeError", "ERR_BUFFER_OUT_OF_BOUNDS", "Attempt to access memory outside buffer bounds");
+        return 0;
+    }
+    return 1;
+}
+static void modb_put_u(Obj *o, int off, unsigned long long raw, int size, int le) {
+    for (int j = 0; j < size; j++) {
+        int sh = le ? (8 * j) : (8 * (size - 1 - j));
+        modb_byte_set(o, off + j, (unsigned char)((raw >> sh) & 0xffu));
+    }
+}
+static unsigned long long modb_get_u(Obj *o, int off, int size, int le) {
+    unsigned long long raw = 0;
+    for (int j = 0; j < size; j++) {
+        int sh = le ? (8 * j) : (8 * (size - 1 - j));
+        raw |= ((unsigned long long)modb_byte_at(o, off + j)) << sh;
+    }
+    return raw;
+}
+static Value modb_big_from_raw(VM *vm, unsigned long long raw, int sign) {
+    char buf[64];
+    if (sign) snprintf(buf, sizeof(buf), "%lld", (long long)(int64_t)raw);
+    else snprintf(buf, sizeof(buf), "%llu", (unsigned long long)raw);
+    return bigint_from_cstr(vm, buf, NULL);
+}
+static int modb_big_raw(VM *vm, Value v, int sign, unsigned long long *out) {
+    if (!big_is(v)) { vm_throw_type(vm, "The \"value\" argument must be of type bigint."); return 0; }
+    char *s = value_to_cstring(vm, v);
+    if (!s) return 0;
+    errno = 0;
+    if (sign) *out = (unsigned long long)strtoll(s, NULL, 10);
+    else *out = strtoull(s, NULL, 10);
+    free(s); return 1;
+}
+static Value modb_buf_index_search(VM *vm, Obj *o, int argc, Value *argv, int last) {
+    if (argc < 1) { vm_throw_type(vm, "The \"value\" argument must be of type string or an instance of Buffer, TypedArray, or DataView."); return v_undef(); }
+    unsigned char needle[256]; int nlen = 0; unsigned char *heap = NULL;
+    Value val = argv[0];
+    if (val.t == V_NUM) {
+        double d = value_to_number(val);
+        needle[0] = (unsigned char)(((long long)d) & 0xff); nlen = 1;
+    } else if (val.t == V_STR) {
+        int enc = modb_last_enc_arg(vm, argc, argv, 1, MODB_ENC_UTF8);
+        if (vm_stopped(vm)) return v_undef();
+        Buf b; buf_init(&b); modb_enc_str(val.u.s ? val.u.s : "", enc, &b);
+        if ((int)b.len > (int)sizeof(needle)) { heap = (unsigned char *)b.data; nlen = (int)b.len; }
+        else { nlen = (int)b.len; if (nlen) memcpy(needle, b.data, (size_t)nlen); free(b.data); }
+    } else if (val.t == V_OBJ) {
+        if (!modb_get_ta_bytes(vm, val, &heap, &nlen)) {
+            vm_throw_type(vm, "The \"value\" argument must be of type string or an instance of Buffer, TypedArray, or DataView.");
+            return v_undef();
+        }
+    } else {
+        double d = value_to_number(val);
+        needle[0] = (unsigned char)(((long long)d) & 0xff); nlen = 1;
+    }
+    const unsigned char *np = heap ? heap : needle;
+    int len = o->ta_length;
+    int offset = last ? len : 0;
+    if (argc > 1) {
+        if (argv[1].t == V_STR) { /* encoding only */ }
+        else if (argv[1].t != V_UNDEF && argv[1].t != V_NULL) {
+            double d = value_to_number(argv[1]);
+            if (!isfinite(d)) d = last ? len : 0;
+            offset = (int)d;
+            if (offset < 0) offset = last ? len + offset : 0;
+            if (offset > len) offset = len;
+        }
+    }
+    if (last && argc > 2 && argv[2].t != V_UNDEF && argv[2].t != V_NULL && argv[2].t != V_STR) {
+        double d = value_to_number(argv[2]);
+        if (isfinite(d)) { offset = (int)d; if (offset < 0) offset = len + offset; if (offset > len) offset = len; }
+    }
+    int found = -1;
+    if (nlen == 0) found = offset;
+    else if (!last) {
+        int maxs = len - nlen;
+        for (int i = offset; i <= maxs; i++) {
+            int ok = 1;
+            for (int j = 0; j < nlen; j++) if (modb_byte_at(o, i + j) != np[j]) { ok = 0; break; }
+            if (ok) { found = i; break; }
+        }
+    } else {
+        int start = offset; if (start > len - nlen) start = len - nlen;
+        for (int i = start; i >= 0; i--) {
+            int ok = 1;
+            for (int j = 0; j < nlen; j++) if (modb_byte_at(o, i + j) != np[j]) { ok = 0; break; }
+            if (ok) { found = i; break; }
+        }
+    }
+    if (heap) free(heap);
+    return v_num((double)found);
+}
+static Value modb_proto_native(VM *vm, Value thisv, int argc, Value *argv) {
+    Obj *fn = vm->active_native;
+    const char *name = (fn && fn->name) ? fn->name : "";
+    Obj *o = modb_receiver(vm, thisv, name);
+    if (!o) return v_undef();
+    int len = o->ta_length;
+    if (!strcmp(name, "toString")) {
+        int enc = modb_enc_arg(vm, argc, argv, 0, MODB_ENC_UTF8);
+        if (vm_stopped(vm)) return v_undef();
+        int start = 0, end = len;
+        if (argc > 1 && argv[1].t != V_UNDEF) { double d = value_to_number(argv[1]); if (isfinite(d)) start = (int)d; }
+        if (argc > 2 && argv[2].t != V_UNDEF) { double d = value_to_number(argv[2]); if (isfinite(d)) end = (int)d; }
+        if (start < 0) start = 0; if (end > len) end = len; if (start > len) start = len; if (end < 0) end = 0;
+        if (end <= start) return v_str("");
+        int n = end - start; unsigned char *p = n > 0 ? (unsigned char *)malloc((size_t)n) : NULL;
+        for (int i = 0; i < n; i++) p[i] = modb_byte_at(o, start + i);
+        Buf b; buf_init(&b); modb_dec_bytes(p, n, enc, &b); free(p);
+        return v_str_take(buf_take(&b));
+    }
+    if (!strcmp(name, "write")) {
+        if (argc < 1) { vm_throw_type(vm, "The \"string\" argument must be of type string."); return v_undef(); }
+        Value sv = value_to_string(vm, argv[0]); if (vm_stopped(vm)) return v_undef();
+        char *str = value_to_cstring(vm, sv); if (!str) return v_undef();
+        int offset = 0, length = -1, enc = MODB_ENC_UTF8;
+        if (argc > 1) {
+            if (argv[1].t == V_STR) enc = modb_enc_arg(vm, argc, argv, 1, MODB_ENC_UTF8);
+            else if (argv[1].t != V_UNDEF) { if (!modb_off_arg(vm, argv[1], "offset", &offset)) { free(str); return v_undef(); } }
+        }
+        if (argc > 2) {
+            if (argv[2].t == V_STR) enc = modb_enc_arg(vm, argc, argv, 2, MODB_ENC_UTF8);
+            else if (argv[2].t != V_UNDEF) { if (!modb_off_arg(vm, argv[2], "length", &length)) { free(str); return v_undef(); } }
+        }
+        if (argc > 3 && argv[3].t != V_UNDEF) enc = modb_enc_arg(vm, argc, argv, 3, MODB_ENC_UTF8);
+        if (vm_stopped(vm)) { free(str); return v_undef(); }
+        if (offset > len) { free(str); modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"offset\" is out of range."); return v_undef(); }
+        if (length < 0) length = len - offset;
+        if (length > len - offset) { free(str); modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"length\" is out of range."); return v_undef(); }
+        Buf b; buf_init(&b); modb_enc_str(str, enc, &b); free(str);
+        int n = (int)b.len; if (n > length) n = length;
+        for (int i = 0; i < n; i++) modb_byte_set(o, offset + i, (unsigned char)b.data[i]);
+        free(b.data); return v_num((double)n);
+    }
+    if (!strcmp(name, "slice") || !strcmp(name, "subarray")) {
+        int s = 0, e = len;
+        if (argc > 0 && argv[0].t != V_UNDEF) { double d = value_to_number(argv[0]); if (isfinite(d)) s = (int)d; }
+        if (argc > 1 && argv[1].t != V_UNDEF) { double d = value_to_number(argv[1]); if (isfinite(d)) e = (int)d; }
+        if (s < 0) s += len; if (e < 0) e += len;
+        if (s < 0) s = 0; if (e > len) e = len; if (s > len) s = len; if (e < s) e = s;
+        if (!o->ta_buffer) {
+            Value out = modb_alloc_raw(vm, e - s); Obj *bo = out.t == V_OBJ ? out.u.o : NULL;
+            if (bo) for (int i = s; i < e; i++) modb_byte_set(bo, i - s, modb_byte_at(o, i));
+            return out;
+        }
+        Obj *view = ta_new_view(vm, 1, o->ta_buffer, o->ta_offset + s, e - s);
+        return modb_mark(vm, view);
+    }
+    if (!strcmp(name, "fill")) {
+        unsigned char pat[512]; int plen = 0; unsigned char *heap = NULL; unsigned char single = 0; int mode = 0;
+        if (argc < 1 || argv[0].t == V_UNDEF) { mode = 1; single = 0; }
+        else if (argv[0].t == V_NUM) { mode = 1; double d = value_to_number(argv[0]); single = (unsigned char)(((long long)d) & 0xff); }
+        else if (argv[0].t == V_STR) {
+            int enc = modb_last_enc_arg(vm, argc, argv, 1, MODB_ENC_UTF8); if (vm_stopped(vm)) return v_undef();
+            Buf b; buf_init(&b); modb_enc_str(argv[0].u.s ? argv[0].u.s : "", enc, &b); plen = (int)b.len;
+            if (plen > (int)sizeof(pat)) { heap = (unsigned char *)b.data; } else if (plen > 0) memcpy(pat, b.data, (size_t)plen);
+            if (heap) {} else free(b.data);
+            if (!plen) { single = 0; mode = 1; }
+        } else if (argv[0].t == V_OBJ) {
+            if (!modb_get_ta_bytes(vm, argv[0], &heap, &plen)) { vm_throw_type(vm, "The \"value\" argument must be of type string or an instance of Buffer or Uint8Array."); return v_undef(); }
+            if (plen > 0 && plen <= (int)sizeof(pat)) { memcpy(pat, heap, (size_t)plen); free(heap); heap = NULL; }
+            if (!plen) single = 0;
+        } else { mode = 1; single = (unsigned char)(((long long)value_to_number(argv[0])) & 0xff); }
+        int start = 0, end = len;
+        if (argc > 1 && argv[1].t != V_UNDEF && argv[1].t != V_STR) { double d = value_to_number(argv[1]); if (isfinite(d)) start = (int)d; }
+        if (argc > 2 && argv[2].t != V_UNDEF && argv[2].t != V_STR) { double d = value_to_number(argv[2]); if (isfinite(d)) end = (int)d; }
+        if (start < 0) start += len; if (end < 0) end += len; if (start < 0) start = 0; if (end > len) end = len; if (start > len) start = len; if (end < start) end = start;
+        if (mode == 1) { for (int i = start; i < end; i++) modb_byte_set(o, i, single); }
+        else {
+            const unsigned char *pp = heap ? heap : pat;
+            for (int i = start; i < end; i++) modb_byte_set(o, i, pp[(i - start) % plen]);
+        }
+        if (heap) free(heap);
+        return v_obj(o);
+    }
+    if (!strcmp(name, "copy")) {
+        if (argc < 1 || argv[0].t != V_OBJ || !argv[0].u.o || argv[0].u.o->ta_kind != 1) { vm_throw_type(vm, "The \"target\" argument must be an instance of Buffer or Uint8Array."); return v_undef(); }
+        Obj *t = argv[0].u.o; int tlen = t->ta_length;
+        int tstart = 0, sstart = 0, send = len;
+        if (argc > 1 && argv[1].t != V_UNDEF) { double d = value_to_number(argv[1]); if (isfinite(d)) tstart = (int)d; }
+        if (argc > 2 && argv[2].t != V_UNDEF) { double d = value_to_number(argv[2]); if (isfinite(d)) sstart = (int)d; }
+        if (argc > 3 && argv[3].t != V_UNDEF) { double d = value_to_number(argv[3]); if (isfinite(d)) send = (int)d; }
+        if (tstart < 0) tstart = 0; if (sstart < 0) sstart = 0; if (send > len) send = len;
+        if (send < sstart) send = sstart; if (tstart > tlen) tstart = tlen;
+        int n = send - sstart; if (n > tlen - tstart) n = tlen - tstart; if (n < 0) n = 0;
+        for (int i = 0; i < n; i++) modb_byte_set(t, tstart + i, modb_byte_at(o, sstart + i));
+        return v_num((double)n);
+    }
+    if (!strcmp(name, "equals")) {
+        if (argc < 1 || argv[0].t != V_OBJ) { vm_throw_type(vm, "The \"otherBuffer\" argument must be an instance of Buffer or Uint8Array."); return v_undef(); }
+        unsigned char *p = NULL; int n = 0;
+        if (!modb_get_ta_bytes(vm, argv[0], &p, &n)) { vm_throw_type(vm, "The \"otherBuffer\" argument must be an instance of Buffer or Uint8Array."); return v_undef(); }
+        int eq = (n == len);
+        if (eq) for (int i = 0; i < n; i++) if (modb_byte_at(o, i) != p[i]) { eq = 0; break; }
+        free(p); return v_bool(eq);
+    }
+    if (!strcmp(name, "compare")) {
+        if (argc < 1 || argv[0].t != V_OBJ) { vm_throw_type(vm, "The \"target\" argument must be an instance of Buffer or Uint8Array."); return v_undef(); }
+        unsigned char *p = NULL; int n = 0;
+        if (!modb_get_ta_bytes(vm, argv[0], &p, &n)) { vm_throw_type(vm, "The \"target\" argument must be an instance of Buffer or Uint8Array."); return v_undef(); }
+        int tstart = 0, tend = n, sstart = 0, send = len;
+        if (argc > 1 && argv[1].t != V_UNDEF) { double d = value_to_number(argv[1]); if (isfinite(d)) tstart = (int)d; }
+        if (argc > 2 && argv[2].t != V_UNDEF) { double d = value_to_number(argv[2]); if (isfinite(d)) tend = (int)d; }
+        if (argc > 3 && argv[3].t != V_UNDEF) { double d = value_to_number(argv[3]); if (isfinite(d)) sstart = (int)d; }
+        if (argc > 4 && argv[4].t != V_UNDEF) { double d = value_to_number(argv[4]); if (isfinite(d)) send = (int)d; }
+        if (tstart < 0) tstart = 0; if (tend > n) tend = n; if (sstart < 0) sstart = 0; if (send > len) send = len;
+        if (tend < tstart) tend = tstart; if (send < sstart) send = sstart;
+        int an = send - sstart, bn = tend - tstart, mn = an < bn ? an : bn, r = 0;
+        for (int i = 0; i < mn; i++) { unsigned a = modb_byte_at(o, sstart + i), b = p[tstart + i]; if (a != b) { r = a < b ? -1 : 1; break; } }
+        if (r == 0) r = an < bn ? -1 : (an > bn ? 1 : 0);
+        free(p); return v_num((double)r);
+    }
+    if (!strcmp(name, "indexOf") || !strcmp(name, "includes") || !strcmp(name, "lastIndexOf")) {
+        Value r = modb_buf_index_search(vm, o, argc, argv, !strcmp(name, "lastIndexOf"));
+        if (vm_stopped(vm)) return v_undef();
+        if (!strcmp(name, "includes")) return v_bool(value_to_number(r) >= 0);
+        return r;
+    }
+    if (!strcmp(name, "toJSON")) {
+        Obj *j = obj_new(OBJ_OBJECT);
+        obj_set(j, "type", v_str("Buffer"));
+        Obj *da = obj_new(OBJ_ARRAY);
+        for (int i = 0; i < len; i++) array_push_raw(da, v_num((double)modb_byte_at(o, i)));
+        obj_set(j, "data", v_obj(da));
+        return v_obj(j);
+    }
+    if (!strcmp(name, "swap16") || !strcmp(name, "swap32") || !strcmp(name, "swap64")) {
+        int sz = !strcmp(name, "swap16") ? 2 : (!strcmp(name, "swap32") ? 4 : 8);
+        if (len % sz != 0) { modn_throw_code(vm, "RangeError", "ERR_INVALID_BUFFER_SIZE", "Buffer size must be a multiple of 16-bits"); return v_undef(); }
+        for (int i = 0; i < len; i += sz) for (int j = 0; j < sz / 2; j++) {
+            unsigned char a = modb_byte_at(o, i + j), b = modb_byte_at(o, i + sz - 1 - j);
+            modb_byte_set(o, i + j, b); modb_byte_set(o, i + sz - 1 - j, a);
+        }
+        return v_obj(o);
+    }
+    /* read/write integer and float helpers */
+    if (!strcmp(name, "readUInt8") || !strcmp(name, "readInt8") || !strcmp(name, "readUInt16LE") || !strcmp(name, "readUInt16BE") ||
+        !strcmp(name, "readInt16LE") || !strcmp(name, "readInt16BE") || !strcmp(name, "readUInt32LE") || !strcmp(name, "readUInt32BE") ||
+        !strcmp(name, "readInt32LE") || !strcmp(name, "readInt32BE") || !strcmp(name, "readFloatLE") || !strcmp(name, "readFloatBE") ||
+        !strcmp(name, "readDoubleLE") || !strcmp(name, "readDoubleBE") || !strcmp(name, "readBigInt64LE") || !strcmp(name, "readBigInt64BE") ||
+        !strcmp(name, "readBigUInt64LE") || !strcmp(name, "readBigUInt64BE")) {
+        int off = 0;
+        if (argc > 0 && !modb_off_arg(vm, argv[0], "offset", &off)) return v_undef();
+        int is64 = strstr(name, "Big") != NULL, isf = strstr(name, "Float") || strstr(name, "Double");
+        int sz = !strcmp(name, "readUInt8") || !strcmp(name, "readInt8") ? 1 : (strstr(name, "16") ? 2 : (strstr(name, "32") || !strcmp(name, "readFloatLE") || !strcmp(name, "readFloatBE") ? 4 : 8));
+        if (!modb_range(vm, o, off, sz)) return v_undef();
+        int le = strstr(name, "LE") != NULL;
+        if (!strcmp(name, "readUInt8")) return v_num((double)modb_byte_at(o, off));
+        if (!strcmp(name, "readInt8")) return v_num((double)(int8_t)modb_byte_at(o, off));
+        if (isf) {
+            unsigned long long raw = modb_get_u(o, off, sz, le);
+            if (sz == 4) { uint32_t u = (uint32_t)raw; float f; memcpy(&f, &u, 4); return v_num((double)f); }
+            uint64_t u = (uint64_t)raw; double d; memcpy(&d, &u, 8); return v_num(d);
+        }
+        unsigned long long raw = modb_get_u(o, off, sz, le);
+        if (is64) return modb_big_from_raw(vm, raw, strstr(name, "BigInt") != NULL);
+        int sign = strstr(name, "Int") != NULL && strstr(name, "Big") == NULL && strstr(name, "UInt") == NULL;
+        if (sign) {
+            long long v = (long long)raw;
+            if (sz == 1) v = (int8_t)raw; else if (sz == 2) v = (int16_t)raw; else if (sz == 4) v = (int32_t)raw;
+            return v_num((double)v);
+        }
+        return v_num((double)raw);
+    }
+    if (!strcmp(name, "readUIntLE") || !strcmp(name, "readUIntBE") || !strcmp(name, "readIntLE") || !strcmp(name, "readIntBE")) {
+        int off = 0, bl = 0;
+        if (argc < 1 || !modb_off_arg(vm, argv[0], "offset", &off)) return v_undef();
+        if (argc < 2 || !modb_off_arg(vm, argv[1], "byteLength", &bl)) return v_undef();
+        if (bl < 1 || bl > 6) { modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"byteLength\" is out of range."); return v_undef(); }
+        if (!modb_range(vm, o, off, bl)) return v_undef();
+        int le = strcmp(name, "readUIntBE") && strcmp(name, "readIntBE");
+        unsigned long long raw = modb_get_u(o, off, bl, le);
+        if (strstr(name, "Int") && !strstr(name, "UInt")) { long long v = (long long)raw; if (raw & (1ULL << (bl * 8 - 1))) v = (long long)(raw | (~0ULL << (bl * 8))); return v_num((double)v); }
+        return v_num((double)raw);
+    }
+    if (strstr(name, "LE") || strstr(name, "BE")) {
+        int isw = !strncmp(name, "write", 5);
+        if (isw && strstr(name, "UInt8") == NULL && strstr(name, "Int8") == NULL) {
+            /* handled below uniformly */
+        }
+    }
+    if (!strcmp(name, "writeUIntLE") || !strcmp(name, "writeUIntBE") || !strcmp(name, "writeIntLE") || !strcmp(name, "writeIntBE")) {
+        if (argc < 1) { vm_throw_type(vm, "The \"value\" argument must be provided."); return v_undef(); }
+        int off = 0, bl = 0;
+        if (argc > 1 && argv[1].t != V_UNDEF && !modb_off_arg(vm, argv[1], "offset", &off)) return v_undef();
+        if (argc > 2 && argv[2].t != V_UNDEF && !modb_off_arg(vm, argv[2], "byteLength", &bl)) return v_undef();
+        if (bl < 1 || bl > 6) { modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"byteLength\" is out of range."); return v_undef(); }
+        if (!modb_range(vm, o, off, bl)) return v_undef();
+        int sign = strstr(name, "Int") != NULL && strstr(name, "UInt") == NULL;
+        double lo = sign ? -pow(2.0, bl * 8 - 1) : 0.0, hi = sign ? pow(2.0, bl * 8 - 1) - 1 : pow(2.0, bl * 8) - 1;
+        if (!modb_int_range(vm, argv[0], lo, hi)) return v_undef();
+        long long iv = (long long)value_to_number(argv[0]);
+        unsigned long long mask = bl >= 8 ? ~0ULL : ((1ULL << (bl * 8)) - 1ULL);
+        unsigned long long raw = ((unsigned long long)iv) & mask;
+        int le = strstr(name, "LE") != NULL;
+        modb_put_u(o, off, raw, bl, le);
+        return v_num((double)(off + bl));
+    }
+    if (!strncmp(name, "write", 5)) {
+        int isbig = strstr(name, "Big") != NULL, isf = strstr(name, "Float") || strstr(name, "Double");
+        int sz = strstr(name, "8") && !strstr(name, "Big") ? 1 : (strstr(name, "16") ? 2 : (strstr(name, "32") && !strstr(name, "Big") ? 4 : 8));
+        if (!strcmp(name, "writeUInt8") || !strcmp(name, "writeInt8")) sz = 1;
+        else if (!strcmp(name, "writeUInt16LE") || !strcmp(name, "writeUInt16BE") || !strcmp(name, "writeInt16LE") || !strcmp(name, "writeInt16BE")) sz = 2;
+        else if (!strcmp(name, "writeUInt32LE") || !strcmp(name, "writeUInt32BE") || !strcmp(name, "writeInt32LE") || !strcmp(name, "writeInt32BE") || !strcmp(name, "writeFloatLE") || !strcmp(name, "writeFloatBE")) sz = 4;
+        else if (!strcmp(name, "writeBigInt64LE") || !strcmp(name, "writeBigInt64BE") || !strcmp(name, "writeBigUInt64LE") || !strcmp(name, "writeBigUInt64BE") || !strcmp(name, "writeDoubleLE") || !strcmp(name, "writeDoubleBE")) sz = 8;
+        if (argc < 1) { vm_throw_type(vm, "The \"value\" argument must be provided."); return v_undef(); }
+        int off = 0;
+        if (argc > 1 && argv[1].t != V_UNDEF && !modb_off_arg(vm, argv[1], "offset", &off)) return v_undef();
+        if (!modb_range(vm, o, off, sz)) return v_undef();
+        if (isbig) {
+            unsigned long long raw = 0;
+            if (!modb_big_raw(vm, argv[0], strstr(name, "BigInt") != NULL && !strcmp(name, "writeBigInt64LE") ? 1 : (!strcmp(name, "writeBigInt64BE") ? 1 : 0), &raw)) return v_undef();
+            int le = strstr(name, "LE") != NULL;
+            modb_put_u(o, off, raw, 8, le); return v_num((double)(off + 8));
+        }
+        double d = value_to_number(argv[0]);
+        if (isf) {
+            unsigned long long raw = 0;
+            if (sz == 4) { float f = (float)d; uint32_t u; memcpy(&u, &f, 4); raw = u; }
+            else { uint64_t u; memcpy(&u, &d, 8); raw = u; }
+            modb_put_u(o, off, raw, sz, strstr(name, "LE") != NULL); return v_num((double)(off + sz));
+        }
+        int unsigned8 = !strcmp(name, "writeUInt8"), signed8 = !strcmp(name, "writeInt8");
+        int unsigned16 = strstr(name, "UInt16") != NULL, signed16 = strstr(name, "Int16") != NULL && !unsigned16;
+        int unsigned32 = strstr(name, "UInt32") != NULL, signed32 = strstr(name, "Int32") != NULL && !unsigned32;
+        if (unsigned8) { if (!modb_int_range(vm, argv[0], 0, 255)) return v_undef(); }
+        else if (signed8) { if (!modb_int_range(vm, argv[0], -128, 127)) return v_undef(); }
+        else if (unsigned16) { if (!modb_int_range(vm, argv[0], 0, 65535)) return v_undef(); }
+        else if (signed16) { if (!modb_int_range(vm, argv[0], -32768, 32767)) return v_undef(); }
+        else if (unsigned32) { if (!modb_int_range(vm, argv[0], 0, 4294967295.0)) return v_undef(); }
+        else if (signed32) { if (!modb_int_range(vm, argv[0], -2147483648.0, 2147483647.0)) return v_undef(); }
+        long long iv = (long long)d;
+        unsigned long long raw = 0;
+        if (unsigned8) raw = (unsigned long long)iv & 0xffu;
+        else if (signed8) raw = (unsigned long long)(unsigned char)(int8_t)iv;
+        else if (unsigned16) raw = (unsigned long long)iv & 0xffffu;
+        else if (signed16) raw = (unsigned long long)(unsigned short)(int16_t)iv;
+        else if (unsigned32) raw = (unsigned long long)iv & 0xffffffffu;
+        else if (signed32) raw = (unsigned long long)(unsigned int)(int32_t)iv;
+        int le = strstr(name, "LE") != NULL;
+        modb_put_u(o, off, raw, sz, le);
+        return v_num((double)(off + sz));
+    }
+    if (!strncmp(name, "write", 5) && (strstr(name, "LE") == NULL && strstr(name, "BE") == NULL)) {
+        /* handled writeUIntLE/writeIntLE below */
+    }
+    return v_undef();
+}
+
+static int modb_collect_value_bytes(VM *vm, Value v, unsigned char **out, int *outlen, int *owned) {
+    *out = NULL; *outlen = 0; *owned = 0;
+    if (v.t == V_STR) {
+        Buf b; buf_init(&b); modb_enc_str(v.u.s ? v.u.s : "", MODB_ENC_UTF8, &b);
+        *out = (unsigned char *)b.data; *outlen = (int)b.len; *owned = 1; return 1;
+    }
+    if (v.t == V_OBJ && v.u.o) {
+        if (modb_get_ta_bytes(vm, v, out, outlen)) { *owned = 1; return 1; }
+        if (v.u.o->type == OBJ_ARRAY) {
+            int n = v.u.o->len; unsigned char *p = n > 0 ? (unsigned char *)malloc((size_t)n) : NULL;
+            for (int i = 0; i < n; i++) { double d = v.u.o->items[i].t == V_UNDEF ? 0 : value_to_number(v.u.o->items[i]); p[i] = (unsigned char)(((long long)d) & 0xff); }
+            *out = p; *outlen = n; *owned = 1; return 1;
+        }
+    }
+    return 0;
+}
+static Value modb_static_native(VM *vm, Value thisv, int argc, Value *argv) {
+    (void)thisv;
+    Obj *fn = vm->active_native;
+    const char *name = (fn && fn->name) ? fn->name : "";
+    if (!strcmp(name, "Buffer") || !strcmp(name, "SlowBuffer")) {
+        if (argc == 0) return modb_alloc_raw(vm, 0);
+        if (argv[0].t == V_NUM) { int n = 0; if (!modb_size_arg(vm, argv[0], &n)) return v_undef(); return modb_alloc_raw(vm, n); }
+        return modb_from_value(vm, argv[0], argc, argv);
+    }
+    if (!strcmp(name, "from")) {
+        if (argc < 1) { vm_throw_type(vm, "The first argument must be of type string or an instance of Buffer, ArrayBuffer, Array, or Array-like Object."); return v_undef(); }
+        return modb_from_value(vm, argv[0], argc, argv);
+    }
+    if (!strcmp(name, "of")) {
+        Value out = modb_alloc_raw(vm, argc); Obj *o = out.t == V_OBJ ? out.u.o : NULL;
+        if (o) for (int i = 0; i < argc; i++) { double d = value_to_number(argv[i]); modb_byte_set(o, i, (unsigned char)(((long long)d) & 0xff)); }
+        return out;
+    }
+    if (!strcmp(name, "alloc") || !strcmp(name, "allocUnsafe") || !strcmp(name, "allocUnsafeSlow")) {
+        if (argc < 1) { vm_throw_type(vm, "The \"size\" argument must be provided."); return v_undef(); }
+        int n = 0; if (!modb_size_arg(vm, argv[0], &n)) return v_undef();
+        Value out = modb_alloc_raw(vm, n); Obj *o = out.t == V_OBJ ? out.u.o : NULL;
+        if (!o) return out;
+        if (!strcmp(name, "alloc") && argc > 1 && argv[1].t != V_UNDEF && argv[1].t != V_NULL) {
+            unsigned char pat[1024]; unsigned char *heap = NULL; int plen = 0; int single_mode = 0; unsigned char single = 0;
+            Value fv = argv[1];
+            if (fv.t == V_NUM) { single_mode = 1; double d = value_to_number(fv); single = (unsigned char)(((long long)d) & 0xff); }
+            else if (fv.t == V_STR) {
+                int enc = modb_enc_arg(vm, argc, argv, 2, MODB_ENC_UTF8); if (vm_stopped(vm)) return v_undef();
+                Buf b; buf_init(&b); modb_enc_str(fv.u.s ? fv.u.s : "", enc, &b); plen = (int)b.len;
+                if (plen > (int)sizeof(pat)) { heap = (unsigned char *)b.data; } else if (plen > 0) { memcpy(pat, b.data, (size_t)plen); free(b.data); }
+                if (!plen) { single_mode = 1; single = 0; }
+            } else if (fv.t == V_OBJ) {
+                if (!modb_get_ta_bytes(vm, fv, &heap, &plen)) { vm_throw_type(vm, "The \"fill\" argument must be of type string or an instance of Buffer or Uint8Array."); return v_undef(); }
+                if (!plen) { single_mode = 1; single = 0; }
+            } else { single_mode = 1; single = 0; }
+            if (single_mode) { for (int i = 0; i < n; i++) modb_byte_set(o, i, single); }
+            else if (heap) { for (int i = 0; i < n; i++) modb_byte_set(o, i, heap[i % plen]); }
+            else { for (int i = 0; i < n; i++) modb_byte_set(o, i, pat[i % plen]); }
+            if (heap) free(heap);
+        }
+        return out;
+    }
+    if (!strcmp(name, "isBuffer")) { return v_bool(argc > 0 && modb_is_buf_value(argv[0])); }
+    if (!strcmp(name, "isEncoding")) {
+        if (argc < 1 || argv[0].t != V_STR || !argv[0].u.s || !*argv[0].u.s) return v_bool(0);
+        return v_bool(modb_enc_id(argv[0].u.s) != 0);
+    }
+    if (!strcmp(name, "byteLength")) {
+        if (argc < 1) { vm_throw_type(vm, "The \"string\" argument must be provided."); return v_undef(); }
+        if (argv[0].t == V_STR) {
+            int enc = modb_enc_arg(vm, argc, argv, 1, MODB_ENC_UTF8); if (vm_stopped(vm)) return v_undef();
+            Buf b; buf_init(&b); modb_enc_str(argv[0].u.s ? argv[0].u.s : "", enc, &b); double n = (double)b.len; free(b.data); return v_num(n);
+        }
+        unsigned char *p = NULL; int n = 0, owned = 0;
+        if (modb_collect_value_bytes(vm, argv[0], &p, &n, &owned)) { if (owned) free(p); return v_num((double)n); }
+        return v_num(0);
+    }
+    if (!strcmp(name, "compare")) {
+        if (argc < 2) { vm_throw_type(vm, "The \"buf1\" and \"buf2\" arguments must be provided."); return v_undef(); }
+        unsigned char *a = NULL, *b = NULL; int an = 0, bn = 0, ao = 0, bo = 0;
+        if (!modb_get_ta_bytes(vm, argv[0], &a, &an) || !modb_get_ta_bytes(vm, argv[1], &b, &bn)) {
+            if (!modb_collect_value_bytes(vm, argv[0], &a, &an, &ao) || !modb_collect_value_bytes(vm, argv[1], &b, &bn, &bo)) {
+                free(a); free(b); vm_throw_type(vm, "The arguments must be instances of Buffer or Uint8Array."); return v_undef();
+            }
+        }
+        int mn = an < bn ? an : bn, r = 0;
+        for (int i = 0; i < mn; i++) if (a[i] != b[i]) { r = a[i] < b[i] ? -1 : 1; break; }
+        if (r == 0) r = an < bn ? -1 : (an > bn ? 1 : 0);
+        free(a); free(b); return v_num((double)r);
+    }
+    if (!strcmp(name, "concat")) {
+        if (argc < 1 || argv[0].t != V_OBJ || !argv[0].u.o || argv[0].u.o->type != OBJ_ARRAY) {
+            vm_throw_type(vm, "The \"list\" argument must be an instance of Array."); return v_undef();
+        }
+        Obj *arr = argv[0].u.o; int count = arr->len;
+        int total = 0;
+        for (int i = 0; i < count; i++) {
+            Value it = arr->items[i];
+            unsigned char *p = NULL; int n = 0;
+            if (!modb_get_ta_bytes(vm, it, &p, &n)) { vm_throw_type(vm, "The list argument must contain only Buffer or Uint8Array instances."); return v_undef(); }
+            free(p); total += n;
+        }
+        if (argc > 1 && argv[1].t != V_UNDEF) {
+            if (!modb_off_arg(vm, argv[1], "totalLength", &total)) return v_undef();
+        }
+        Value out = modb_alloc_raw(vm, total); Obj *bo = out.t == V_OBJ ? out.u.o : NULL;
+        if (!bo) return out;
+        int pos = 0;
+        for (int i = 0; i < count && pos < total; i++) {
+            unsigned char *p = NULL; int n = 0;
+            if (!modb_get_ta_bytes(vm, arr->items[i], &p, &n)) continue;
+            int take = n; if (take > total - pos) take = total - pos;
+            for (int j = 0; j < take; j++) modb_byte_set(bo, pos + j, p[j]);
+            free(p); pos += take;
+        }
+        return out;
+    }
+    if (!strcmp(name, "copyBytesFrom")) {
+        if (argc < 1) { vm_throw_type(vm, "The \"view\" argument must be provided."); return v_undef(); }
+        unsigned char *p = NULL; int n = 0;
+        if (!modb_get_ta_bytes(vm, argv[0], &p, &n)) { vm_throw_type(vm, "The \"view\" argument must be an instance of Buffer, TypedArray, or DataView."); return v_undef(); }
+        int start = 0, len = n;
+        if (argc > 1 && argv[1].t != V_UNDEF) { if (!modb_off_arg(vm, argv[1], "offset", &start)) { free(p); return v_undef(); } }
+        if (argc > 2 && argv[2].t != V_UNDEF) { if (!modb_off_arg(vm, argv[2], "length", &len)) { free(p); return v_undef(); } }
+        if (start > n) start = n; if (len > n - start) len = n - start;
+        Value out = modb_alloc_raw(vm, len); Obj *bo = out.t == V_OBJ ? out.u.o : NULL;
+        if (bo) for (int i = 0; i < len; i++) modb_byte_set(bo, i, p[start + i]);
+        free(p); return out;
+    }
+    if (!strcmp(name, "isUtf8") || !strcmp(name, "isAscii")) {
+        if (argc < 1) { vm_throw_type(vm, "The \"input\" argument must be provided."); return v_undef(); }
+        unsigned char *p = NULL; int n = 0;
+        if (!modb_get_ta_bytes(vm, argv[0], &p, &n)) { vm_throw_type(vm, "The \"input\" argument must be an instance of Buffer, TypedArray, or DataView."); return v_undef(); }
+        if (!strcmp(name, "isAscii")) {
+            int ok = 1; for (int i = 0; i < n; i++) if (p[i] >= 0x80) { ok = 0; break; }
+            free(p); return v_bool(ok);
+        }
+        int i = 0, ok = 1;
+        while (i < n) {
+            unsigned b = p[i];
+            if (b < 0x80) { i++; continue; }
+            int need = 0;
+            if (b >= 0xC2 && b <= 0xDF) need = 1;
+            else if (b >= 0xE0 && b <= 0xEF) need = 2;
+            else if (b >= 0xF0 && b <= 0xF4) need = 3;
+            else { ok = 0; break; }
+            if (i + need >= n) { ok = 0; break; }
+            unsigned cp = b & ((1u << (7 - need)) - 1);
+            for (int j = 1; j <= need; j++) { if ((p[i + j] & 0xC0) != 0x80) { ok = 0; break; } cp = (cp << 6) | (p[i + j] & 0x3F); }
+            if (!ok) break;
+            if ((need == 2 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) || (need == 3 && (cp < 0x10000 || cp > 0x10FFFF))) { ok = 0; break; }
+            i += need + 1;
+        }
+        free(p); return v_bool(ok);
+    }
+    return v_undef();
+}
+static Obj *modb_make_ctor(VM *vm) {
+    if (!vm || !vm->global) return NULL;
+    Value cv = env_get(vm->global, "\001buffer_ctor");
+    if (cv.t == V_OBJ && cv.u.o) return cv.u.o;
+    Obj *bp = modb_proto_obj(vm);
+    if (!bp) return NULL;
+    Value fv = modn_new_fn("Buffer", 8000);
+    if (fv.t != V_OBJ || !fv.u.o) return NULL;
+    Obj *f = fv.u.o;
+    obj_set(f, "prototype", v_obj(bp));
+    Prop *pp = obj_find_prop(f, "prototype"); if (pp) { pp->enumerable = 0; pp->writable = 0; }
+    const char *snames[] = {"from","of","alloc","allocUnsafe","allocUnsafeSlow","isBuffer","isEncoding","byteLength","compare","concat","copyBytesFrom",NULL};
+    for (int i = 0; snames[i]; i++) modn_def(f, snames[i], 8000);
+    const char *pnames[] = {"toString","write","slice","subarray","fill","copy","equals","compare","indexOf","includes","lastIndexOf","toJSON","swap16","swap32","swap64",
+        "readUInt8","readInt8","readUInt16LE","readUInt16BE","readInt16LE","readInt16BE","readUInt32LE","readUInt32BE","readInt32LE","readInt32BE",
+        "readFloatLE","readFloatBE","readDoubleLE","readDoubleBE","readBigInt64LE","readBigInt64BE","readBigUInt64LE","readBigUInt64BE",
+        "readUIntLE","readUIntBE","readIntLE","readIntBE",
+        "writeUInt8","writeInt8","writeUInt16LE","writeUInt16BE","writeInt16LE","writeInt16BE","writeUInt32LE","writeUInt32BE","writeInt32LE","writeInt32BE",
+        "writeFloatLE","writeFloatBE","writeDoubleLE","writeDoubleBE","writeBigInt64LE","writeBigInt64BE","writeBigUInt64LE","writeBigUInt64BE",
+        "writeUIntLE","writeUIntBE","writeIntLE","writeIntBE",NULL};
+    for (int i = 0; pnames[i]; i++) modb_def_method(bp, pnames[i], 8001);
+    Value ctorv = v_obj(f);
+    obj_set(bp, "constructor", ctorv);
+    Prop *cp = obj_find_prop(bp, "constructor"); if (cp) cp->enumerable = 0;
+    env_define(vm->global, "\001buffer_ctor", ctorv);
+    return f;
+}
+static Obj *modb_make_buffer_module(VM *vm) {
+    Obj *mod = obj_new(OBJ_OBJECT);
+    if (vm->object_proto) mod->proto = vm->object_proto;
+    Obj *f = modb_make_ctor(vm);
+    if (f) {
+        obj_set(mod, "Buffer", v_obj(f));
+        obj_set(mod, "SlowBuffer", v_obj(f));
+    }
+    Obj *consts = obj_new(OBJ_OBJECT);
+    obj_set(consts, "MAX_LENGTH", v_num(4294967296.0));
+    obj_set(consts, "MAX_STRING_LENGTH", v_num(536870888.0));
+    obj_set(consts, "UINT8_MAX", v_num(255));
+    obj_set(consts, "UINT16_MAX", v_num(65535));
+    obj_set(consts, "UINT32_MAX", v_num(4294967295.0));
+    obj_set(mod, "constants", v_obj(consts));
+    obj_set(mod, "kMaxLength", v_num(4294967296.0));
+    obj_set(mod, "kStringMaxLength", v_num(536870888.0));
+    obj_set(mod, "INSPECT_MAX_BYTES", v_num(50));
+    modn_def(mod, "isUtf8", 8000);
+    modn_def(mod, "isAscii", 8000);
+    Value av = env_get(vm->global, "atob"), bv = env_get(vm->global, "btoa");
+    if (av.t != V_UNDEF) obj_set(mod, "atob", av);
+    if (bv.t != V_UNDEF) obj_set(mod, "btoa", bv);
+    return mod;
+}
+
 static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     const char *name = mod_node_builtin_name(spec);
     if (!name) return v_undef();
@@ -2755,6 +3658,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     } else if (!strcmp(name, "events")) exp = modn_make_events(vm);
     else if (!strcmp(name, "util")) exp = modn_make_util(vm);
     else if (!strcmp(name, "assert")) exp = modn_make_assert(vm);
+    else if (!strcmp(name, "buffer")) exp = modb_make_buffer_module(vm);
     else if (!strcmp(name, "url")) {
         exp = obj_new(OBJ_OBJECT);
         exp->proto = vm->object_proto;
@@ -2841,6 +3745,11 @@ static void mod_node_init_process(VM *vm) {
     obj_set(p, "stderr", v_obj(err));
     env_define(vm->global, "process", v_obj(p));
     if (vm->global_object) obj_set(vm->global_object, "process", v_obj(p));
+    Obj *bctor = modb_make_ctor(vm);
+    if (bctor) {
+        env_define(vm->global, "Buffer", v_obj(bctor));
+        if (vm->global_object) obj_define_data(vm->global_object, "Buffer", v_obj(bctor), 1, 0, 1);
+    }
 }
 static int modn_rm_rf(const char *path, int force) {
     struct stat st;
@@ -2890,6 +3799,9 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         else if (!strcmp(name, "isOther")) want = 0;
         return v_bool(k == want);
     }
+    /* buffer */
+    if (mode >= 8000 && mode < 8001) return modb_static_native(vm, thisv, argc, argv);
+    if (mode >= 8001 && mode < 8002) return modb_proto_native(vm, thisv, argc, argv);
     /* path */
     if (mode >= 3000 && mode < 3001) {
         int win = mode >= 3000.5 ? 1 : 0;
@@ -3271,19 +4183,64 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         char *p = modn_arg(vm, argc, argv, 0);
         char *buf = NULL; size_t n = 0;
         if (modn_read_all(p, &buf, &n) != 0) { modn_throw_errno(vm, "open", p, errno); free(p); return v_undef(); }
-        free(p); Value out = v_str(buf); free(buf); return out;
+        free(p);
+        int enc = 0;
+        if (argc > 1 && argv[1].t != V_UNDEF && argv[1].t != V_NULL) {
+            const char *es = NULL;
+            if (argv[1].t == V_STR) es = argv[1].u.s;
+            else if (argv[1].t == V_OBJ && argv[1].u.o) {
+                Value ev = get_property(vm, argv[1], "encoding");
+                if (vm_stopped(vm)) { free(buf); return v_undef(); }
+                if (ev.t == V_STR) es = ev.u.s;
+            }
+            if (es && *es) {
+                enc = modb_enc_id(es);
+                if (!enc) { char msg[128]; snprintf(msg, sizeof(msg), "Unknown encoding: %s", es); free(buf); vm_throw_type(vm, msg); return v_undef(); }
+            }
+        }
+        if (!enc) {
+            Value bo = modb_alloc_raw(vm, (int)n);
+            if (bo.t == V_OBJ && bo.u.o) for (size_t i = 0; i < n; i++) modb_byte_set(bo.u.o, (int)i, (unsigned char)buf[i]);
+            free(buf); return bo;
+        }
+        Buf out; buf_init(&out); modb_dec_bytes((const unsigned char *)buf, (int)n, enc, &out); free(buf);
+        return v_str_take(buf_take(&out));
     }
     if (!strcmp(name, "writeFileSync") || !strcmp(name, "appendFileSync")) {
         char *p = modn_arg(vm, argc, argv, 0);
-        char *data = modn_arg(vm, argc, argv, 1);
+        Value dv = argc > 1 ? argv[1] : v_undef();
+        unsigned char *bytes = NULL; int blen = 0; int owned = 0;
+        int enc = MODB_ENC_UTF8;
+        if (argc > 2 && argv[2].t != V_UNDEF && argv[2].t != V_NULL) {
+            const char *es = NULL;
+            if (argv[2].t == V_STR) es = argv[2].u.s;
+            else if (argv[2].t == V_OBJ && argv[2].u.o) {
+                Value ev = get_property(vm, argv[2], "encoding");
+                if (vm_stopped(vm)) { free(p); return v_undef(); }
+                if (ev.t == V_STR) es = ev.u.s;
+            }
+            if (es && *es) { enc = modb_enc_id(es); if (!enc) { char msg[128]; snprintf(msg, sizeof(msg), "Unknown encoding: %s", es); free(p); vm_throw_type(vm, msg); return v_undef(); } }
+        }
+        if (dv.t == V_STR) {
+            Buf b; buf_init(&b); modb_enc_str(dv.u.s ? dv.u.s : "", enc, &b); bytes = (unsigned char *)b.data; blen = (int)b.len; owned = 1;
+        } else if (dv.t == V_OBJ) {
+            if (modb_get_ta_bytes(vm, dv, &bytes, &blen)) owned = 1;
+            else { int err = 0; modb_collect_value_bytes(vm, dv, &bytes, &blen, &owned); if (err) { free(p); return v_undef(); } }
+            if (!bytes && blen == 0) { bytes = (unsigned char *)xstrdup(""); owned = 1; }
+        } else if (dv.t == V_UNDEF || dv.t == V_NULL) {
+            bytes = (unsigned char *)xstrdup(""); blen = 0; owned = 1;
+        } else {
+            char *ds = modn_arg(vm, argc, argv, 1);
+            Buf b; buf_init(&b); modb_enc_str(ds, enc, &b); free(ds); bytes = (unsigned char *)b.data; blen = (int)b.len; owned = 1;
+        }
         int flags = !strcmp(name, "writeFileSync") ? (O_WRONLY | O_CREAT | O_TRUNC) : (O_WRONLY | O_CREAT | O_APPEND);
         int fd = open(p, flags, 0666);
-        if (fd < 0) { modn_throw_errno(vm, "open", p, errno); free(p); free(data); return v_undef(); }
-        size_t dl = strlen(data), off = 0; int err = 0;
-        while (off < dl) { ssize_t w = write(fd, data + off, dl - off); if (w < 0) { err = errno; break; } off += (size_t)w; }
+        if (fd < 0) { modn_throw_errno(vm, "open", p, errno); free(p); if (owned) free(bytes); return v_undef(); }
+        size_t dr = (size_t)blen, off = 0; int err = 0;
+        while (off < dr) { ssize_t w = write(fd, bytes + off, dr - off); if (w < 0) { err = errno; break; } off += (size_t)w; }
         close(fd);
         if (err) modn_throw_errno(vm, "write", p, err);
-        free(p); free(data); return v_undef();
+        free(p); if (owned) free(bytes); return v_undef();
     }
     if (!strcmp(name, "existsSync")) {
         char *p = modn_arg(vm, argc, argv, 0); int ok = access(p, F_OK) == 0; free(p); return v_bool(ok);
