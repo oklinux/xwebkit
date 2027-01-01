@@ -2189,6 +2189,9 @@ static Obj *mctr_make_repl_module(VM *vm);
 static Obj *mctr_make_test_module(VM *vm);
 static Value mctr_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value modcm_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Obj *ncko_proto(VM *vm);
+static Value modko_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value modcc_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *modmore_make_v8(VM *vm);
 static Obj *modmore_make_tty(VM *vm);
 static Obj *modmore_make_domain(VM *vm);
@@ -5817,6 +5820,13 @@ static void node_hmac_compute(int w, const unsigned char *key, size_t klen, cons
     free(buf);
 }
 static int node_crypto_bytes(VM *vm, Value v, Value encv, unsigned char **out, size_t *outlen) {
+    if (v.t == V_OBJ && v.u.o) {
+        Value kk = get_property(vm, v, "\001_ko_kind");
+        if (kk.t == V_STR && kk.u.s && !strcmp(kk.u.s, "secret")) {
+            Value dv = get_property(vm, v, "\001_ko_data");
+            if (dv.t == V_OBJ && dv.u.o) return zlib_input_bytes(vm, dv, out, outlen);
+        }
+    }
     if (v.t == V_STR) {
         int enc = MODB_ENC_UTF8;
         if (encv.t == V_STR && encv.u.s && *encv.u.s) {
@@ -6071,8 +6081,28 @@ static Obj *modn_make_crypto(VM *vm) {
     modn_def(m, "hkdf", 13003);
     modn_def(m, "scryptSync", 13004);
     modn_def(m, "scrypt", 13005);
+    modn_def(m, "createCipheriv", 13200);
+    modn_def(m, "createDecipheriv", 13201);
+    modn_def(m, "getCiphers", 13202);
+    modn_def(m, "getCipherInfo", 13203);
+    Obj *kop = ncko_proto(vm);
+    Value kof = modn_new_fn("KeyObject", 13300);
+    if (kof.t == V_OBJ && kof.u.o) {
+        obj_set(kof.u.o, "prototype", v_obj(kop));
+        obj_set(kof.u.o, "from", modn_new_fn("from", 13304));
+    }
+    obj_set(kop, "constructor", kof);
+    { Prop *cp = obj_find_prop(kop, "constructor"); if (cp) cp->enumerable = 0; }
+    obj_set(m, "KeyObject", kof);
+    modn_def(m, "createSecretKey", 13301);
+    modn_def(m, "getCurves", 13305);
     Value wc = env_get(vm->global, "crypto");
-    if (wc.t == V_OBJ && wc.u.o) obj_set(m, "webcrypto", wc);
+    if (wc.t == V_OBJ && wc.u.o) {
+        obj_set(m, "webcrypto", wc);
+        Value sv = get_property(vm, wc, "subtle");
+        if (sv.t == V_OBJ && sv.u.o) obj_set(m, "subtle", sv);
+        modn_def(m, "getRandomValues", 13306);
+    }
     return m;
 }
 static Value mod_node_builtin_exports(VM *vm, const char *spec) {
@@ -6308,6 +6338,8 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         return v_bool(k == want);
     }
     /* extra Node modules (timers/readline/punycode/diagnostics_channel/perf_hooks) */
+    if (mode >= 13300 && mode < 13400) return modko_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 13200 && mode < 13300) return modcc_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13000 && mode < 13200) return modcm_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12800 && mode < 13000) return mctr_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12600 && mode < 12800) return modmore_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7213,3 +7245,5 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_more.inc.c"
 #include "node_console_repl_test.inc.c"
 #include "node_crypto_more.inc.c"
+#include "node_crypto_keyobject.inc.c"
+#include "node_crypto_cipher.inc.c"
