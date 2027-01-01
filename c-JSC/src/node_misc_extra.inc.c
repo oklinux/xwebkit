@@ -164,6 +164,7 @@ static Value msc_watch_common(VM *vm, int argc, Value *argv, int is_pwatch) {
     if (argc < 1) return msc_err(vm, "TypeError", "The \"filename\" argument must be of type string", "ERR_INVALID_ARG_TYPE");
     char *path = msc_to_str(vm, argv[0]);
     Value listener = v_undef();
+    int enc_buf = 0;
     Obj *pwatch_obj = NULL;
     if (is_pwatch) {
         pwatch_obj = obj_new(OBJ_OBJECT);
@@ -173,8 +174,14 @@ static Value msc_watch_common(VM *vm, int argc, Value *argv, int is_pwatch) {
     }
     for (int i = 1; i < argc; i++) {
         if (value_is_callable_value(argv[i])) listener = argv[i];
+        else if (argv[i].t == V_OBJ && argv[i].u.o) {
+            Value enc = get_property(vm, argv[i], "encoding");
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+            else if (enc.t == V_STR && enc.u.s && !strcmp(enc.u.s, "buffer")) enc_buf = 1;
+        }
     }
     int idx = msc_watch_create_obj(vm, path, 0, listener, is_pwatch, pwatch_obj);
+    if (idx >= 0 && enc_buf && !is_pwatch && msc_watches[idx].obj) obj_set(msc_watches[idx].obj, "\001watch_enc_buf", v_bool(1));
     if (idx < 0) {
         int e = errno;
         char msg[PATH_MAX + 128];
@@ -326,7 +333,19 @@ static void msc_process_inotify(VM *vm, int idx) {
             const char *evtype = "change";
             if (ev->mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF)) evtype = "rename";
             const char *fname = (ev->len > 0 && ev->name[0]) ? ev->name : msc_base_name(w->path);
-            Value args[2]; args[0] = v_str(evtype); args[1] = v_str(fname ? fname : "");
+            Value args[2]; args[0] = v_str(evtype);
+            int want_buf = 0;
+            if (w->obj) {
+                Value eb = get_property(vm, v_obj(w->obj), "\001watch_enc_buf");
+                if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); eb = v_undef(); }
+                if (eb.t == V_BOOL && eb.u.b) want_buf = 1;
+            }
+            if (want_buf) {
+                int fl = (int)strlen(fname ? fname : "");
+                Value bv = modb_alloc_raw(vm, fl);
+                if (bv.t == V_OBJ && bv.u.o) for (int bi = 0; bi < fl; bi++) modb_byte_set(bv.u.o, bi, (unsigned char)fname[bi]);
+                args[1] = bv;
+            } else args[1] = v_str(fname ? fname : "");
             msc_emit(vm, w->obj, "change", 2, args);
         }
     }
@@ -514,10 +533,11 @@ static Value msc_pwatch_native(VM *vm, Value thisv, int argc, Value *argv, doubl
         if (it.t == V_OBJ && it.u.o) {
             Value pend = get_property(vm, it, "\001pending");
             if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); pend = v_undef(); }
-            Obj *ev = obj_new(OBJ_OBJECT);
+            Obj *ev = obj_new(OBJ_OBJECT); ev->proto = vm->object_proto;
             obj_set(ev, "eventType", argc > 0 ? argv[0] : v_str("change"));
             obj_set(ev, "filename", argc > 1 ? argv[1] : v_str(""));
-            Value res = v_obj(obj_new(OBJ_OBJECT));
+            Obj *reso = obj_new(OBJ_OBJECT); reso->proto = vm->object_proto;
+            Value res = v_obj(reso);
             obj_set(res.u.o, "value", v_obj(ev)); obj_set(res.u.o, "done", v_bool(0));
             if (pend.t == V_OBJ && pend.u.o && pend.u.o->type == OBJ_ARRAY && pend.u.o->len > 0) {
                 Value pv = pend.u.o->items[0];
@@ -676,7 +696,20 @@ static Value msc_misc_native(VM *vm, Value thisv, int argc, Value *argv, double 
     if (mode == 15802) return msc_repl_writer(vm, argc, argv);
     if (mode == 15803) return msc_is_valid_syntax(vm, argc, argv);
     if (mode == 15804) return msc_transcode(vm, argc, argv);
-    if (mode == 15805) return v_undef(); /* resolveObjectURL unknown */
+    if (mode == 15805) { /* resolveObjectURL */
+        if (argc < 1 || argv[0].t != V_STR || !vm->global_object) return v_undef();
+        Value mv = get_property(vm, v_obj(vm->global_object), "\001blob_urls");
+        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); return v_undef(); }
+        if (mv.t != V_OBJ || !mv.u.o) return v_undef();
+        const char *url = argv[0].u.s ? argv[0].u.s : "";
+        if (strncmp(url, "blob:", 5)) return v_undef();
+        Value bv = get_property(vm, mv, url);
+        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); return v_undef(); }
+        if (bv.t == V_UNDEF) return v_undef();
+        Obj *b = bv.t == V_OBJ ? bv.u.o : NULL;
+        if (!b || !b->is_blob) return v_undef();
+        return blob_new_from_bytes(vm, b->blob_data, b->blob_size, b->blob_type ? b->blob_type : "");
+    }
     if (mode == 15806) return v_undef(); /* _forkChild placeholder */
     if (mode == 15807) return v_undef(); /* dgram._createSocketHandle placeholder */
     if (mode == 15808) return thisv; /* timers active/enroll/unenroll helpers */

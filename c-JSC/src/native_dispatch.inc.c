@@ -20494,6 +20494,17 @@ double w = 0, h = 0; if (argc > 0 && argv[0].t == V_OBJ) { Value wv = get_proper
     case B_URL_OBJURL: {
         static int oid = 0;
         char buf[64]; snprintf(buf, sizeof(buf), "blob:xcjs/%d", ++oid);
+        if (argc > 0 && vm->global_object) {
+            Value mv = get_property(vm, v_obj(vm->global_object), "\001blob_urls");
+            if (!vm_stopped(vm)) {
+                if (mv.t != V_OBJ || !mv.u.o) {
+                    Obj *map = obj_new(OBJ_OBJECT);
+                    obj_define_data(vm->global_object, "\001blob_urls", v_obj(map), 1, 0, 0);
+                    mv = v_obj(map);
+                }
+                obj_set(mv.u.o, buf, argv[0]);
+            } else { vm->throwing = 0; vm->thrown = v_undef(); }
+        }
         return v_str(buf);
     }
     case B_URL_CANPARSE: {
