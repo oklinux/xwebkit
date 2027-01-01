@@ -8762,6 +8762,368 @@ static Obj *t_parse_md(VM *vm, Value v) {
     if (m < 1) m = 1; if (m > 12) m = 12; if (d < 1) d = 1; if (d > t_days_in_month(1972, m)) d = t_days_in_month(1972, m);
     return t_make_md(m, d);
 }
+
+/* ---------------- Temporal rounding / overflow / ISO fields helpers ---------------- */
+static const char *t_unit_names[10] = {"year","month","week","day","hour","minute","second","millisecond","microsecond","nanosecond"};
+static const double t_unit_ns[10] = {
+    365.0*86400000000000.0, 30.0*86400000000000.0, 7.0*86400000000000.0, 86400000000000.0,
+    3600000000000.0, 60000000000.0, 1000000000.0, 1000000.0, 1000.0, 1.0
+};
+static int t_unit_rank_str(const char *s) {
+    if (!s) return -1;
+    for (int i = 0; i < 10; i++) {
+        if (!strcmp(s, t_unit_names[i])) return i;
+        size_t n = strlen(t_unit_names[i]);
+        if (!strncmp(s, t_unit_names[i], n) && !strcmp(s + n, "s")) return i;
+    }
+    return -1;
+}
+static int t_round_mode_id(const char *s) {
+    if (!s) return 0;
+    if (!strcmp(s, "halfExpand")) return 0;
+    if (!strcmp(s, "ceil")) return 1;
+    if (!strcmp(s, "floor")) return 2;
+    if (!strcmp(s, "trunc")) return 3;
+    if (!strcmp(s, "halfEven")) return 4;
+    if (!strcmp(s, "halfTrunc")) return 5;
+    if (!strcmp(s, "halfCeil")) return 6;
+    if (!strcmp(s, "halfFloor")) return 7;
+    return -1;
+}
+static double t_round_inc(double x, double inc, int mode) {
+    if (!(inc > 0)) inc = 1;
+    double q = x / inc, r;
+    double fl = floor(q), frac = q - fl;
+    const double eps = 1e-12;
+    if (frac < eps) frac = 0; else if (frac > 1.0 - eps) { fl += 1; frac = 0; }
+    switch (mode) {
+        case 1: r = (frac > 0) ? fl + 1 : fl; break;               /* ceil */
+        case 2: r = fl; break;                                      /* floor */
+        case 3: r = (x >= 0) ? floor(q + eps) : ceil(q - eps); break; /* trunc */
+        case 4: /* halfEven */
+            if (frac > 0.5) r = fl + 1;
+            else if (frac < 0.5) r = fl;
+            else { double a = fabs(fmod(fl, 2.0)), b = fabs(fmod(fl + 1, 2.0)); r = (a < eps) ? fl : (b < eps ? fl + 1 : fl); }
+            break;
+        case 5: /* halfTrunc */
+            if (frac > 0.5) r = fl + 1; else if (frac < 0.5) r = fl; else r = (x >= 0) ? fl : fl + 1; break;
+        case 6: /* halfCeil */
+            if (frac > 0.5) r = fl + 1; else if (frac < 0.5) r = fl; else r = fl + 1; break;
+        case 7: /* halfFloor */
+            if (frac > 0.5) r = fl + 1; else if (frac < 0.5) r = fl; else r = fl; break;
+        default: /* halfExpand */
+            if (frac > 0.5) r = fl + 1; else if (frac < 0.5) r = fl; else r = (x >= 0) ? fl + 1 : fl; break;
+    }
+    double out = r * inc;
+    if (out == 0) out = 0;
+    return out;
+}
+static int t_parse_round_opts(VM *vm, Value opts, int *smallest, int *largest, double *inc, int *mode, int require_smallest) {
+    *smallest = -1; *largest = -1; *inc = 1; *mode = 0;
+    if (opts.t == V_UNDEF || opts.t == V_NULL) {
+        if (require_smallest) { vm_throw_named(vm, "TypeError", "options is undefined"); return 0; }
+        return 1;
+    }
+    if (opts.t == V_STR) {
+        char *cs = value_to_cstring(vm, opts);
+        int r = t_unit_rank_str(cs); free(cs);
+        if (r < 0) { vm_throw_named(vm, "RangeError", "Invalid unit"); return 0; }
+        *smallest = r; return 1;
+    }
+    if (opts.t != V_OBJ) { if (require_smallest) { vm_throw_named(vm, "TypeError", "options must be an object"); return 0; } return 1; }
+    Value sv = get_property(vm, opts, "smallestUnit");
+    if (sv.t != V_UNDEF) {
+        char *cs = value_to_cstring(vm, sv);
+        int r = t_unit_rank_str(cs); free(cs);
+        if (r < 0) { vm_throw_named(vm, "RangeError", "Invalid unit"); return 0; }
+        *smallest = r;
+    }
+    Value lv = get_property(vm, opts, "largestUnit");
+    if (lv.t != V_UNDEF) {
+        char *cs = value_to_cstring(vm, lv);
+        int r = (!strcmp(cs, "auto")) ? -1 : t_unit_rank_str(cs); free(cs);
+        if (r < -1) { vm_throw_named(vm, "RangeError", "Invalid unit"); return 0; }
+        *largest = r;
+    }
+    Value iv = get_property(vm, opts, "roundingIncrement");
+    if (iv.t != V_UNDEF) {
+        double d = value_to_number(iv);
+        if (!(d >= 1) || d > 1e9 || floor(d) != d) { vm_throw_named(vm, "RangeError", "Invalid roundingIncrement"); return 0; }
+        *inc = d;
+    }
+    Value mv = get_property(vm, opts, "roundingMode");
+    if (mv.t != V_UNDEF) {
+        char *cs = value_to_cstring(vm, mv);
+        int r = t_round_mode_id(cs); free(cs);
+        if (r < 0) { vm_throw_named(vm, "RangeError", "Invalid roundingMode"); return 0; }
+        *mode = r;
+    }
+    if (require_smallest && *smallest < 0) { vm_throw_named(vm, "RangeError", "Invalid unit"); return 0; }
+    if (*smallest >= 0 && *inc > 1) {
+        int s = *smallest;
+        if (s <= 4) { vm_throw_named(vm, "RangeError", "Invalid roundingIncrement"); return 0; } /* day/hour only 1 */
+        if (s <= 6) { if (fmod(60.0, *inc) != 0) { vm_throw_named(vm, "RangeError", "Invalid roundingIncrement"); return 0; } }
+        else { if (fmod(1000.0, *inc) != 0) { vm_throw_named(vm, "RangeError", "Invalid roundingIncrement"); return 0; } }
+    }
+    return 1;
+}
+static int t_overflow_reject(VM *vm, Value opts) {
+    if (opts.t == V_OBJ) {
+        Value ov = get_property(vm, opts, "overflow");
+        if (ov.t != V_UNDEF) {
+            char *cs = value_to_cstring(vm, ov);
+            int r = 0;
+            if (!strcmp(cs, "reject")) r = 1;
+            else if (!strcmp(cs, "constrain")) r = 0;
+            else { free(cs); vm_throw_named(vm, "RangeError", "Invalid overflow"); return 0; }
+            free(cs); return r;
+        }
+    }
+    return 0;
+}
+static int t_validate_date(VM *vm, int *py, int *pm, int *pd, int reject) {
+    int y = *py, m = *pm, d = *pd;
+    if (reject) {
+        if (m < 1 || m > 12 || d < 1 || d > t_days_in_month(y, m)) { vm_throw_named(vm, "RangeError", "Invalid date"); return 0; }
+        return 1;
+    }
+    if (m < 1) m = 1; if (m > 12) m = 12;
+    int dim = t_days_in_month(y, m); if (d < 1) d = 1; if (d > dim) d = dim;
+    *pm = m; *pd = d; return 1;
+}
+static int t_validate_time(VM *vm, double *tv, int reject) {
+    if (reject) {
+        if (tv[0] < 0 || tv[0] > 23 || tv[1] < 0 || tv[1] > 59 || tv[2] < 0 || tv[2] > 59 ||
+            tv[3] < 0 || tv[3] > 999 || tv[4] < 0 || tv[4] > 999 || tv[5] < 0 || tv[5] > 999) {
+            vm_throw_named(vm, "RangeError", "Invalid time"); return 0;
+        }
+        return 1;
+    }
+    for (int i = 0; i < 6; i++) if (!(tv[i] >= 0) || fmod(tv[i], 1.0) != 0) tv[i] = 0;
+    tv[0] = fmod(tv[0], 24.0);
+    if (tv[1] > 59) tv[1] = 59; if (tv[2] > 59) tv[2] = 59;
+    if (tv[3] > 999) tv[3] = 999; if (tv[4] > 999) tv[4] = 999; if (tv[5] > 999) tv[5] = 999;
+    return 1;
+}
+static Obj *t_parse_date_ov(VM *vm, Value v, int reject) {
+    int y = 1970, m = 1, d = 1;
+    if (v.t == V_STR) {
+        char *cs = value_to_cstring(vm, v); int n = sscanf(cs, "%d-%d-%d", &y, &m, &d); if (n < 3) { y = 1970; m = 1; d = 1; }
+        free(cs);
+    } else if (v.t == V_OBJ) {
+        y = (int)value_to_number(get_property(vm, v, "year"));
+        Value mv = get_property(vm, v, "month");
+        if (mv.t == V_UNDEF) { Value mcv = get_property(vm, v, "monthCode"); if (mcv.t == V_STR && mcv.u.s && mcv.u.s[0] == 'M') m = atoi(mcv.u.s + 1); else m = 1; }
+        else m = (int)value_to_number(mv);
+        Value dv = get_property(vm, v, "day"); d = (dv.t == V_UNDEF) ? 1 : (int)value_to_number(dv);
+    }
+    if (vm_stopped(vm)) return t_make_pdate(1970, 1, 1);
+    if (!t_validate_date(vm, &y, &m, &d, reject)) return t_make_pdate(1970, 1, 1);
+    return t_make_pdate(y, m, d);
+}
+static Obj *t_parse_pdt_ov(VM *vm, Value v, int reject) {
+    int y = 1970, m = 1, d = 1; double tv[6] = {0,0,0,0,0,0};
+    if (v.t == V_STR) {
+        char *cs = value_to_cstring(vm, v); int n = sscanf(cs, "%d-%d-%d", &y, &m, &d); if (n < 3) { y = 1970; m = 1; d = 1; }
+        t_parse_time_str(cs, tv); free(cs);
+    } else if (v.t == V_OBJ) {
+        y = (int)value_to_number(get_property(vm, v, "year"));
+        Value mv = get_property(vm, v, "month");
+        if (mv.t == V_UNDEF) { Value mcv = get_property(vm, v, "monthCode"); if (mcv.t == V_STR && mcv.u.s && mcv.u.s[0] == 'M') m = atoi(mcv.u.s + 1); else m = 1; }
+        else m = (int)value_to_number(mv);
+        Value dv = get_property(vm, v, "day"); d = (dv.t == V_UNDEF) ? 1 : (int)value_to_number(dv);
+        for (int i = 0; i < 6; i++) { Value x = get_property(vm, v, t_unit_names[4 + i]); if (x.t != V_UNDEF) tv[i] = value_to_number(x); }
+    }
+    if (vm_stopped(vm)) return t_make_pdt(1970, 1, 1, tv);
+    if (!t_validate_date(vm, &y, &m, &d, reject) || !t_validate_time(vm, tv, reject)) return t_make_pdt(1970, 1, 1, tv);
+    return t_make_pdt(y, m, d, tv);
+}
+static Obj *t_parse_time_ov(VM *vm, Value v, int reject) {
+    double tv[6] = {0,0,0,0,0,0};
+    t_obj_time(vm, v, tv);
+    if (vm_stopped(vm)) return t_make_ptime(tv);
+    if (!t_validate_time(vm, tv, reject)) return t_make_ptime(tv);
+    return t_make_ptime(tv);
+}
+static Obj *t_parse_ym_ov(VM *vm, Value v, int reject) {
+    int y = 1970, m = 1, d = 1;
+    if (v.t == V_STR) {
+        char *cs = value_to_cstring(vm, v); int n = sscanf(cs, "%d-%d", &y, &m); if (n < 2) { y = 1970; m = 1; }
+        Value dv = v_undef(); (void)dv; free(cs);
+    } else if (v.t == V_OBJ) {
+        Value yv = get_property(vm, v, "year"); y = (yv.t == V_UNDEF) ? 1970 : (int)value_to_number(yv);
+        Value mv = get_property(vm, v, "month");
+        if (mv.t == V_UNDEF) { Value mcv = get_property(vm, v, "monthCode"); if (mcv.t == V_STR && mcv.u.s && mcv.u.s[0] == 'M') m = atoi(mcv.u.s + 1); else m = 1; }
+        else m = (int)value_to_number(mv);
+    }
+    if (vm_stopped(vm)) return t_make_ym(1970, 1);
+    if (reject && (m < 1 || m > 12)) { vm_throw_named(vm, "RangeError", "Invalid month"); return t_make_ym(1970, 1); }
+    if (m < 1) m = 1; if (m > 12) m = 12;
+    (void)d;
+    return t_make_ym(y, m);
+}
+static Obj *t_parse_md_ov(VM *vm, Value v, int reject) {
+    int y = 1972, m = 1, d = 1;
+    if (v.t == V_STR) {
+        char *cs = value_to_cstring(vm, v); int dashes = 0; for (char *q = cs; *q; q++) if (*q == '-') dashes++;
+        const char *p = cs; while (*p == '-') p++;
+        if (dashes <= 2 && (cs[0] == '-' || dashes == 1)) { int mm = 1, dd = 1; if (sscanf(p, "%d-%d", &mm, &dd) == 2) { m = mm; d = dd; } }
+        else t_parse_date_str(cs, &y, &m, &d);
+        free(cs);
+    } else if (v.t == V_OBJ) {
+        Value mv = get_property(vm, v, "month");
+        if (mv.t == V_UNDEF) { Value mcv = get_property(vm, v, "monthCode"); if (mcv.t == V_STR && mcv.u.s && mcv.u.s[0] == 'M') m = atoi(mcv.u.s + 1); else m = 1; }
+        else m = (int)value_to_number(mv);
+        Value dv = get_property(vm, v, "day"); d = (dv.t == V_UNDEF) ? 1 : (int)value_to_number(dv);
+    }
+    if (vm_stopped(vm)) return t_make_md(1, 1);
+    int dd = d, mm = m;
+    if (reject) { if (m < 1 || m > 12 || d < 1 || d > t_days_in_month(1972, m)) { vm_throw_named(vm, "RangeError", "Invalid date"); return t_make_md(1, 1); } }
+    else { if (m < 1) m = 1; if (m > 12) m = 12; if (d < 1) d = 1; if (d > t_days_in_month(1972, m)) d = t_days_in_month(1972, m); }
+    (void)dd; (void)mm; (void)y;
+    return t_make_md(m, d);
+}
+static void t_time_vals_from_ns(double ns, double *tv) {
+    const double DAY = 86400000000000.0;
+    ns = fmod(ns, DAY); if (ns < 0) ns += DAY;
+    double h = floor(ns / 3600000000000.0); ns -= h * 3600000000000.0;
+    double mi = floor(ns / 60000000000.0); ns -= mi * 60000000000.0;
+    double se = floor(ns / 1000000000.0); ns -= se * 1000000000.0;
+    double ms = floor(ns / 1000000.0); ns -= ms * 1000000.0;
+    double us = floor(ns / 1000.0); ns -= us * 1000.0;
+    tv[0]=h; tv[1]=mi; tv[2]=se; tv[3]=ms; tv[4]=us; tv[5]=ns;
+}
+static double t_time_vals_ns(double *tv) {
+    return ((tv[0]*3600.0 + tv[1]*60.0 + tv[2])*1000.0 + tv[3])*1000000.0 + tv[4]*1000.0 + tv[5];
+}
+static double t_dur_total_ns(VM *vm, Value self, Value rel) {
+    double f[10]; const char *names[10]={"years","months","weeks","days","hours","minutes","seconds","milliseconds","microseconds","nanoseconds"};
+    for (int i = 0; i < 10; i++) f[i] = value_to_number(get_property(vm, self, names[i]));
+    double cal_days = 0, time_ns = 0;
+    if (f[0] != 0 || f[1] != 0 || f[2] != 0 || f[3] != 0) {
+        int ry = 1970, rm = 1, rd = 1;
+        if (rel.t == V_STR || rel.t == V_OBJ) { int ty=1970,tm=1,td=1; if (rel.t == V_STR) { char *cs=value_to_cstring(vm,rel); t_parse_date_str(cs,&ty,&tm,&td); free(cs); } else { ty=(int)value_to_number(get_property(vm,rel,"year")); Value mv=get_property(vm,rel,"month"); tm=(mv.t!=V_UNDEF)?(int)value_to_number(mv):1; Value dv=get_property(vm,rel,"day"); td=(dv.t!=V_UNDEF)?(int)value_to_number(dv):1; } ry=ty; rm=tm; rd=td; }
+        long long start = t_days_from_civil(ry, (unsigned)rm, (unsigned)rd);
+        long long totalm = (long long)ry * 12 + (rm - 1) + (long long)floor(f[0] * 12.0 + f[1]);
+        int ny = (int)floor((double)totalm / 12.0); int nm = (int)(totalm - (long long)ny * 12) + 1;
+        int nd = rd; int dim = t_days_in_month(ny, nm); if (nd > dim) nd = dim;
+        long long mid = t_days_from_civil(ny, (unsigned)nm, (unsigned)nd);
+        long long end = mid + (long long)floor(f[2] * 7.0 + f[3]);
+        cal_days = (double)(end - start);
+        time_ns = f[4]*3600000000000.0 + f[5]*60000000000.0 + f[6]*1000000000.0 + f[7]*1000000.0 + f[8]*1000.0 + f[9];
+    } else {
+        time_ns = f[4]*3600000000000.0 + f[5]*60000000000.0 + f[6]*1000000000.0 + f[7]*1000000.0 + f[8]*1000.0 + f[9];
+    }
+    return cal_days * 86400000000000.0 + time_ns;
+}
+static Value t_dur_round(VM *vm, Value self, Value optsv, int argc) {
+    int smallest = -1, largest = -1, mode = 0; double inc = 1;
+    if (argc < 1) { vm_throw_named(vm, "TypeError", "options is undefined"); return v_undef(); }
+    if (!t_parse_round_opts(vm, optsv, &smallest, &largest, &inc, &mode, 0)) return v_undef();
+    if (vm_stopped(vm)) return v_undef();
+    double f[10]; const char *names[10]={"years","months","weeks","days","hours","minutes","seconds","milliseconds","microseconds","nanoseconds"};
+    for (int i = 0; i < 10; i++) f[i] = value_to_number(get_property(vm, self, names[i]));
+    if (smallest < 0) smallest = 9;
+    if (largest < 0) {
+        largest = 9;
+        for (int i = 0; i < 10; i++) if (f[i] != 0) { largest = i; break; }
+        if (largest > smallest) largest = smallest;
+    }
+    if (largest > smallest) largest = smallest;
+    Value rel = v_undef();
+    if (optsv.t == V_OBJ) rel = get_property(vm, optsv, "relativeTo");
+    double total = t_dur_total_ns(vm, self, rel);
+    double quantum = inc * t_unit_ns[smallest];
+    double rounded = t_round_inc(total, quantum, mode);
+    double nf[10] = {0};
+    double sign = rounded < 0 ? -1 : 1; double rem = fabs(rounded);
+    for (int r = largest; r <= smallest; r++) {
+        double u = t_unit_ns[r];
+        if (r == smallest) { nf[r] = (rem / u) * (rem > 0 ? 1 : 0); if (nf[r] == 0 && rem > 0 && rem < u) nf[r] = rem / u; }
+        else { double q = floor(rem / u + 1e-12); nf[r] = q; rem -= q * u; }
+        nf[r] *= sign;
+    }
+    if (rounded == 0) for (int i = 0; i < 10; i++) nf[i] = 0;
+    return v_obj(t_make_dur(nf));
+}
+
+static double t_tz_offset_ns_of_id(const char *id) {
+    if (!id || !*id) return 0;
+    if (!strcmp(id, "UTC") || !strcmp(id, "Z")) return 0;
+    if (id[0] == '+' || id[0] == '-') {
+        int sg = id[0] == '-' ? -1 : 1; int h = 0, m = 0, se = 0;
+        if (sscanf(id + 1, "%d:%d:%d", &h, &m, &se) >= 2 || sscanf(id + 1, "%2d%2d%2d", &h, &m, &se) >= 2)
+            return sg * ((double)h * 3600000000000.0 + (double)m * 60000000000.0 + (double)se * 1000000000.0);
+    }
+    return 0;
+}
+static void t_tz_offset_fmt(double ns, char *buf, size_t cap) {
+    int sg = ns < 0 ? -1 : 1; double a = fabs(ns);
+    int h = (int)floor(a / 3600000000000.0); a -= h * 3600000000000.0;
+    int m = (int)floor(a / 60000000000.0); a -= m * 60000000000.0;
+    int s = (int)floor(a / 1000000000.0);
+    if (s) snprintf(buf, cap, "%c%02d:%02d:%02d", sg < 0 ? '-' : '+', h, m, s);
+    else snprintf(buf, cap, "%c%02d:%02d", sg < 0 ? '-' : '+', h, m);
+}
+static Obj *t_make_tz(VM *vm, const char *id) {
+    Obj *o = obj_new(OBJ_OBJECT); t_set_proto(o, "TimeZone"); obj_set(o, "__t", v_str("tz"));
+    obj_set(o, "id", v_str(id && *id ? id : "UTC"));
+    obj_set(o, "offsetNanoseconds", v_num(t_tz_offset_ns_of_id(id)));
+    char buf[32]; t_tz_offset_fmt(t_tz_offset_ns_of_id(id), buf, sizeof(buf)); obj_set(o, "offset", v_str(buf));
+    return o;
+}
+static Obj *t_make_cal(VM *vm, const char *id) {
+    Obj *o = obj_new(OBJ_OBJECT); t_set_proto(o, "Calendar"); obj_set(o, "__t", v_str("cal"));
+    obj_set(o, "id", v_str((id && *id) ? id : "iso8601"));
+    return o;
+}
+static Obj *t_make_zdt_off(VM *vm, double ms, const char *tz, double offns) {
+    Obj *o = obj_new(OBJ_OBJECT); t_set_proto(o, "ZonedDateTime"); obj_set(o, "__t", v_str("zdt"));
+    char obuf[32]; t_tz_offset_fmt(offns, obuf, sizeof(obuf));
+    double locms = ms + offns / 1000000.0;
+    obj_set(o, "epochMilliseconds", v_num(ms)); obj_set(o, "epochMicroseconds", v_num(ms * 1000.0)); obj_set(o, "epochSeconds", v_num(ms / 1000.0)); obj_set(o, "epochNanoseconds", v_num(ms * 1000000.0));
+    obj_set(o, "timeZoneId", v_str(tz && *tz ? tz : "UTC")); obj_set(o, "calendarId", v_str("iso8601"));
+    obj_set(o, "offset", v_str(obuf)); obj_set(o, "offsetNanoseconds", v_num(offns));
+    long long days = (long long)floor(locms / 86400000.0); double rem = locms - (double)days * 86400000.0; if (rem < 0) { rem += 86400000.0; days--; }
+    int y, m, d; t_civil_from_days(days, &y, &m, &d); double tv[6]; t_time_from_ms(rem, tv);
+    obj_set(o, "year", v_num(y)); obj_set(o, "month", v_num(m)); obj_set(o, "day", v_num(d)); obj_set(o, "hour", v_num(tv[0])); obj_set(o, "minute", v_num(tv[1])); obj_set(o, "second", v_num(tv[2])); obj_set(o, "millisecond", v_num(tv[3])); obj_set(o, "microsecond", v_num(0)); obj_set(o, "nanosecond", v_num(0)); t_fill_date_fields(o, y, m, d);
+    return o;
+}
+
+static double t_pdt_ms(int y, int m, int d, double *tv);
+static Obj *t_parse_zdt(VM *vm, Value v) {
+    if (v.t == V_STR) {
+        char *cs = value_to_cstring(vm, v);
+        char tz[64] = "UTC"; char *br = strchr(cs, '[');
+        if (br) { char *e = strchr(br, ']'); if (e) { size_t n = (size_t)(e - br - 1); if (n >= sizeof(tz)) n = sizeof(tz) - 1; memcpy(tz, br + 1, n); tz[n] = 0; } *br = 0; }
+        double offns = t_tz_offset_ns_of_id(tz);
+        char *p = cs; if (p[0] == '+' || p[0] == '-') p++;
+        char *op = NULL; for (char *q = p; *q; q++) { if ((*q == '+' || *q == '-') && q - cs > 8) { op = q; break; } }
+        int hasz = 0; size_t len = strlen(cs);
+        if (!op && len > 0 && (cs[len-1] == 'Z' || cs[len-1] == 'z')) { hasz = 1; cs[len-1] = 0; }
+        if (op) { offns = t_tz_offset_ns_of_id(op); *op = 0; }
+        (void)hasz;
+        int y = 1970, m = 1, d = 1; double tv[6] = {0,0,0,0,0,0};
+        t_parse_date_str(cs, &y, &m, &d); t_parse_time_str(cs, tv);
+        double ms = t_pdt_ms(y, m, d, tv) - offns / 1000000.0;
+        Obj *r = t_make_zdt_off(vm, ms, tz, offns);
+        free(cs); return r;
+    }
+    if (v.t == V_OBJ) {
+        int y = (int)value_to_number(get_property(vm, v, "year")), m = (int)value_to_number(get_property(vm, v, "month")), d = (int)value_to_number(get_property(vm, v, "day"));
+        double tv[6] = {0,0,0,0,0,0}; const char *tn[6] = {"hour","minute","second","millisecond","microsecond","nanosecond"};
+        for (int i = 0; i < 6; i++) { Value x = get_property(vm, v, tn[i]); if (x.t != V_UNDEF) tv[i] = value_to_number(x); }
+        char *tz = NULL; Value tzv = get_property(vm, v, "timeZone"); if (tzv.t == V_UNDEF) tzv = get_property(vm, v, "timeZoneId");
+        if (tzv.t == V_STR) tz = value_to_cstring(vm, tzv); else if (tzv.t == V_OBJ) { Value idv = get_property(vm, tzv, "id"); if (idv.t == V_STR) tz = value_to_cstring(vm, idv); }
+        if (!tz) tz = xstrdup("UTC");
+        double offns = t_tz_offset_ns_of_id(tz);
+        Value ov = get_property(vm, v, "offset"); if (ov.t == V_STR) { char *os = value_to_cstring(vm, ov); offns = t_tz_offset_ns_of_id(os); free(os); }
+        if (vm_stopped(vm)) { free(tz); return t_make_zdt_off(vm, 0, "UTC", 0); }
+        Obj *r = t_make_zdt_off(vm, t_pdt_ms(y, m, d, tv) - offns / 1000000.0, tz, offns); free(tz); return r;
+    }
+    return t_make_zdt_off(vm, 0, "UTC", 0);
+}
+
 static int t_ym_months(Obj *o) { return (int)t_prop_num(o, "year") * 12 + ((int)t_prop_num(o, "month") - 1); }
 static double t_pdt_ms(int y, int m, int d, double *tv) { return (double)t_days_from_civil(y, (unsigned)m, (unsigned)d) * 86400000.0 + t_time_ms(tv); }
 static void t_add_pdate_fields(Obj *o, double years, double months, double days) {
@@ -8785,7 +9147,7 @@ static Obj *t_add_obj(VM *vm, Value self, Value dur, int sign, int kind) {
         int y = (int)value_to_number(get_property(vm, sv, "year")), m = (int)value_to_number(get_property(vm, sv, "month")), d = (int)value_to_number(get_property(vm, sv, "day"));
         double tv[6] = { value_to_number(get_property(vm,sv,"hour")), value_to_number(get_property(vm,sv,"minute")), value_to_number(get_property(vm,sv,"second")), value_to_number(get_property(vm,sv,"millisecond")), 0, 0 };
         if (kind == 2) { for (int i=0;i<6;i++) tv[i]=0; }
-        if (kind == 5) { double ms = value_to_number(get_property(vm, sv, "epochMilliseconds")) + t_dur_ms(vm, dur) * sign; char *tz = value_to_cstring(vm, get_property(vm, sv, "timeZoneId")); Obj *r = t_make_zdt(vm, ms, tz); free(tz); return r; }
+        if (kind == 5) { double ms = value_to_number(get_property(vm, sv, "epochMilliseconds")) + t_dur_ms(vm, dur) * sign; char *tz = value_to_cstring(vm, get_property(vm, sv, "timeZoneId")); double off = value_to_number(get_property(vm, sv, "offsetNanoseconds")); Obj *r = t_make_zdt_off(vm, ms, tz, off); free(tz); return r; }
         Obj *pd = t_make_pdate(y, m, d); t_add_pdate_fields(pd, f[0], f[1], f[2]*7.0 + f[3]);
         y = (int)value_to_number(get_property(vm, v_obj(pd), "year")); m = (int)value_to_number(get_property(vm, v_obj(pd), "month")); d = (int)value_to_number(get_property(vm, v_obj(pd), "day"));
         if (kind == 2) return t_make_pdate(y, m, d);
@@ -8807,7 +9169,7 @@ static Value t_coerce_t(VM *vm, Value v, int kind) {
     if (kind == 2) return v_obj(t_parse_date(vm, v));
     if (kind == 3) return v_obj(t_parse_time(vm, v));
     if (kind == 4) return v_obj(t_parse_pdt(vm, v));
-    if (kind == 5) { char *cs = value_to_cstring(vm, v); char *br = strchr(cs, '['); char tz[64] = "UTC"; if (br) { char *e = strchr(br, ']'); if (e) { size_t n = (size_t)(e - br - 1); if (n >= sizeof(tz)) n = sizeof(tz)-1; memcpy(tz, br + 1, n); tz[n] = 0; *br = 0; } } double ms = 0; parse_iso_date(cs, &ms); free(cs); return v_obj(t_make_zdt(vm, ms, tz)); }
+    if (kind == 5) return v_obj(t_parse_zdt(vm, v));
     return v;
 }
 static Value t_diff_obj(VM *vm, Value a, Value b, int kind, int negate) {
@@ -8825,6 +9187,51 @@ static Value t_diff_obj(VM *vm, Value a, Value b, int kind, int negate) {
     else { double days = floor(ad / 86400000.0); if (neg) days = -days; double rem = ad - fabs(days)*86400000.0; f[3] = days; f[4] = floor(rem/3600000.0); rem -= f[4]*3600000.0; f[5] = floor(rem/60000.0); rem -= f[5]*60000.0; f[6] = floor(rem/1000.0); rem -= f[6]*1000.0; f[7] = floor(rem); if (neg) { f[4] = -f[4]; f[5] = -f[5]; f[6] = -f[6]; f[7] = -f[7]; } }
     return v_obj(t_make_dur(f));
 }
+static Value t_diff_pdate_units(VM *vm, Value a, Value b, int negate, int largest) {
+    a = t_coerce_t(vm, a, 2); b = t_coerce_t(vm, b, 2);
+    if (vm_stopped(vm)) return v_undef();
+    int ya = (int)value_to_number(get_property(vm, a, "year")), ma = (int)value_to_number(get_property(vm, a, "month")), da = (int)value_to_number(get_property(vm, a, "day"));
+    int yb = (int)value_to_number(get_property(vm, b, "year")), mb = (int)value_to_number(get_property(vm, b, "month")), db = (int)value_to_number(get_property(vm, b, "day"));
+    long long ja = t_days_from_civil(ya, (unsigned)ma, (unsigned)da), jb = t_days_from_civil(yb, (unsigned)mb, (unsigned)db);
+    long long diff = jb - ja;
+    if (!negate) diff = -diff;
+    int sign = diff < 0 ? -1 : 1;
+    if (diff < 0) { int ty=ya; ya=yb; yb=ty; ty=ma; ma=mb; mb=ty; ty=da; da=db; db=ty; }
+    if (t_days_from_civil(ya,(unsigned)ma,(unsigned)da) > t_days_from_civil(yb,(unsigned)mb,(unsigned)db)) { /* after swap ensure start <= end */ }
+    double f[10] = {0};
+    if (largest <= 1) {
+        long long start = t_days_from_civil(ya,(unsigned)ma,(unsigned)da), end = t_days_from_civil(yb,(unsigned)mb,(unsigned)db);
+        if (start > end) { int ty=ya; ya=yb; yb=ty; ty=ma; ma=mb; mb=ty; ty=da; da=db; db=ty; start = t_days_from_civil(ya,(unsigned)ma,(unsigned)da); end = t_days_from_civil(yb,(unsigned)mb,(unsigned)db); }
+        long long totalm = (long long)(yb - ya) * 12 + (mb - ma);
+        if (t_days_from_civil(yb,(unsigned)mb,(unsigned)db) < start) totalm--;
+        /* adjust so add(start,totalm) <= end */
+        for (int guard = 0; guard < 4; guard++) {
+            long long tm = totalm;
+            int ny = (int)floor((double)((long long)ya * 12 + (ma - 1) + tm) / 12.0);
+            int nm = (int)(((long long)ya * 12 + (ma - 1) + tm) - (long long)ny * 12) + 1;
+            int nd = da; int dim = t_days_in_month(ny, nm); if (nd > dim) nd = dim;
+            long long mid = t_days_from_civil(ny, (unsigned)nm, (unsigned)nd);
+            if (mid > end) { totalm--; continue; }
+            if (mid + 1 <= end) { /* see if adding one more month still <= end */
+                int ny2 = (int)floor((double)((long long)ya * 12 + (ma - 1) + totalm + 1) / 12.0);
+                int nm2 = (int)(((long long)ya * 12 + (ma - 1) + totalm + 1) - (long long)ny2 * 12) + 1;
+                int nd2 = da; int dim2 = t_days_in_month(ny2, nm2); if (nd2 > dim2) nd2 = dim2;
+                long long mid2 = t_days_from_civil(ny2, (unsigned)nm2, (unsigned)nd2);
+                if (mid2 <= end) { totalm++; continue; }
+            }
+            f[3] = (double)(end - mid);
+            break;
+        }
+        if (largest == 0) { f[0] = floor(totalm / 12.0); f[1] = totalm - (long long)f[0] * 12; }
+        else { f[1] = (double)totalm; }
+    } else if (largest == 2) {
+        long long d = llabs(diff); f[2] = floor(d / 7.0); f[3] = (double)(d % 7);
+    } else {
+        f[3] = (double)llabs(diff);
+    }
+    if (sign < 0) for (int i = 0; i < 10; i++) f[i] = -f[i];
+    return v_obj(t_make_dur(f));
+}
 static Value t_obj_str(VM *vm, Value self, int kind) {
     if (self.t != V_OBJ) return v_str("");
     char buf[128];
@@ -8832,7 +9239,7 @@ static Value t_obj_str(VM *vm, Value self, int kind) {
     if (kind == 2) { snprintf(buf,sizeof(buf),"%04d-%02d-%02d",(int)value_to_number(get_property(vm,self,"year")),(int)value_to_number(get_property(vm,self,"month")),(int)value_to_number(get_property(vm,self,"day"))); return v_str(buf); }
     if (kind == 3) { int h=(int)value_to_number(get_property(vm,self,"hour")),m=(int)value_to_number(get_property(vm,self,"minute")),s=(int)value_to_number(get_property(vm,self,"second")); int ms=(int)value_to_number(get_property(vm,self,"millisecond")); if (ms) snprintf(buf,sizeof(buf),"%02d:%02d:%02d.%03d",h,m,s,ms); else snprintf(buf,sizeof(buf),"%02d:%02d:%02d",h,m,s); return v_str(buf); }
     if (kind == 4) { int y=(int)value_to_number(get_property(vm,self,"year")),m=(int)value_to_number(get_property(vm,self,"month")),d=(int)value_to_number(get_property(vm,self,"day")),h=(int)value_to_number(get_property(vm,self,"hour")),mi=(int)value_to_number(get_property(vm,self,"minute")),s=(int)value_to_number(get_property(vm,self,"second")),ms=(int)value_to_number(get_property(vm,self,"millisecond")); if (ms) snprintf(buf,sizeof(buf),"%04d-%02d-%02dT%02d:%02d:%02d.%03d",y,m,d,h,mi,s,ms); else snprintf(buf,sizeof(buf),"%04d-%02d-%02dT%02d:%02d:%02d",y,m,d,h,mi,s); return v_str(buf); }
-    if (kind == 5) { Value iv = t_obj_str(vm, v_obj(t_make_instant(vm, value_to_number(get_property(vm,self,"epochMilliseconds")))), 1); char *is = value_to_cstring(vm, iv); char *tz = value_to_cstring(vm, get_property(vm,self,"timeZoneId")); if (!strcmp(tz,"UTC")) snprintf(buf,sizeof(buf),"%s[UTC]",is); else snprintf(buf,sizeof(buf),"%s[%s]",is,tz); free(is); free(tz); return v_str(buf); }
+    if (kind == 5) { int y=(int)value_to_number(get_property(vm,self,"year")),mo=(int)value_to_number(get_property(vm,self,"month")),d=(int)value_to_number(get_property(vm,self,"day")),h=(int)value_to_number(get_property(vm,self,"hour")),mi=(int)value_to_number(get_property(vm,self,"minute")),se=(int)value_to_number(get_property(vm,self,"second")),msv=(int)value_to_number(get_property(vm,self,"millisecond")); char *tz = value_to_cstring(vm, get_property(vm,self,"timeZoneId")); char *off = value_to_cstring(vm, get_property(vm,self,"offset")); if (msv) snprintf(buf,sizeof(buf),"%04d-%02d-%02dT%02d:%02d:%02d.%03d%s[%s]",y,mo,d,h,mi,se,msv,off,tz); else snprintf(buf,sizeof(buf),"%04d-%02d-%02dT%02d:%02d:%02d%s[%s]",y,mo,d,h,mi,se,off,tz); free(tz); free(off); return v_str(buf); }
     if (kind == 6) { double f[10]; const char *names[10]={"years","months","weeks","days","hours","minutes","seconds","milliseconds","microseconds","nanoseconds"}; for(int i=0;i<10;i++) f[i]=value_to_number(get_property(vm,self,names[i])); int neg=0; for(int i=0;i<10;i++) if(f[i]<0){neg=1;break;} Buf b; buf_init(&b); if(neg) buf_putc(&b,'-'); buf_putc(&b,'P'); if(f[0]){char t[32];snprintf(t,sizeof(t),"%gY",fabs(f[0]));buf_append(&b,t);} if(f[1]){char t[32];snprintf(t,sizeof(t),"%gM",fabs(f[1]));buf_append(&b,t);} if(f[2]){char t[32];snprintf(t,sizeof(t),"%gW",fabs(f[2]));buf_append(&b,t);} if(f[3]){char t[32];snprintf(t,sizeof(t),"%gD",fabs(f[3]));buf_append(&b,t);} if(f[4]||f[5]||f[6]||f[7]||f[8]||f[9]){ buf_putc(&b,'T'); if(f[4]){char t[32];snprintf(t,sizeof(t),"%gH",fabs(f[4]));buf_append(&b,t);} if(f[5]){char t[32];snprintf(t,sizeof(t),"%gM",fabs(f[5]));buf_append(&b,t);} double secs=fabs(f[6])+fabs(f[7])/1000.0+fabs(f[8])/1e6+fabs(f[9])/1e9; if(secs!=0){char t[48];snprintf(t,sizeof(t),"%gS",secs);buf_append(&b,t);} } if(f[0]==0&&f[1]==0&&f[2]==0&&f[3]==0&&f[4]==0&&f[5]==0&&f[6]==0&&f[7]==0&&f[8]==0&&f[9]==0){ buf_init(&b); buf_append(&b, "PT0S"); return v_str_take(buf_take(&b)); } return v_str_take(buf_take(&b)); }
     return v_str("");
 }
