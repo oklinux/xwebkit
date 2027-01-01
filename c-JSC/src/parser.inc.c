@@ -23,6 +23,7 @@ typedef struct {
     int allow_top_await;
     int no_lex_decl;
     int func_depth;
+    int is_module;
     int static_block_depth;
     int static_block_base;
     int super_prop_ok;
@@ -878,7 +879,7 @@ typedef enum {
     N_RETURN, N_BREAK, N_CONTINUE, N_EMPTY, N_PROGRAM,
     N_DOWHILE, N_SWITCH, N_CASE, N_FORIN, N_FOROF, N_THROW, N_TRY, N_CLASS, N_WITH,
     N_TEMPLATE, N_TAGGED_TEMPLATE, N_PAT_ID, N_PAT_ARR, N_PAT_OBJ, N_REGEX, N_SPREAD, N_LABEL, N_YIELD,
-    N_NEW_TARGET
+    N_NEW_TARGET, N_IMPORT_DECL, N_EXPORT_DECL, N_IMPORT_META, N_DYNAMIC_IMPORT
 } NodeKind;
 
 typedef enum {
@@ -938,6 +939,8 @@ static char *src_slice(Parser *p, size_t start, size_t end) {
 
 /* ============================ Parser ============================ */
 
+static Node *mod_parse_import_decl(Parser *p);
+static Node *mod_parse_export_decl(Parser *p);
 static Node *parse_statement(Parser *p);
 static Node *parse_substatement(Parser *p);
 static Node *parse_binary(Parser *p, int min_prec);
@@ -1849,6 +1852,25 @@ static Node *parse_primary(Parser *p) {
         lex_next(p);
         return n;
     }
+    if (is_word(p, "import")) {
+        lex_next(p);
+        if (is_punct(p, ".")) {
+            lex_next(p);
+            if (!p->is_module) parse_error(p, "Cannot use 'import.meta' outside a module");
+            if (!is_word(p, "meta")) parse_error(p, "expected 'meta' after import. at byte %zu", p->cur.pos);
+            else lex_next(p);
+            return node_new(N_IMPORT_META);
+        }
+        if (is_punct(p, "(")) {
+            lex_next(p);
+            Node *n = node_new(N_DYNAMIC_IMPORT);
+            n->a = parse_assignment(p);
+            expect_punct(p, ")");
+            return n;
+        }
+        parse_error(p, "Unexpected token after import at byte %zu", p->cur.pos);
+        return node_new(N_UNDEF);
+    }
     if (is_word(p, "true") || is_word(p, "false")) {
         Node *n = node_new(N_BOOL);
         n->num = is_word(p, "true");
@@ -2420,6 +2442,153 @@ static Node *parse_unary(Parser *p) {
 
 static Node *parse_statement(Parser *p);
 
+
+static char *mod_parse_specifier(Parser *p) {
+    if (p->cur.type != TK_STR) {
+        parse_error(p, "expected module specifier string at byte %zu", p->cur.pos);
+        return NULL;
+    }
+    char *sp = p->cur.str ? xstrdup(p->cur.str) : xstrdup("");
+    lex_next(p);
+    return sp;
+}
+static int mod_is_binding_ident(Parser *p) {
+    return p->cur.type == TK_IDENT && !token_reserved_word(p);
+}
+static Node *mod_parse_import_decl(Parser *p) {
+    Node *n = node_new(N_IMPORT_DECL);
+    lex_next(p); /* import */
+    if (p->cur.type == TK_STR) {
+        n->str = mod_parse_specifier(p);
+        if (!match_punct(p, ";") && !p->failed && !asi_terminator_ok(p))
+            parse_error(p, "missing semicolon after import at byte %zu", p->cur.pos);
+        return n;
+    }
+    int need_from = 0;
+    if (mod_is_binding_ident(p)) {
+        Node *e = node_new(N_PROP);
+        e->label = xstrdup(p->cur.str);
+        e->flags = 1; /* default */
+        list_push(&n->list, e);
+        lex_next(p);
+        need_from = 1;
+        if (match_punct(p, ",")) { if (!is_punct(p, "{") && !is_punct(p, "*")) parse_error(p, "expected import clause after comma at byte %zu", p->cur.pos); }
+    }
+    if (is_punct(p, "*")) {
+        lex_next(p);
+        if (!is_word(p, "as")) parse_error(p, "expected 'as' after import * at byte %zu", p->cur.pos);
+        else lex_next(p);
+        if (!mod_is_binding_ident(p)) parse_error(p, "expected binding identifier at byte %zu", p->cur.pos);
+        Node *e = node_new(N_PROP);
+        e->label = xstrdup(p->cur.str ? p->cur.str : "");
+        e->flags = 2; /* namespace */
+        list_push(&n->list, e);
+        if (mod_is_binding_ident(p)) lex_next(p);
+        need_from = 1;
+    } else if (is_punct(p, "{")) {
+        lex_next(p);
+        while (!p->failed && !is_punct(p, "}")) {
+            char *imp = NULL;
+            if (p->cur.type == TK_STR) { imp = xstrdup(p->cur.str); lex_next(p); }
+            else if (p->cur.type == TK_IDENT && !p->cur.escaped) { imp = xstrdup(p->cur.str); lex_next(p); }
+            else { parse_error(p, "expected import name at byte %zu", p->cur.pos); break; }
+            char *loc = NULL;
+            if (is_word(p, "as")) {
+                lex_next(p);
+                if (!mod_is_binding_ident(p)) { parse_error(p, "expected local binding after 'as' at byte %zu", p->cur.pos); break; }
+                loc = xstrdup(p->cur.str); lex_next(p);
+            } else loc = xstrdup(imp);
+            if (!mod_is_binding_ident(p) && p->cur.type == TK_IDENT && !strcmp(imp, loc)) { /* already consumed identifier above */ }
+            Node *e = node_new(N_PROP);
+            e->str = imp; e->label = loc; e->flags = 0;
+            list_push(&n->list, e);
+            if (!match_punct(p, ",")) break;
+        }
+        expect_punct(p, "}");
+        need_from = 1;
+    }
+    if (need_from) {
+        if (!is_word(p, "from")) parse_error(p, "expected 'from' in import declaration at byte %zu", p->cur.pos);
+        else lex_next(p);
+        n->str = mod_parse_specifier(p);
+    }
+    if (!match_punct(p, ";") && !p->failed && !asi_terminator_ok(p))
+        parse_error(p, "missing semicolon after import at byte %zu", p->cur.pos);
+    return n;
+}
+static Node *mod_parse_export_decl(Parser *p) {
+    Node *n = node_new(N_EXPORT_DECL);
+    lex_next(p); /* export */
+    if (match_word(p, "default")) {
+        n->flags = 2;
+        size_t start = p->cur.pos;
+        if (is_word(p, "function")) { lex_next(p); n->a = parse_function(p, 0, 0, start); }
+        else if (is_word(p, "class")) { lex_next(p); n->a = parse_class(p, 0, start); }
+        else {
+            n->a = parse_assignment(p);
+            if (!match_punct(p, ";") && !p->failed && !asi_terminator_ok(p))
+                parse_error(p, "missing semicolon after export default at byte %zu", p->cur.pos);
+        }
+        return n;
+    }
+    if (is_punct(p, "*")) {
+        lex_next(p);
+        n->flags = 4 | 1;
+        if (is_word(p, "as")) {
+            lex_next(p);
+            n->flags |= 8;
+            if (p->cur.type == TK_IDENT && !p->cur.escaped) { n->label = xstrdup(p->cur.str); lex_next(p); }
+            else parse_error(p, "expected namespace name after export * as at byte %zu", p->cur.pos);
+        }
+        if (!is_word(p, "from")) parse_error(p, "expected 'from' after export * at byte %zu", p->cur.pos);
+        else lex_next(p);
+        n->str = mod_parse_specifier(p);
+        if (!match_punct(p, ";") && !p->failed && !asi_terminator_ok(p))
+            parse_error(p, "missing semicolon after export at byte %zu", p->cur.pos);
+        return n;
+    }
+    if (is_punct(p, "{")) {
+        lex_next(p);
+        while (!p->failed && !is_punct(p, "}")) {
+            char *loc = NULL, *exp = NULL;
+            if (p->cur.type == TK_STR) { loc = xstrdup(p->cur.str); lex_next(p); }
+            else if (p->cur.type == TK_IDENT) { loc = xstrdup(p->cur.str); lex_next(p); }
+            else { parse_error(p, "expected export name at byte %zu", p->cur.pos); break; }
+            if (is_word(p, "as")) {
+                lex_next(p);
+                if (p->cur.type == TK_STR) { exp = xstrdup(p->cur.str); lex_next(p); }
+                else if (p->cur.type == TK_IDENT) { exp = xstrdup(p->cur.str); lex_next(p); }
+                else { parse_error(p, "expected exported name at byte %zu", p->cur.pos); break; }
+            } else exp = xstrdup(loc);
+            Node *e = node_new(N_PROP);
+            e->str = loc; e->label = exp;
+            list_push(&n->list, e);
+            if (!match_punct(p, ",")) break;
+        }
+        expect_punct(p, "}");
+        if (is_word(p, "from")) {
+            lex_next(p);
+            n->flags |= 1;
+            n->str = mod_parse_specifier(p);
+        }
+        if (!match_punct(p, ";") && !p->failed && !asi_terminator_ok(p))
+            parse_error(p, "missing semicolon after export at byte %zu", p->cur.pos);
+        return n;
+    }
+    int kind = -1;
+    if (match_word(p, "var")) kind = 0;
+    else if (let_starts_decl(p)) { lex_next(p); kind = 1; }
+    else if (match_word(p, "const")) kind = 2;
+    if (kind >= 0) {
+        n->a = parse_var_decl(p, 1, kind);
+        return n;
+    }
+    if (is_word(p, "function")) { size_t st = p->cur.pos; lex_next(p); n->a = parse_function(p, 1, 0, st); return n; }
+    if (is_word(p, "class")) { size_t st = p->cur.pos; lex_next(p); n->a = parse_class(p, 1, st); return n; }
+    parse_error(p, "unexpected token after export at byte %zu", p->cur.pos);
+    return n;
+}
+
 static Node *parse_statement(Parser *p) {
     if (p->failed) return node_new(N_EMPTY);
     if (match_punct(p, ";")) return node_new(N_EMPTY);
@@ -2448,6 +2617,21 @@ static Node *parse_statement(Parser *p) {
             Node *ln = node_new(N_LABEL); ln->str = lab; ln->a = body; return ln;
         }
         *p = saved;
+    }
+    if (is_word(p, "import")) {
+        Parser nx = *p; lex_next(&nx);
+        if (!is_punct(&nx, "(") && !is_punct(&nx, ".")) {
+            if (!p->is_module) parse_error(p, "Cannot use import statement outside a module");
+            else if (p->func_depth > 0) parse_error(p, "'import' may only appear at top level of a module");
+            else return mod_parse_import_decl(p);
+            return node_new(N_EMPTY);
+        }
+    }
+    if (is_word(p, "export")) {
+        if (!p->is_module) parse_error(p, "Unexpected token 'export'");
+        else if (p->func_depth > 0) parse_error(p, "'export' may only appear at top level of a module");
+        else return mod_parse_export_decl(p);
+        return node_new(N_EMPTY);
     }
 
     if (is_word(p, "async")) {
@@ -3510,6 +3694,7 @@ static Node *parse_program(Parser *p) {
         if (st) list_push(&prog->list, st);
     }
     mark_strict_directive(&prog->list, prog);
+    if (p->is_module) prog->flags |= 32;
     if (!p->failed) validate_strict_ast(prog, (prog->flags & 32) != 0, 0, 0, p);
     if (!p->failed) validate_cover_init_ast(prog, 0, p);
     if (!p->failed) validate_binding_scopes_ast(prog, p, (prog->flags & 32) != 0);

@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * xcjs - experimental JavaScript engine written in C99.
+ * c-JSC - JavaScriptCore-compatible engine written in C99.
  *
  * Modular single-translation-unit build:
  *   util / parser / runtime_core / gc / runtime_helpers / dom /
@@ -47,28 +47,53 @@
 #include "src/native_dispatch.inc.c"
 #include "src/interpreter.inc.c"
 #include "src/builtins.inc.c"
+#include "src/modules.inc.c"
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <script.js>\n", argv[0]);
+        fprintf(stderr, "usage: %s [--module] <script.js|script.mjs>\n", argv[0]);
         return 2;
     }
-    char *src = read_file(argv[1]);
+    const char *file = argv[1];
+    int force_module = 0;
+    if (!strcmp(argv[1], "--module")) {
+        if (argc < 3) { fprintf(stderr, "usage: %s --module <script.mjs>\n", argv[0]); return 2; }
+        force_module = 1;
+        file = argv[2];
+    }
+    size_t flen = strlen(file);
+    int is_module = force_module || (flen >= 4 && !strcmp(file + flen - 4, ".mjs"));
+    char *src = read_file(file);
     if (!src) {
-        fprintf(stderr, "xcjs: cannot read %s: %s\n", argv[1], strerror(errno));
+        fprintf(stderr, "c-JSC: cannot read %s: %s\n", file, strerror(errno));
         return 2;
     }
-    Parser p;
-    memset(&p, 0, sizeof(p));
-    p.src = src;
-    Node *program = parse_program(&p);
-    if (p.failed) {
-        fprintf(stderr, "SyntaxError: %s\n", p.err);
-        return 1;
+    Node *program = NULL;
+    if (!is_module) {
+        Parser p;
+        memset(&p, 0, sizeof(p));
+        p.src = src;
+        program = parse_program(&p);
+        if (p.failed) {
+            fprintf(stderr, "SyntaxError: %s\n", p.err);
+            return 1;
+        }
     }
     char gc_stack_marker;
     gc_set_stack_base(&gc_stack_marker);
     VM *vm = vm_new();
-    eval_stmt(vm, vm->global, program);
+    {
+        char epath[PATH_MAX];
+        if (realpath(file, epath)) vm->entry_dir = mod_path_dirname(epath);
+        else vm->entry_dir = xstrdup(".");
+    }
+    if (is_module) {
+        char abs[PATH_MAX];
+        if (!realpath(file, abs)) {
+            fprintf(stderr, "c-JSC: cannot resolve module %s: %s\n", file, strerror(errno));
+            return 2;
+        }
+        module_load_spec(vm, abs, NULL);
+    } else eval_stmt(vm, vm->global, program);
     if (vm->gc_requested && !vm->throwing) gc_collect(vm);
     if (!vm->failed) promise_drain(vm);
     if (vm->gc_requested && !vm->throwing) gc_collect(vm);

@@ -822,6 +822,12 @@ static int copy_key_excluded(Obj *excluded, const char *key) {
     }
     return 0;
 }
+static int mod_own_key_value_cmp(const void *pa, const void *pb) {
+    const Value *a = (const Value *)pa, *b = (const Value *)pb;
+    const char *sa = (a->t == V_STR && a->u.s) ? a->u.s : "";
+    const char *sb = (b->t == V_STR && b->u.s) ? b->u.s : "";
+    return strcmp(sa, sb);
+}
 static int copy_own_keys_collect(VM *vm, Obj *o, Obj *out) {
     if (!o || vm_stopped(vm)) return 0;
     if (o->type == OBJ_PROXY) {
@@ -878,6 +884,8 @@ static int copy_own_keys_collect(VM *vm, Obj *o, Obj *out) {
         }
         array_push_raw(out, copy_key_value_for_name(vm, pr->key));
     }
+    if (o->is_module_namespace && out->len > 1)
+        qsort(out->items, (size_t)out->len, sizeof(Value), mod_own_key_value_cmp);
     return 1;
 }
 static int copy_own_descriptor(VM *vm, Value src, Value keyv, const char *key, int *exists, int *enumerable) {
@@ -4011,6 +4019,8 @@ static Value gen_delegate(VM *vm, Value iterable) {
     return v_undef();
 }
 
+static Value module_import_meta(VM *vm, Env *env);
+static Value module_dynamic_import_from(VM *vm, Env *env, Value spec);
 static Value eval(VM *vm, Env *env, Node *n) {
     if (!n || vm_stopped(vm)) return v_undef();
     switch (n->kind) {
@@ -4052,6 +4062,12 @@ static Value eval(VM *vm, Env *env, Node *n) {
         }
         if (vm->cur_gen) return gen_yield(vm, yv);
         return yv;
+    }
+    case N_IMPORT_META: return module_import_meta(vm, env);
+    case N_DYNAMIC_IMPORT: {
+        Value sv = eval(vm, env, n->a);
+        if (vm_stopped(vm)) return v_undef();
+        return module_dynamic_import_from(vm, env, sv);
     }
     case N_THIS: {
         return env_get_this_checked(vm, env);

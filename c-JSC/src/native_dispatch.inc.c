@@ -10002,8 +10002,22 @@ static int atom_waiters_notify(VM *vm, Obj *a, int idx, int argc, Value *argv) {
     }
     return woken;
 }
+static int mod_ns_key_cmp(const void *pa, const void *pb) {
+    const Value *a = (const Value *)pa, *b = (const Value *)pb;
+    const char *sa = (a->t == V_STR && a->u.s) ? a->u.s : "";
+    const char *sb = (b->t == V_STR && b->u.s) ? b->u.s : "";
+    return strcmp(sa, sb);
+}
 static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id) {
     switch (id) {
+    case B_MODULE_GET: {
+        Obj *fn = vm->active_native;
+        if (fn && fn->helper_items.t == V_OBJ && fn->helper_items.u.o)
+            return get_property(vm, fn->helper_items, fn->name ? fn->name : "");
+        if (fn && fn->closure)
+            return env_get_checked(fn->closure, fn->name ? fn->name : "", 0);
+        return v_undef();
+    }
     case B_GC_COLLECT: if (vm) vm->gc_requested = 1; return v_undef();
     case B_GC_STATS: {
         Obj *o = obj_new(OBJ_OBJECT);
@@ -21568,6 +21582,8 @@ double w = 0, h = 0; if (argc > 0 && argv[0].t == V_OBJ) { Value wv = get_proper
                 }
                 array_push_raw(a, v_str(p->key));
             }
+            if (o->is_module_namespace && a->len > 1)
+                qsort(a->items, (size_t)a->len, sizeof(Value), mod_ns_key_cmp);
         }
         return v_obj(a);
     }

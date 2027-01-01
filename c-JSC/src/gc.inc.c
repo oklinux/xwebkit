@@ -52,8 +52,10 @@ static void gc_mark_value(Value v) {
 static void gc_mark_env(Env *e) {
     for (; e && !e->gc_mark; e = e->parent) {
         e->gc_mark = 1;
-        for (Binding *b = e->vars; b; b = b->next)
+        for (Binding *b = e->vars; b; b = b->next) {
             gc_mark_value(b->val);
+            if (b->is_live) gc_mark_value(b->live_ns);
+        }
         for (int ui = 0; ui < e->using_count; ui++) {
             gc_mark_value(e->using_res[ui].val);
             gc_mark_value(e->using_res[ui].method);
@@ -141,6 +143,7 @@ static void gc_mark_roots(VM *vm) {
         gc_mark_obj(vm->intrinsic_error_ctors[ei]);
         gc_mark_obj(vm->intrinsic_error_protos[ei]);
     }
+    gc_mark_obj(vm->module_cache); gc_mark_obj(vm->current_module);
     gc_mark_obj(vm->array_proto); gc_mark_obj(vm->ta_proto); gc_mark_obj(vm->ta_ctor); for (int ti = 1; ti < 13; ti++) { gc_mark_obj(vm->ta_protos[ti]); gc_mark_obj(vm->ta_ctors[ti]); } for (int ci = 1; ci < 4; ci++) gc_mark_obj(vm->coll_protos[ci]);
     gc_mark_obj(vm->blob_proto); gc_mark_obj(vm->file_proto); gc_mark_obj(vm->filereader_proto);
     gc_mark_obj(vm->intl_nf_proto); gc_mark_obj(vm->intl_dtf_proto); gc_mark_obj(vm->intl_coll_proto); gc_mark_obj(vm->intl_pr_proto); gc_mark_obj(vm->intl_lf_proto); gc_mark_obj(vm->intl_dn_proto); gc_mark_obj(vm->intl_rtf_proto); gc_mark_obj(vm->intl_seg_proto); gc_mark_obj(vm->intl_segments_proto); gc_mark_obj(vm->intl_segiter_proto); gc_mark_obj(vm->intl_locale_proto); gc_mark_obj(vm->intl_durfmt_proto);

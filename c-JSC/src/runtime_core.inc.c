@@ -141,6 +141,7 @@ struct Obj {
     int sealed;
     int non_extensible;
     int proto_is_null_explicit;
+    int is_module_namespace;
     int array_len_writable;
     Env *global_env;
     double date_ms;
@@ -340,6 +341,9 @@ typedef struct Binding {
     int is_const;
     int is_lexical; /* lexical declaration (let/const/class) or hidden global lexical binding */
     int is_tdz;     /* lexical binding created but not yet initialized */
+    int is_live;    /* ES module live import binding: read through live_ns[live_name] */
+    Value live_ns;
+    char *live_name;
     struct Binding *next;
 } Binding;
 typedef struct UsingResource {
@@ -381,6 +385,9 @@ static int xc_error_slot_from_name(const char *name) {
 struct VM {
     Env *global;
     Obj *global_object;
+    Obj *module_cache;
+    Obj *current_module;
+    char *entry_dir;
     Obj *intrinsic_error_ctors[XE_IDX_COUNT];
     Obj *intrinsic_error_protos[XE_IDX_COUNT];
     int cleared_ids[1024];
@@ -627,6 +634,7 @@ static void env_define(Env *e, const char *name, Value v) {
     b->is_const = 0;
     b->is_lexical = 0;
     b->is_tdz = 0;
+    b->is_live = 0; b->live_ns = v_undef(); b->live_name = NULL;
     b->next = e->vars;
     e->vars = b;
 }
@@ -638,6 +646,7 @@ static void env_predeclare_lexical(Env *e, const char *name) {
         b->name = xstrdup(name);
         b->next = e->vars;
         e->vars = b;
+        b->is_live = 0; b->live_ns = v_undef(); b->live_name = NULL;
     }
     b->val = v_undef();
     b->is_const = 0;
@@ -652,6 +661,7 @@ static void env_predeclare_mutable(Env *e, const char *name) {
         b->name = xstrdup(name);
         b->next = e->vars;
         e->vars = b;
+        b->is_live = 0; b->live_ns = v_undef(); b->live_name = NULL;
     }
     b->val = v_undef();
     b->is_const = 0;
@@ -662,6 +672,16 @@ static void env_define_const(Env *e, const char *name, Value v) {
     env_define(e, name, v);
     Binding *b = env_find_local(e, name);
     if (b) b->is_const = 1;
+}
+static void env_define_live(Env *e, const char *name, Value ns, const char *live_name) {
+    env_define_const(e, name, v_undef());
+    Binding *b = env_find_local(e, name);
+    if (!b) return;
+    b->is_lexical = 1;
+    b->is_live = 1;
+    b->live_ns = ns;
+    free(b->live_name);
+    b->live_name = xstrdup(live_name ? live_name : "");
 }
 static void env_mark_const(Env *e, const char *name) {
     Binding *b = env_find_local(e, name);
@@ -751,6 +771,7 @@ static Value env_get(Env *e, const char *name) {
                 vm_throw_named(g_vm, "ReferenceError", msg);
                 return v_undef();
             }
+            if (b->is_live) return get_property(g_vm, b->live_ns, b->live_name ? b->live_name : "");
             if (e == g_vm->global && !b->is_lexical && g_vm && g_vm->global_object) {
                 Obj *go = g_vm->global_object;
                 if (global_object_has_name_chain(go, name))
@@ -775,6 +796,7 @@ static Value env_get_checked(Env *e, const char *name, int allow_unresolved) {
                 vm_throw_named(g_vm, "ReferenceError", msg);
                 return v_undef();
             }
+            if (b->is_live) return get_property(g_vm, b->live_ns, b->live_name ? b->live_name : "");
             if (e == g_vm->global && !b->is_lexical && g_vm && g_vm->global_object) {
                 Obj *go = g_vm->global_object;
                 if (global_object_has_name_chain(go, name))
