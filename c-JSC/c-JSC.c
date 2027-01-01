@@ -161,5 +161,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (getenv("XCJS_GC_DEBUG")) gc_debug_report(vm);
+    {
+        Value pv = env_get(vm->global, "process");
+        if (!vm_stopped(vm) && pv.t == V_OBJ && pv.u.o) {
+            Value ec = get_property(vm, pv, "exitCode");
+            if (!vm_stopped(vm) && ec.t == V_NUM && ec.u.n != 0) return (int)ec.u.n;
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+        } else if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+    }
     return 0;
 }
