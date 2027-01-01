@@ -208,6 +208,7 @@ static int ncok_oid_eq(const unsigned char *v, size_t l, const unsigned char *oi
     return tlvlen >= 2 && l == tlvlen - 2 && memcmp(v, oid_tlv + 2, l) == 0;
 }
 static const unsigned char ncok_oid_rsa_enc[] = {0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01};
+static const unsigned char ncok_oid_rsapss[] = {0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0a};
 static const unsigned char ncok_oid_ecpub[] = {0x06,0x07,0x2a,0x86,0x48,0xce,0x3d,0x02,0x01};
 static const unsigned char ncok_oid_p256[] = {0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07};
 static const unsigned char ncok_oid_p384[] = {0x06,0x05,0x2b,0x81,0x04,0x00,0x22};
@@ -291,7 +292,8 @@ static Obj *ncok_parse_pkcs8(VM *vm, const unsigned char *v, size_t l) {
     if (ap < aend) { if (!der_next(&ap, aend, &atag, &params, &paraml)) return NULL; }
     const unsigned char *keyv; size_t keyl;
     if (!der_next(&p, end, &tag, &keyv, &keyl) || tag != 0x04) return NULL;
-    if (ncok_oid_eq(o, ol, ncok_oid_rsa_enc, sizeof(ncok_oid_rsa_enc))) {
+    if (ncok_oid_eq(o, ol, ncok_oid_rsa_enc, sizeof(ncok_oid_rsa_enc))
+        || ncok_oid_eq(o, ol, ncok_oid_rsapss, sizeof(ncok_oid_rsapss))) {
         const unsigned char *q = keyv, *qend = keyv + keyl; int t; const unsigned char *s; size_t sl;
         if (!der_next(&q, qend, &t, &s, &sl) || t != 0x30) return NULL;
         return ncok_parse_pkcs1_priv(vm, s, sl);
@@ -357,7 +359,8 @@ static Obj *ncok_parse_pub_der(VM *vm, const unsigned char *der, size_t n) {
     int t2; const unsigned char *v2; size_t l2;
     if (!der_next(&p, e, &t2, &v2, &l2) || t2 != 0x03 || l2 < 2 || v2[0] != 0) return NULL;
     const unsigned char *kb = v2 + 1; size_t kn = l2 - 1;
-    if (ncok_oid_eq(o, ol, ncok_oid_rsa_enc, sizeof(ncok_oid_rsa_enc))) {
+    if (ncok_oid_eq(o, ol, ncok_oid_rsa_enc, sizeof(ncok_oid_rsa_enc))
+        || ncok_oid_eq(o, ol, ncok_oid_rsapss, sizeof(ncok_oid_rsapss))) {
         const unsigned char *q = kb, *qend = kb + kn; int t; const unsigned char *s; size_t sl;
         if (!der_next(&q, qend, &t, &s, &sl) || t != 0x30) return NULL;
         const unsigned char *q2 = s, *q2end = s + sl; RBig N, E;

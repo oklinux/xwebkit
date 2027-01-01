@@ -2202,6 +2202,8 @@ static Value ncea_native(VM *vm, Value thisv, int argc, Value *argv, double mode
 static Value ncea_ecdh_make_ctor(VM *vm);
 static Value ncok_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value ncok_make_sign_ctor(VM *vm, int verify);
+static Value nx509_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value nx509_make_ctor(VM *vm);
 static Value ncea_dh_make_ctor(VM *vm);
 static Value ncea_dhg_make_ctor(VM *vm);
 static Obj *modmore_make_v8(VM *vm);
@@ -6157,6 +6159,7 @@ static Obj *modn_make_crypto(VM *vm) {
         obj_set(cc, "RSA_PSS_SALTLEN_AUTO", v_num(-2));
         obj_set(m, "constants", v_obj(cc));
     }
+    obj_set(m, "X509Certificate", nx509_make_ctor(vm));
     return m;
 }
 static Value mod_node_builtin_exports(VM *vm, const char *spec) {
@@ -6392,6 +6395,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         return v_bool(k == want);
     }
     /* extra Node modules (timers/readline/punycode/diagnostics_channel/perf_hooks) */
+    if (mode >= 13900 && mode < 13950) return nx509_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13800 && mode < 13900) return ncok_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13700 && mode < 13800) return ncea_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13500 && mode < 13700) return modfs_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7315,3 +7319,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_fs_extra.inc.c"
 #include "node_crypto_asym.inc.c"
 #include "node_crypto_keys.inc.c"
+#include "node_crypto_x509.inc.c"
