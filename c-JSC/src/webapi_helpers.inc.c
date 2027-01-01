@@ -7305,7 +7305,8 @@ static void msqlite_gc_mark(void);
 static void mtrs_gc_mark(void);
 static void mzx_gc_mark(void);
 static void mme_gc_mark(void);
-static void gc_mark_extra_roots(void) { for (int i = 0; i < 64; i++) if (ws_sockets[i]) gc_mark_obj(ws_sockets[i]); es_gc_mark(); modnet_gc_mark(); moddg_gc_mark(); modmore_gc_mark(); mcl_gc_mark(); msqlite_gc_mark(); mtrs_gc_mark(); mzx_gc_mark(); mme_gc_mark(); }
+static void msc_gc_mark(void);
+static void gc_mark_extra_roots(void) { for (int i = 0; i < 64; i++) if (ws_sockets[i]) gc_mark_obj(ws_sockets[i]); es_gc_mark(); modnet_gc_mark(); moddg_gc_mark(); modmore_gc_mark(); mcl_gc_mark(); msqlite_gc_mark(); mtrs_gc_mark(); mzx_gc_mark(); mme_gc_mark(); msc_gc_mark(); }
 static char *ws_rbuf[64];
 static size_t ws_rlen[64];
 static int ws_count = 0;

@@ -2259,6 +2259,8 @@ static Obj *modmore_make_tty(VM *vm);
 static Obj *modmore_make_domain(VM *vm);
 static Obj *modmore_make_stream_web(VM *vm);
 static Obj *modmore_make_async_hooks(VM *vm);
+static Value msc_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static void msc_augment_module(VM *vm, const char *name, Obj *m);
 static Value modmore_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 /* ---------- module factory ---------- */
 static Obj *modn_get_builtin_map(VM *vm) {
@@ -2527,6 +2529,7 @@ static Obj *modn_make_events(VM *vm) {
     Obj *fn = modn_new_fn("EventEmitter", 4000).u.o;
     Obj *proto = obj_new(OBJ_OBJECT); proto->proto = vm->object_proto;
     obj_set(fn, "prototype", v_obj(proto));
+    { Prop *pp = obj_find_prop(fn, "prototype"); if (pp) pp->enumerable = 0; }
     obj_set(proto, "constructor", v_obj(fn));
     { Prop *cp = obj_find_prop(proto, "constructor"); if (cp) cp->enumerable = 0; }
     const char *names[] = {"on","addListener","once","prependListener","prependOnceListener","off","removeListener","emit","listeners","rawListeners","listenerCount","removeAllListeners","eventNames","setMaxListeners","getMaxListeners","hasListeners",NULL};
@@ -3723,6 +3726,14 @@ static Obj *modb_make_buffer_module(VM *vm) {
         obj_set(mod, "Buffer", v_obj(f));
         obj_set(mod, "SlowBuffer", v_obj(f));
     }
+    obj_set(mod, "transcode", modx_fn(vm, "transcode", 15804, v_undef()));
+    modn_def(mod, "isUtf8", 8000);
+    modn_def(mod, "isAscii", 8000);
+    obj_set(mod, "kMaxLength", v_num(4294967296.0));
+    obj_set(mod, "kStringMaxLength", v_num(536870888.0));
+    Value bv = env_get(vm->global, "btoa"), av = env_get(vm->global, "atob");
+    if (bv.t != V_UNDEF) obj_set(mod, "btoa", bv);
+    if (av.t != V_UNDEF) obj_set(mod, "atob", av);
     Obj *consts = obj_new(OBJ_OBJECT);
     obj_set(consts, "MAX_LENGTH", v_num(4294967296.0));
     obj_set(consts, "MAX_STRING_LENGTH", v_num(536870888.0));
@@ -3730,14 +3741,12 @@ static Obj *modb_make_buffer_module(VM *vm) {
     obj_set(consts, "UINT16_MAX", v_num(65535));
     obj_set(consts, "UINT32_MAX", v_num(4294967295.0));
     obj_set(mod, "constants", v_obj(consts));
-    obj_set(mod, "kMaxLength", v_num(4294967296.0));
-    obj_set(mod, "kStringMaxLength", v_num(536870888.0));
     obj_set(mod, "INSPECT_MAX_BYTES", v_num(50));
-    modn_def(mod, "isUtf8", 8000);
-    modn_def(mod, "isAscii", 8000);
-    Value av = env_get(vm->global, "atob"), bv = env_get(vm->global, "btoa");
-    if (av.t != V_UNDEF) obj_set(mod, "atob", av);
-    if (bv.t != V_UNDEF) obj_set(mod, "btoa", bv);
+    Value blob = env_get(vm->global, "Blob");
+    if (blob.t != V_UNDEF) obj_set(mod, "Blob", blob);
+    obj_set(mod, "resolveObjectURL", modx_fn(vm, "resolveObjectURL", 15805, v_undef()));
+    Value file = env_get(vm->global, "File");
+    if (file.t != V_UNDEF) obj_set(mod, "File", file);
     return mod;
 }
 
@@ -6289,7 +6298,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
             Value pv = get_property(vm, fsv, "promises");
             if (pv.t == V_OBJ && pv.u.o) exp = pv.u.o;
         }
-        if (exp) { obj_set(map, name, v_obj(exp)); return v_obj(exp); }
+        if (exp) { msc_augment_module(vm, name, exp); obj_set(map, name, v_obj(exp)); return v_obj(exp); }
     } else if (!strcmp(name, "events")) exp = modn_make_events(vm);
     else if (!strcmp(name, "util")) exp = modn_make_util(vm);
     else if (!strcmp(name, "assert")) exp = modn_make_assert(vm);
@@ -6373,7 +6382,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     else if (!strcmp(name, "wasi")) exp = mw_make_module(vm);
     else if (!strncmp(name, "_stream_", 8)) {
         Value sv = mmi_make_module(vm, name);
-        if (sv.t == V_OBJ && sv.u.o) { exp = sv.u.o; obj_set(map, name, sv); return sv; }
+        if (sv.t == V_OBJ && sv.u.o) { exp = sv.u.o; msc_augment_module(vm, name, exp); obj_set(map, name, sv); return sv; }
         else if (sv.t != V_UNDEF) { obj_set(map, name, sv); return sv; }
         exp = NULL;
     }
@@ -6393,13 +6402,34 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
             if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
             else if (tv.t == V_OBJ && tv.u.o) {
                 exp = tv.u.o;
+                msc_augment_module(vm, name, exp);
                 obj_set(map, name, v_obj(exp));
                 return v_obj(exp);
             }
         }
     }
-    else if (!strcmp(name, "path/posix")) exp = modn_make_path(vm, 0);
-    else if (!strcmp(name, "path/win32")) exp = modn_make_path(vm, 1);
+    else if (!strcmp(name, "path/posix")) {
+        Value pth = mod_node_builtin_exports(vm, "path");
+        if (pth.t == V_OBJ && pth.u.o) {
+            Value pv = get_property(vm, pth, "posix");
+            if (!vm_stopped(vm) && pv.t == V_OBJ && pv.u.o) {
+                exp = pv.u.o; obj_set(map, name, v_obj(exp)); return v_obj(exp);
+            }
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+        }
+        exp = modn_make_path(vm, 0);
+    }
+    else if (!strcmp(name, "path/win32")) {
+        Value pth = mod_node_builtin_exports(vm, "path");
+        if (pth.t == V_OBJ && pth.u.o) {
+            Value pv = get_property(vm, pth, "win32");
+            if (!vm_stopped(vm) && pv.t == V_OBJ && pv.u.o) {
+                exp = pv.u.o; obj_set(map, name, v_obj(exp)); return v_obj(exp);
+            }
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+        }
+        exp = modn_make_path(vm, 1);
+    }
     else if (!strcmp(name, "assert/strict")) {
         Value av = mod_node_builtin_exports(vm, "assert");
         if (av.t == V_OBJ && av.u.o) {
@@ -6428,6 +6458,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
         else exp = obj_new(OBJ_OBJECT);
     }
     if (!exp) exp = obj_new(OBJ_OBJECT);
+    msc_augment_module(vm, name, exp);
     obj_set(map, name, v_obj(exp));
     return v_obj(exp);
 }
@@ -6670,6 +6701,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 15500 && mode < 15600) return msx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15600 && mode < 15700) return mzx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15700 && mode < 15800) return mme_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 15800 && mode < 15900) return msc_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15300 && mode < 15400) return mnetx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12000 && mode < 12200) return modnet_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 11000 && mode < 11200) return modc_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7671,3 +7703,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_test_reporters_sea.inc.c"
 #include "node_zlib_extra.inc.c"
 #include "node_module_extra.inc.c"
+#include "node_misc_extra.inc.c"
