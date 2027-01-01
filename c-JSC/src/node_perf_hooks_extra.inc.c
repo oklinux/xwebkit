@@ -702,7 +702,9 @@ static Obj *mph_make_module(VM *vm) {
         mph_gset(vm, "\001mph_base", v_num(mph_clock_ms()));
         mph_gset(vm, "\001mph_epoch", v_num((double)tro.tv_sec * 1000.0 + (double)tro.tv_nsec / 1000000.0));
     }
+    
     Value perf_ctor = mph_fn(vm, "Performance", 16213, 0, v_undef());
+    
     Value entry_ctor = mph_fn(vm, "PerformanceEntry", 16210, 0, v_undef());
     Value mark_ctor = mph_fn(vm, "PerformanceMark", 16211, 1, v_undef());
     Value meas_ctor = mph_fn(vm, "PerformanceMeasure", 16212, 0, v_undef());
@@ -779,6 +781,7 @@ static Obj *mph_make_module(VM *vm) {
     obj_set(res_ctor.u.o, "prototype", v_obj(rp));
     obj_set(list_ctor.u.o, "prototype", v_obj(lp));
     obj_set(obs_ctor.u.o, "prototype", v_obj(op));
+    
     /* supportedEntryTypes */
     {
         Obj *st = obj_new(OBJ_ARRAY); if (vm->array_proto) st->proto = vm->array_proto;
@@ -786,6 +789,7 @@ static Obj *mph_make_module(VM *vm) {
         for (int i = 0; sts[i]; i++) array_push_raw(st, v_str(sts[i]));
         obj_define_data(obs_ctor.u.o, "supportedEntryTypes", v_obj(st), 0, 1, 1);
     }
+    
     /* global performance object: reuse existing, upgrade prototype and methods */
     Value pv = env_get(vm->global, "performance");
     if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); pv = v_undef(); }
@@ -795,8 +799,9 @@ static Obj *mph_make_module(VM *vm) {
         env_define(vm->global, "performance", v_obj(perf));
         pv = v_obj(perf);
     }
+    
     perf->proto = pp;
-    const char *pm[] = {"now","getEntries","getEntriesByType","getEntriesByName","mark","measure","clearMarks","clearMeasures","clearResourceTimings","setResourceTimingBufferSize","toJSON"};
+    const char *pm[] = {"now","getEntries","getEntriesByType","getEntriesByName","mark","measure","clearMarks","clearMeasures","clearResourceTimings","setResourceTimingBufferSize","toJSON",NULL};
     double pmodes[] = {16227,16222,16224,16223,16220,16221,16225,16226,16230,16231,16228};
     for (int i = 0; pm[i]; i++) mph_def_method(vm, perf, pm[i], pmodes[i], (i==2||i==3||i==9)?1:0, v_undef());
     {
@@ -808,6 +813,7 @@ static Obj *mph_make_module(VM *vm) {
     if (perf->type == OBJ_OBJECT) {
         /* memory object remains from web performance */
     }
+    
     /* histogram & event loop delay objects */
     Obj *hbp = obj_new(OBJ_OBJECT); hbp->proto = vm->object_proto;
     Value hbc = mph_fn(vm, "Histogram", 16213, 0, v_undef());
@@ -836,8 +842,11 @@ static Obj *mph_make_module(VM *vm) {
     mph_def_method(vm, dp, "disable", 16271, 0, v_undef());
     obj_set(dc.u.o, "prototype", v_obj(dp));
     mph_gset(vm, "\001mph_delay_proto", v_obj(dp));
+    
     /* module exports in Node v22 order */
     Obj *m = obj_new(OBJ_OBJECT); if (vm->object_proto) m->proto = vm->object_proto;
+    env_define(vm->global, "Performance", perf_ctor);
+    if (vm->global_object) obj_define_data(vm->global_object, "Performance", perf_ctor, 1, 0, 1);
     obj_set(m, "Performance", perf_ctor);
     obj_set(m, "PerformanceEntry", entry_ctor);
     obj_set(m, "PerformanceMark", mark_ctor);
@@ -855,6 +864,7 @@ static Obj *mph_make_module(VM *vm) {
     double cv[] = {4,1,8,16,0,2,4,8,16,32,64};
     for (int i = 0; ck[i]; i++) obj_set(consts, ck[i], v_num(cv[i]));
     obj_set(m, "constants", v_obj(consts));
+    
     /* extra native mode handlers for histogram creation/delay mixed with perf methods */
     return m;
 }

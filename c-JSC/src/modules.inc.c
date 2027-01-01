@@ -6179,7 +6179,7 @@ static Value node_crypto_native(VM *vm, Value thisv, int argc, Value *argv, doub
         return v_bool(diff == 0);
     }
     if (mode >= 9608 && mode < 9609) {
-        if (!strcmp(name, "getFips")) return v_num(0);
+        if (!strcmp(name, "getFips") || !strcmp(name, "get fips")) return v_num(0);
         return v_undef();
     }
     if (mode >= 9609 && mode < 9610) {
@@ -6230,6 +6230,21 @@ static Obj *modn_make_crypto(VM *vm) {
     modn_def(m, "getHashes", 9607);
     modn_def(m, "getFips", 9608);
     modn_def(m, "setFips", 9608);
+    /* Node legacy crypto exports: fips accessor + randomBytes aliases. */
+    {
+        Value gf = modn_new_fn("get fips", 9608), sf = modn_new_fn("set fips", 9608);
+        obj_define_accessor(m, "fips", gf, sf);
+        Prop *fp = obj_find_prop(m, "fips");
+        if (fp) { fp->enumerable = 0; fp->configurable = 1; }
+        Value rb = get_property(vm, v_obj(m), "randomBytes");
+        if (rb.t == V_OBJ && rb.u.o) {
+            Prop *lp = obj_find_prop(rb.u.o, "length");
+            if (lp && !lp->accessor) { lp->val = v_num(2); lp->enumerable = 0; lp->writable = 0; lp->configurable = 1; }
+        }
+        obj_set(m, "prng", rb);
+        obj_set(m, "rng", rb);
+        obj_set(m, "pseudoRandomBytes", rb);
+    }
     modn_def(m, "pbkdf2Sync", 13000);
     modn_def(m, "pbkdf2", 13001);
     modn_def(m, "hkdfSync", 13002);

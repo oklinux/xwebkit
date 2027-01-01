@@ -1569,6 +1569,8 @@ static void init_builtins(VM *vm) {
     def_global_native(g, "encodeURIComponent", B_ENCODEURICOMPONENT);
     def_global_native(g, "decodeURI", B_DECODEURI);
     def_global_native(g, "decodeURIComponent", B_DECODEURICOMPONENT);
+    def_global_native(g, "escape", B_GLOBAL_ESCAPE);
+    def_global_native(g, "unescape", B_GLOBAL_UNESCAPE);
     def_global_native(g, "btoa", B_BTOA);
     def_global_native(g, "atob", B_ATOB);
     { Value fv = env_get(g, "btoa"); if (fv.t == V_OBJ && fv.u.o) fv.u.o->not_ctor = 1; }
@@ -1812,6 +1814,7 @@ static void init_builtins(VM *vm) {
     global_obj->global_env = g;
     vm->global_object = global_obj;
     env_define(g, "globalThis", v_obj(global_obj));
+    env_define(g, "global", v_obj(global_obj));
     {
         Obj *c;
         c = obj_new(OBJ_NATIVE); c->native_id = B_MUTATIONOBS; c->name = xstrdup("MutationObserver"); env_define(g, "MutationObserver", v_obj(c));
@@ -2280,6 +2283,7 @@ static void init_builtins(VM *vm) {
             obj_define_data(o, "name", v_str(o->name), 0, 0, 1);
         function_reorder_meta(o);
     }
+
 }
 
 static VM *vm_new(void) {
@@ -2293,6 +2297,15 @@ static VM *vm_new(void) {
     { const char *gt = getenv("XCJS_GC_THRESHOLD"); if (gt && atoi(gt) > 0) { vm->gc_threshold_growth = (size_t)atoi(gt); vm->gc_threshold = (size_t)atoi(gt); } }
     init_builtins(vm);
     mod_node_init_process(vm);
+    /* Node global environment: make global perf_hooks Performance and
+       worker_threads MessagePort/MessageChannel/BroadcastChannel real from
+       startup (same objects as require('perf_hooks'/'worker_threads')), and
+       cache those modules so later require() reuses them. Done after all
+       builtins/process state exists so GC can safely trigger during setup. */
+    mod_node_builtin_exports(vm, "perf_hooks");
+    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+    mod_node_builtin_exports(vm, "worker_threads");
+    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
     gc_collect(vm);
     return vm;
 }

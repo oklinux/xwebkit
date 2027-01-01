@@ -759,6 +759,10 @@ static Obj *mwt_port_proto(VM *vm) {
         obj_define_data(ctor.u.o, "prototype", v_obj(proto), 0, 0, 0);
         env_define(vm->global, "\001wt_port_ctor", ctor);
     }
+    {
+        static const char *const mp_order[] = {"postMessage", "start", "constructor", "ref", "unref", "hasRef", "onmessage", "onmessageerror", "close", "on", "once", "off", "addListener", "removeListener", "emit", "listenerCount", "removeAllListeners", NULL};
+        builtins_reorder_own(proto, mp_order, 17);
+    }
     env_define(vm->global, "\001wt_port_proto", v_obj(proto));
     return proto;
 }
@@ -1083,13 +1087,15 @@ static Obj *mwt_make_module(VM *vm) {
     obj_set(m, "setEnvironmentData", modn_new_fn("setEnvironmentData", 14255));
     obj_set(m, "getEnvironmentData", modn_new_fn("getEnvironmentData", 14256));
 
-    /* Expose Node's global MessageChannel/BroadcastChannel backed by the real
-     * worker_threads implementations. */
+    /* Expose Node's global MessagePort/MessageChannel/BroadcastChannel backed
+     * by the real worker_threads implementations (same constructor identity). */
+    env_define(vm->global, "MessagePort", port_ctor);
     env_define(vm->global, "MessageChannel", mc_ctor);
     env_define(vm->global, "BroadcastChannel", bc_ctor);
     if (vm->global_object) {
-        obj_set(vm->global_object, "MessageChannel", mc_ctor);
-        obj_set(vm->global_object, "BroadcastChannel", bc_ctor);
+        obj_define_data(vm->global_object, "MessagePort", port_ctor, 1, 0, 1);
+        obj_define_data(vm->global_object, "MessageChannel", mc_ctor, 1, 0, 1);
+        obj_define_data(vm->global_object, "BroadcastChannel", bc_ctor, 1, 0, 1);
     }
     return m;
 }
