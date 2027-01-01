@@ -4830,7 +4830,7 @@
 
 ## w273: Node 前缀专用内置模块 node:sqlite（纯 C SQLite 兼容引擎 + DatabaseSync/StatementSync API）
 
-- 新增 `src/node_sqlite.inc.c`（2613 行，native mode 15100–15199，纯 C99 无外部依赖）：
+- 新增 `src/node_sqlite.inc.c`（2606 行，native mode 15100–15199，纯 C99 无外部依赖）：
   - 模块导出键顺序与 Node v22.24 一致：`DatabaseSync,StatementSync,constants,backup`；`constants` 8 项按 Node 顺序（OMIT 0/REPLACE 1/ABORT 2/DATA 1/NOTFOUND 2/CONFLICT 3/CONSTRAINT 4/FOREIGN_KEY 5）；`node:sqlite` 仅前缀可解析，`builtinModules` 不含 `sqlite`，`isBuiltin('sqlite')=false`、`isBuiltin('node:sqlite')=true`，裸 `require('sqlite')` 抛 `MODULE_NOT_FOUND`。
   - SQL 引擎：纯 C 词法器支持注释、单/双/反引号/方括号标识符、字符串、整数/实数、`x'..'` BLOB、`?`/`?NNN`/`:name/@name/$name` 参数；AST 递归下降解析 SELECT（DISTINCT/投影/`*`/表别名/WHERE/GROUP BY/HAVING/ORDER BY ASC-DESC/多列 LIMIT OFFSET）、INSERT（列清单/VALUES 多行/OR IGNORE/OR REPLACE）、UPDATE、DELETE、CREATE TABLE（INTEGER PRIMARY KEY/自增/列类型/NOT NULL/UNIQUE/IF NOT EXISTS）、DROP TABLE、BEGIN/COMMIT/ROLLBACK；CREATE INDEX/VIEW/TRIGGER/PRAGMA 等作 NOOP；表存储按列定义做 INT/REAL/TEXT 亲和性转换，主键/UNIQUE/NOT NULL 约束校验，事务通过深拷贝表快照实现回滚，`lastInsertRowid`/`changes` 按语句维护。
   - 表达式求值与内建：字面量/参数/列引用/一元与算术/字符串拼接 `||`/比较与三值逻辑/CASE/IN/BETWEEN/LIKE/IS/IS NULL/CAST；标量函数 NULLIF/COALESCE/IFNULL/TYPEOF/LENGTH/LOWER/UPPER/ABS/ROUND/SUBSTR/TRIM/REPLACE/HEX/QUOTE/INSTR/CHANGES/LAST_INSERT_ROWID/SQLITE_VERSION/RANDOM；聚合 count/sum/total/avg/min/max/group_concat；用户 `db.function(name,fn[,opts])`（varargs）与 `db.aggregate(name,{start,step,result,inverse,varargs})` 真实回调 JS，自定义聚合参与分组与单组聚合。
