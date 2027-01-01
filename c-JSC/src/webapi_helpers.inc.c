@@ -2295,6 +2295,702 @@ static int rsa_oaep_op(VM *vm, Obj *p, int isdec, int argc, Value *argv, char *a
     Value res = ab_from_bytes(vm, (const char *)(msg ? msg : (unsigned char *)""), outn); free(msg); promise_settle(vm, p, 1, res); return 1;
 }
 
+/* ---------- w224: WebCrypto ECDSA / ECDH (P-256, P-384, P-521) ---------- */
+typedef struct {
+    const char *name;
+    int bits, bytes;
+    const char *p, *b, *gx, *gy, *n;
+} EcSpec;
+static const EcSpec ec_specs[3] = {
+    { "P-256", 256, 32,
+      "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+      "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+      "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+      "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+      "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551" },
+    { "P-384", 384, 48,
+      "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+      "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+      "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+      "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+      "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973" },
+    { "P-521", 521, 66,
+      "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+      "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66",
+      "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650",
+      "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409" }
+};
+typedef struct {
+    int id, bits, bytes;
+    RBig p, a, b, gx, gy, n, pm2, nm2;
+    uint32_t inv, ninv;
+    RBig r2, one, rmont, nr2, nrmont;
+    RBig am, bm, gxm, gym, two, three, eight;
+} EcCtx;
+typedef struct { RBig X, Y, Z; int inf; } EcPoint;
+
+static int rb_is_zero(const RBig *a) { return a->n == 0; }
+static int rb_eq(const RBig *a, const RBig *b) {
+    if (a->n != b->n) return 0;
+    for (int i = 0; i < a->n; i++) if (a->d[i] != b->d[i]) return 0;
+    return 1;
+}
+static void rb_from_hex(RBig *out, const char *hex) {
+    size_t l = strlen(hex), nb = l / 2;
+    unsigned char *b = (unsigned char *)malloc(nb ? nb : 1);
+    for (size_t i = 0; i < nb; i++) {
+        int hi = hex[2 * i], lo = hex[2 * i + 1];
+        hi = hi >= 'a' ? hi - 'a' + 10 : hi >= 'A' ? hi - 'A' + 10 : hi - '0';
+        lo = lo >= 'a' ? lo - 'a' + 10 : lo >= 'A' ? lo - 'A' + 10 : lo - '0';
+        b[i] = (unsigned char)((hi << 4) | lo);
+    }
+    rb_from_bytes(out, b, nb); free(b);
+}
+static uint32_t ec_mont_inv32(uint32_t m0) {
+    uint32_t inv = 1;
+    for (int i = 0; i < 5; i++) inv *= (uint32_t)(2u - m0 * inv);
+    return inv;
+}
+static void ec_mul(EcCtx *c, const RBig *a, const RBig *b, RBig *out) {
+    rb_mont_mul(a, b, &c->p, c->inv, out);
+}
+static void ec_add(EcCtx *c, const RBig *a, const RBig *b, RBig *out) {
+    RBig t = *a; rb_add(&t, b); if (rb_cmp(&t, &c->p) >= 0) rb_sub(&t, &c->p); *out = t;
+}
+static void ec_sub(EcCtx *c, const RBig *a, const RBig *b, RBig *out) {
+    RBig t = *a;
+    if (rb_cmp(&t, b) >= 0) rb_sub(&t, b);
+    else { rb_add(&t, &c->p); rb_sub(&t, b); }
+    *out = t;
+}
+static void ec_to_mont(EcCtx *c, const RBig *x, RBig *out) { rb_mont_mul(x, &c->r2, &c->p, c->inv, out); }
+static void ec_from_mont(EcCtx *c, const RBig *x, RBig *out) { rb_mont_mul(x, &c->one, &c->p, c->inv, out); }
+static void ec_small_mont(EcCtx *c, uint32_t v, RBig *out) { RBig t; rb_from_u32(&t, v); ec_to_mont(c, &t, out); }
+static int ec_ctx_init(EcCtx *c, int id) {
+    memset(c, 0, sizeof(*c));
+    const EcSpec *s = &ec_specs[id];
+    c->id = id; c->bits = s->bits; c->bytes = s->bytes;
+    rb_from_hex(&c->p, s->p); rb_from_hex(&c->b, s->b);
+    rb_from_hex(&c->gx, s->gx); rb_from_hex(&c->gy, s->gy); rb_from_hex(&c->n, s->n);
+    c->a = c->p; rb_sub_small(&c->a, 3);
+    c->pm2 = c->p; rb_sub_small(&c->pm2, 2);
+    c->nm2 = c->n; rb_sub_small(&c->nm2, 2);
+    c->inv = ec_mont_inv32(c->p.d[0]); c->ninv = ec_mont_inv32(c->n.d[0]);
+    rb_pow2mod(&c->rmont, 32 * c->p.n, &c->p);
+    rb_pow2mod(&c->r2, 64 * c->p.n, &c->p);
+    rb_pow2mod(&c->nrmont, 32 * c->n.n, &c->n);
+    rb_pow2mod(&c->nr2, 64 * c->n.n, &c->n);
+    rb_from_u32(&c->one, 1);
+    ec_to_mont(c, &c->a, &c->am); ec_to_mont(c, &c->b, &c->bm);
+    ec_to_mont(c, &c->gx, &c->gxm); ec_to_mont(c, &c->gy, &c->gym);
+    ec_small_mont(c, 2, &c->two); ec_small_mont(c, 3, &c->three); ec_small_mont(c, 8, &c->eight);
+    return 1;
+}
+/* scalar arithmetic modulo n with Montgomery domain */
+static void en_mul(EcCtx *c, const RBig *a, const RBig *b, RBig *out) { rb_mont_mul(a, b, &c->n, c->ninv, out); }
+static void en_to_mont(EcCtx *c, const RBig *x, RBig *out) { rb_mont_mul(x, &c->nr2, &c->n, c->ninv, out); }
+static void en_from_mont(EcCtx *c, const RBig *x, RBig *out) { rb_mont_mul(x, &c->one, &c->n, c->ninv, out); }
+static void en_add(EcCtx *c, const RBig *a, const RBig *b, RBig *out) {
+    RBig t = *a; rb_add(&t, b); if (rb_cmp(&t, &c->n) >= 0) rb_sub(&t, &c->n); *out = t;
+}
+static void ec_nreduce(EcCtx *c, RBig *x) { while (rb_cmp(x, &c->n) >= 0) rb_sub(x, &c->n); }
+static void ec_ninv(EcCtx *c, const RBig *a, RBig *out) { rb_modpow(a, &c->nm2, &c->n, out); }
+static void ec_mont_inv(EcCtx *c, const RBig *a, RBig *out) {
+    RBig acc = c->rmont, base = *a;
+    int bl = rb_bitlen(&c->pm2);
+    for (int i = bl - 1; i >= 0; i--) {
+        ec_mul(c, &acc, &acc, &acc);
+        if (rb_getbit(&c->pm2, i)) ec_mul(c, &acc, &base, &acc);
+    }
+    *out = acc;
+}
+static int ec_point_affine(EcCtx *c, const EcPoint *P, RBig *xs, RBig *ys) {
+    if (P->inf) return 0;
+    RBig zi, z2, z3, xm, ym, acc, t;
+    ec_mont_inv(c, &P->Z, &zi);
+    ec_mul(c, &zi, &zi, &z2); ec_mul(c, &z2, &zi, &z3);
+    ec_mul(c, &P->X, &z2, &xm); ec_mul(c, &P->Y, &z3, &ym);
+    ec_from_mont(c, &xm, &acc); ec_from_mont(c, &ym, &t);
+    if (xs) *xs = acc; if (ys) *ys = t;
+    return 1;
+}
+static void ec_pmake(EcCtx *c, const RBig *xm, const RBig *ym, EcPoint *P) {
+    P->X = *xm; P->Y = *ym; P->Z = c->rmont; P->inf = 0;
+}
+static void ec_pdouble(EcCtx *c, const EcPoint *P, EcPoint *out) {
+    EcPoint R; R.inf = 0;
+    if (P->inf || rb_is_zero(&P->Y)) { memset(&R, 0, sizeof(R)); R.inf = 1; *out = R; return; }
+    RBig A, B, C, D, E, F, X3, Y3, Z3, t1, t2;
+    ec_mul(c, &P->X, &P->X, &A);
+    ec_mul(c, &P->Y, &P->Y, &B);
+    ec_mul(c, &B, &B, &C);
+    ec_add(c, &P->X, &B, &t1); ec_mul(c, &t1, &t1, &t1); ec_sub(c, &t1, &A, &t1); ec_sub(c, &t1, &C, &t1); ec_add(c, &t1, &t1, &D);
+    ec_mul(c, &P->Z, &P->Z, &t2); ec_mul(c, &t2, &t2, &t2); ec_mul(c, &t2, &c->am, &t2);
+    ec_add(c, &A, &A, &E); ec_add(c, &E, &A, &E); ec_add(c, &E, &t2, &E);
+    ec_mul(c, &E, &E, &F);
+    ec_add(c, &D, &D, &t1); ec_sub(c, &F, &t1, &X3);
+    ec_sub(c, &D, &X3, &t1); ec_mul(c, &E, &t1, &t1);
+    ec_add(c, &C, &C, &t2); ec_add(c, &t2, &t2, &t2); ec_add(c, &t2, &t2, &t2);
+    ec_sub(c, &t1, &t2, &Y3);
+    ec_mul(c, &P->Y, &P->Z, &t1); ec_add(c, &t1, &t1, &Z3);
+    R.X = X3; R.Y = Y3; R.Z = Z3; *out = R;
+}
+static void ec_padd(EcCtx *c, const EcPoint *P, const EcPoint *Q, EcPoint *out) {
+    if (P->inf) { *out = *Q; return; }
+    if (Q->inf) { *out = *P; return; }
+    RBig Z1Z1, Z2Z2, U1, U2, S1, S2, H, r, HH, HHH, V, X3, Y3, Z3, t1, t2;
+    ec_mul(c, &P->Z, &P->Z, &Z1Z1); ec_mul(c, &Q->Z, &Q->Z, &Z2Z2);
+    ec_mul(c, &P->X, &Z2Z2, &U1); ec_mul(c, &Q->X, &Z1Z1, &U2);
+    ec_mul(c, &Q->Z, &Z2Z2, &t1); ec_mul(c, &P->Y, &t1, &S1);
+    ec_mul(c, &P->Z, &Z1Z1, &t1); ec_mul(c, &Q->Y, &t1, &S2);
+    ec_sub(c, &U2, &U1, &H); ec_sub(c, &S2, &S1, &r);
+    if (rb_is_zero(&H)) {
+        if (rb_is_zero(&r)) { ec_pdouble(c, P, out); return; }
+        memset(out, 0, sizeof(*out)); out->inf = 1; return;
+    }
+    ec_mul(c, &H, &H, &HH); ec_mul(c, &H, &HH, &HHH); ec_mul(c, &U1, &HH, &V);
+    ec_mul(c, &r, &r, &X3); ec_sub(c, &X3, &HHH, &X3); ec_add(c, &V, &V, &t1); ec_sub(c, &X3, &t1, &X3);
+    ec_sub(c, &V, &X3, &t1); ec_mul(c, &r, &t1, &t1); ec_mul(c, &S1, &HHH, &t2); ec_sub(c, &t1, &t2, &Y3);
+    ec_mul(c, &P->Z, &Q->Z, &t1); ec_mul(c, &t1, &H, &Z3);
+    out->X = X3; out->Y = Y3; out->Z = Z3; out->inf = 0;
+}
+static void ec_pmul(EcCtx *c, const EcPoint *P, const RBig *k, EcPoint *out) {
+    EcPoint R; memset(&R, 0, sizeof(R)); R.inf = 1;
+    int bl = rb_bitlen(k);
+    for (int i = bl - 1; i >= 0; i--) {
+        EcPoint t; ec_pdouble(c, &R, &t); R = t;
+        if (rb_getbit(k, i)) { ec_padd(c, &R, P, &t); R = t; }
+    }
+    *out = R;
+}
+static void ec_gpoint(EcCtx *c, EcPoint *G) { ec_pmake(c, &c->gxm, &c->gym, G); }
+static int ec_parse_point_m(EcCtx *c, const unsigned char *raw, size_t len, RBig *xm, RBig *ym) {
+    if (len != (size_t)(1 + 2 * c->bytes) || raw[0] != 0x04) return 0;
+    RBig x, y; rb_from_bytes(&x, raw + 1, (size_t)c->bytes); rb_from_bytes(&y, raw + 1 + c->bytes, (size_t)c->bytes);
+    if (rb_cmp(&x, &c->p) >= 0 || rb_cmp(&y, &c->p) >= 0) return 0;
+    RBig XM, YM, lhs, rhs, t;
+    ec_to_mont(c, &x, &XM); ec_to_mont(c, &y, &YM);
+    ec_mul(c, &YM, &YM, &lhs);
+    ec_mul(c, &XM, &XM, &t); ec_mul(c, &t, &XM, &t);
+    ec_add(c, &XM, &XM, &rhs); ec_add(c, &rhs, &XM, &rhs); /* 3X */
+    ec_sub(c, &t, &rhs, &t); ec_add(c, &t, &c->bm, &rhs);
+    if (!rb_eq(&lhs, &rhs)) return 0;
+    *xm = XM; *ym = YM; return 1;
+}
+static void ec_rand_scalar(EcCtx *c, RBig *out) {
+    unsigned char *b = (unsigned char *)malloc((size_t)c->bytes);
+    int rem = c->bits % 8;
+    unsigned char mask = rem ? (unsigned char)((1u << rem) - 1u) : 0xFFu;
+    for (;;) {
+        crypto_random_bytes(b, (size_t)c->bytes);
+        b[0] &= mask;
+        rb_from_bytes(out, b, (size_t)c->bytes);
+        if (out->n > 0 && rb_cmp(out, &c->n) < 0) break;
+    }
+    free(b);
+}
+static int ec_curve_id(const char *s) {
+    if (!s) return -1;
+    if (!strcmp(s, "P-256")) return 0;
+    if (!strcmp(s, "P-384")) return 1;
+    if (!strcmp(s, "P-521")) return 2;
+    return -1;
+}
+static const char *ec_upper(char *s) { for (char *q = s; *q; q++) *q = (char)toupper((unsigned char)*q); return s; }
+static int ec_alg_kind(const char *up) {
+    if (up && !strcmp(up, "ECDSA")) return 1;
+    if (up && !strcmp(up, "ECDH")) return 2;
+    return -1;
+}
+static const char *ec_kind_name(int kind) { return kind == 1 ? "ECDSA" : "ECDH"; }
+static int ec_key_info(VM *vm, Value key, int *kind, int *cid, int *is_priv) {
+    if (!crypto_key_valid(key)) return 0;
+    Obj *k = key.u.o;
+    Value av = get_property(vm, key, "algorithm");
+    if (av.t != V_OBJ) return 0;
+    char *nm = value_to_cstring(vm, get_property(vm, av, "name"));
+    if (!nm) return 0;
+    ec_upper(nm); *kind = ec_alg_kind(nm); free(nm);
+    if (*kind < 0) return 0;
+    char *crv = value_to_cstring(vm, get_property(vm, av, "namedCurve"));
+    if (!crv) return 0;
+    *cid = ec_curve_id(crv); free(crv);
+    if (*cid < 0) return 0;
+    char *tp = value_to_cstring(vm, obj_get(k, "type"));
+    *is_priv = tp && !strcmp(tp, "private");
+    free(tp);
+    return 1;
+}
+static Value ec_usages_filter(VM *vm, Value uv, const char *k1, const char *k2) {
+    Obj *a = obj_new(OBJ_ARRAY);
+    if (uv.t == V_OBJ && uv.u.o && uv.u.o->type == OBJ_ARRAY) {
+        for (int i = 0; i < uv.u.o->len; i++) {
+            char *u = value_to_cstring(vm, uv.u.o->items[i]);
+            if (u && ((k1 && !strcmp(u, k1)) || (k2 && !strcmp(u, k2)))) {
+                int dup = 0;
+                for (int j = 0; j < a->len; j++) if (a->items[j].t == V_STR && !strcmp(a->items[j].u.s, u)) dup = 1;
+                if (!dup) array_push_raw(a, v_str(u));
+            }
+            free(u);
+        }
+    }
+    return v_obj(a);
+}
+static int ec_jwk_b64_prop(Obj *o, const char *name, unsigned char *out, int bytes, size_t *outlen) {
+    Value v = obj_get(o, name);
+    if (v.t != V_STR || !v.u.s) return 0;
+    size_t n = 0; unsigned char *b = rsa_b64url_dec(v.u.s, &n);
+    if (!b || n > (size_t)bytes) { free(b); return 0; }
+    memset(out, 0, (size_t)bytes);
+    memcpy(out + (bytes - (int)n), b, n);
+    if (outlen) *outlen = n;
+    free(b); return 1;
+}
+static Obj *ec_make_key(VM *vm, int kind, int cid, int is_priv, int extractable, Value usages,
+                        const unsigned char *dbytes, const unsigned char *xbytes, const unsigned char *ybytes, const char *jwkalg) {
+    EcCtx c; ec_ctx_init(&c, cid);
+    unsigned char *raw = (unsigned char *)malloc((size_t)(1 + 2 * c.bytes));
+    raw[0] = 0x04; memcpy(raw + 1, xbytes, (size_t)c.bytes); memcpy(raw + 1 + c.bytes, ybytes, (size_t)c.bytes);
+    Obj *k = crypto_new_key(vm, is_priv ? "private" : "public", ec_kind_name(kind), -1, -1, raw, (size_t)(1 + 2 * c.bytes), extractable, usages);
+    free(raw);
+    Obj *al = obj_new(OBJ_OBJECT);
+    obj_set(al, "name", v_str(ec_kind_name(kind)));
+    obj_set(al, "namedCurve", v_str(ec_specs[cid].name));
+    obj_set(k, "algorithm", v_obj(al));
+    obj_set(k, "__ec_curve", v_str(ec_specs[cid].name));
+    obj_set(k, "__ec_kind", v_num(kind));
+    if (dbytes) { char *s = rsa_b64url_enc(dbytes, (size_t)c.bytes); obj_set(k, "__ec_d", v_str(s)); free(s); }
+    if (xbytes) { char *s = rsa_b64url_enc(xbytes, (size_t)c.bytes); obj_set(k, "__ec_x", v_str(s)); free(s); }
+    if (ybytes) { char *s = rsa_b64url_enc(ybytes, (size_t)c.bytes); obj_set(k, "__ec_y", v_str(s)); free(s); }
+    if (jwkalg && *jwkalg) obj_set(k, "__ec_jwk_alg", v_str(jwkalg));
+    return k;
+}
+static int ec_generate_key(VM *vm, Obj *p, int argc, Value *argv, char *alg) {
+    int kind = ec_alg_kind(alg), cid = -1;
+    Value crv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "namedCurve") : v_undef();
+    char *crvs = crv.t == V_STR ? value_to_cstring(vm, crv) : NULL;
+    if (crvs) { cid = ec_curve_id(crvs); free(crvs); }
+    if (cid < 0) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported namedCurve"), 1; }
+    static const char *const ec_sign_use[] = {"sign", "verify", NULL};
+    static const char *const ec_dh_use[] = {"deriveBits", "deriveKey", NULL};
+    const char *const *allowed = kind == 1 ? ec_sign_use : ec_dh_use;
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!crypto_parse_usages(vm, argv[2], allowed, 0, &usages, &ename, &emsg)) { free(alg); return crypto_reject(vm, p, ename, emsg), 1; }
+    Value priv_usages = kind == 1 ? ec_usages_filter(vm, usages, "sign", NULL) : usages;
+    Value pub_usages = kind == 1 ? ec_usages_filter(vm, usages, "verify", NULL) : ec_usages_filter(vm, usages, NULL, NULL);
+    if (kind == 1 && priv_usages.t == V_OBJ && priv_usages.u.o->len == 0) { free(alg); return crypto_reject(vm, p, "SyntaxError", "Usages cannot be empty when creating a key."), 1; }
+    EcCtx c; ec_ctx_init(&c, cid);
+    RBig d, x, y; EcPoint G, Q;
+    ec_rand_scalar(&c, &d);
+    ec_gpoint(&c, &G);
+    ec_pmul(&c, &G, &d, &Q);
+    if (!ec_point_affine(&c, &Q, &x, &y)) { free(alg); return crypto_reject(vm, p, "OperationError", "EC key generation failed"), 1; }
+    unsigned char *db = (unsigned char *)malloc((size_t)c.bytes);
+    unsigned char *xb = (unsigned char *)malloc((size_t)c.bytes);
+    unsigned char *yb = (unsigned char *)malloc((size_t)c.bytes);
+    rb_to_bytes(&d, db, (size_t)c.bytes); rb_to_bytes(&x, xb, (size_t)c.bytes); rb_to_bytes(&y, yb, (size_t)c.bytes);
+    int ext = value_to_bool(argv[1]);
+    Obj *pub = ec_make_key(vm, kind, cid, 0, ext, pub_usages, NULL, xb, yb, NULL);
+    Obj *priv = ec_make_key(vm, kind, cid, 1, ext, priv_usages, db, xb, yb, NULL);
+    free(db); free(xb); free(yb); free(alg);
+    Obj *pair = obj_new(OBJ_OBJECT);
+    obj_set(pair, "publicKey", v_obj(pub)); obj_set(pair, "privateKey", v_obj(priv));
+    promise_settle(vm, p, 1, v_obj(pair)); return 1;
+}
+static int ec_import_jwk(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char *alg) {
+    int kind = ec_alg_kind(alg); free(alg); free(fmt);
+    if (argv[1].t != V_OBJ) return crypto_reject(vm, p, "TypeError", "JWK keyData must be an object"), 1;
+    Obj *jwk = argv[1].u.o;
+    char *kty = rsa_prop_str(vm, jwk, "kty");
+    if (!kty || strcmp(kty, "EC")) { free(kty); return crypto_reject(vm, p, "DataError", "Invalid JWK kty"), 1; }
+    free(kty);
+    char *crv = rsa_prop_str(vm, jwk, "crv"); int cid = ec_curve_id(crv);
+    Value kcrv = argv[2].t == V_OBJ ? get_property(vm, argv[2], "namedCurve") : v_undef();
+    char *kcrvs = kcrv.t == V_STR ? value_to_cstring(vm, kcrv) : NULL;
+    int kcid = ec_curve_id(kcrvs); free(kcrvs);
+    if (!crv || kcid < 0 || cid < 0 || cid != kcid) { free(crv); return crypto_reject(vm, p, "DataError", "Invalid JWK curve"), 1; }
+    EcCtx c; ec_ctx_init(&c, cid);
+    unsigned char *xb = (unsigned char *)malloc((size_t)c.bytes), *yb = (unsigned char *)malloc((size_t)c.bytes), *db = (unsigned char *)malloc((size_t)c.bytes);
+    int has_d = obj_get(jwk, "d").t != V_UNDEF;
+    if (!ec_jwk_b64_prop(jwk, "x", xb, c.bytes, NULL) || !ec_jwk_b64_prop(jwk, "y", yb, c.bytes, NULL)) { free(crv); free(xb); free(yb); free(db); return crypto_reject(vm, p, "DataError", "Invalid JWK coordinate"), 1; }
+    RBig xm, ym, x, y;
+    {
+        unsigned char *raw = (unsigned char *)malloc((size_t)(1 + 2 * c.bytes));
+        raw[0] = 0x04; memcpy(raw + 1, xb, (size_t)c.bytes); memcpy(raw + 1 + c.bytes, yb, (size_t)c.bytes);
+        int okp = ec_parse_point_m(&c, raw, (size_t)(1 + 2 * c.bytes), &xm, &ym);
+        free(raw);
+        if (!okp) { free(crv); free(xb); free(yb); free(db); return crypto_reject(vm, p, "DataError", "Invalid EC key point"), 1; }
+    }
+    RBig d; rb_zero(&d);
+    if (has_d) {
+        if (!ec_jwk_b64_prop(jwk, "d", db, c.bytes, NULL)) { free(crv); free(xb); free(yb); free(db); return crypto_reject(vm, p, "DataError", "Invalid JWK d"), 1; }
+        rb_from_bytes(&d, db, (size_t)c.bytes);
+        if (d.n == 0 || rb_cmp(&d, &c.n) >= 0) { free(crv); free(xb); free(yb); free(db); return crypto_reject(vm, p, "DataError", "Invalid JWK d"), 1; }
+        EcPoint G, Q; ec_gpoint(&c, &G); ec_pmul(&c, &G, &d, &Q);
+        if (!ec_point_affine(&c, &Q, &x, &y)) { free(crv); free(xb); free(yb); free(db); return crypto_reject(vm, p, "DataError", "Invalid JWK d"), 1; }
+        unsigned char *cx = (unsigned char *)malloc((size_t)c.bytes), *cy = (unsigned char *)malloc((size_t)c.bytes);
+        rb_to_bytes(&x, cx, (size_t)c.bytes); rb_to_bytes(&y, cy, (size_t)c.bytes);
+        int mismatch = memcmp(cx, xb, (size_t)c.bytes) != 0 || memcmp(cy, yb, (size_t)c.bytes) != 0;
+        free(cx); free(cy);
+        if (mismatch) { free(crv); free(xb); free(yb); free(db); return crypto_reject(vm, p, "DataError", "JWK d does not match public key"), 1; }
+    }
+    static const char *const ec_sign_pub[] = {"verify", NULL}, *const ec_sign_priv[] = {"sign", NULL};
+    static const char *const ec_dh_pub[] = {NULL}, *const ec_dh_priv[] = {"deriveBits", "deriveKey", NULL};
+    const char *const *allowed = kind == 1 ? (has_d ? ec_sign_priv : ec_sign_pub) : (has_d ? ec_dh_priv : ec_dh_pub);
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!crypto_parse_usages(vm, argv[4], allowed, 1, &usages, &ename, &emsg)) { free(crv); free(xb); free(yb); free(db); return crypto_reject(vm, p, ename, emsg), 1; }
+    char *jalg = rsa_prop_str(vm, jwk, "alg");
+    Obj *k = ec_make_key(vm, kind, cid, has_d, value_to_bool(argv[3]), usages, has_d ? db : NULL, xb, yb, jalg);
+    free(jalg); free(crv); free(xb); free(yb); free(db);
+    promise_settle(vm, p, 1, v_obj(k)); return 1;
+}
+static int ec_import_raw(VM *vm, Obj *p, int argc, Value *argv, int kind, int cid, char *fmt, char *alg) {
+    free(fmt); free(alg);
+    size_t dn = 0; unsigned char *raw = crypto_bs_copy(argv[1], &dn);
+    if (!raw) return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'"), 1;
+    EcCtx c; ec_ctx_init(&c, cid);
+    RBig xm, ym;
+    if (!ec_parse_point_m(&c, raw, dn, &xm, &ym)) { free(raw); return crypto_reject(vm, p, "DataError", "Invalid EC public key data"), 1; }
+    unsigned char *xb = (unsigned char *)malloc((size_t)c.bytes), *yb = (unsigned char *)malloc((size_t)c.bytes);
+    memcpy(xb, raw + 1, (size_t)c.bytes); memcpy(yb, raw + 1 + c.bytes, (size_t)c.bytes);
+    static const char *const ec_sign_pub[] = {"verify", NULL};
+    static const char *const ec_dh_pub[] = {NULL};
+    const char *const *allowed = kind == 1 ? ec_sign_pub : ec_dh_pub;
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!crypto_parse_usages(vm, argv[4], allowed, 1, &usages, &ename, &emsg)) { free(raw); free(xb); free(yb); return crypto_reject(vm, p, ename, emsg), 1; }
+    Obj *k = ec_make_key(vm, kind, cid, 0, value_to_bool(argv[3]), usages, NULL, xb, yb, NULL);
+    free(raw); free(xb); free(yb);
+    promise_settle(vm, p, 1, v_obj(k)); return 1;
+}
+static const unsigned char ec_oid_ecpub[] = {0x06,0x07,0x2a,0x86,0x48,0xce,0x3d,0x02,0x01};
+static const unsigned char ec_oid_p256[] = {0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07};
+static const unsigned char ec_oid_p384[] = {0x06,0x05,0x2b,0x81,0x04,0x00,0x22};
+static const unsigned char ec_oid_p521[] = {0x06,0x05,0x2b,0x81,0x04,0x00,0x23};
+static const unsigned char *ec_curve_oid(int cid, size_t *n) {
+    if (cid == 0) { *n = sizeof(ec_oid_p256); return ec_oid_p256; }
+    if (cid == 1) { *n = sizeof(ec_oid_p384); return ec_oid_p384; }
+    *n = sizeof(ec_oid_p521); return ec_oid_p521;
+}
+static const unsigned char ec_oid_ecpub_c[] = {0x2a,0x86,0x48,0xce,0x3d,0x02,0x01};
+static const unsigned char ec_oid_p256_c[] = {0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07};
+static const unsigned char ec_oid_p384_c[] = {0x2b,0x81,0x04,0x00,0x22};
+static const unsigned char ec_oid_p521_c[] = {0x2b,0x81,0x04,0x00,0x23};
+static int ec_export_der(VM *vm, Obj *p, Value keyv, char *fmt) {
+    int is_priv = !strcmp(fmt, "pkcs8"); free(fmt);
+    if (!crypto_key_valid(keyv)) return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey"), 1;
+    if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    int kind, cid, is_priv_key; if (!ec_key_info(vm, keyv, &kind, &cid, &is_priv_key)) return crypto_reject(vm, p, "NotSupportedError", "Unsupported key export algorithm"), 1;
+    if (is_priv != is_priv_key) return crypto_reject(vm, p, "InvalidAccessError", "Key type does not match key format"), 1;
+    EcCtx c; ec_ctx_init(&c, cid);
+    Obj *key = keyv.u.o;
+    Value rv = obj_get(key, "__raw"); size_t rn = 0; unsigned char *raw = crypto_bs_copy(rv, &rn);
+    if (!raw || rn != (size_t)(1 + 2 * c.bytes)) { free(raw); return crypto_reject(vm, p, "OperationError", "Invalid EC key material"), 1; }
+    DerBuf algid; derb_begin(&algid); derb_raw(&algid, ec_oid_ecpub, sizeof(ec_oid_ecpub));
+    size_t oidn = 0; const unsigned char *oid = ec_curve_oid(cid, &oidn); derb_raw(&algid, oid, oidn);
+    DerBuf algseq; derb_begin(&algseq); derb_put(&algseq, 0x30, algid.d, algid.n); derb_free(&algid);
+    DerBuf out; derb_begin(&out);
+    if (!is_priv) {
+        DerBuf body; derb_begin(&body); derb_raw(&body, algseq.d, algseq.n);
+        unsigned char *bits = (unsigned char *)malloc(rn + 1); bits[0] = 0; memcpy(bits + 1, raw, rn);
+        derb_put(&body, 0x03, bits, rn + 1); free(bits);
+        derb_put(&out, 0x30, body.d, body.n); derb_free(&body);
+    } else {
+        Value dv = obj_get(key, "__ec_d"); size_t dn = 0;
+        unsigned char *db = rsa_b64url_dec(dv.t == V_STR ? dv.u.s : "", &dn);
+        if (!db || dn == 0 || dn > (size_t)c.bytes) { free(db); free(raw); derb_free(&algseq); derb_free(&out); return crypto_reject(vm, p, "OperationError", "Invalid EC private key"), 1; }
+        unsigned char *dfix = (unsigned char *)malloc((size_t)c.bytes); memset(dfix, 0, (size_t)c.bytes); memcpy(dfix + (c.bytes - (int)dn), db, dn);
+        DerBuf ecpriv; derb_begin(&ecpriv);
+        RBig one; rb_from_u32(&one, 1); derb_put_int(&ecpriv, &one);
+        derb_put(&ecpriv, 0x04, dfix, (size_t)c.bytes);
+        unsigned char *pbits = (unsigned char *)malloc(rn + 1); pbits[0] = 0; memcpy(pbits + 1, raw, rn);
+        DerBuf pubseq; derb_begin(&pubseq); derb_put(&pubseq, 0x03, pbits, rn + 1); free(pbits);
+        DerBuf pubwrap; derb_begin(&pubwrap); derb_put(&pubwrap, 0xa1, pubseq.d, pubseq.n); derb_free(&pubseq);
+        derb_raw(&ecpriv, pubwrap.d, pubwrap.n); derb_free(&pubwrap);
+        DerBuf ecseq; derb_begin(&ecseq); derb_put(&ecseq, 0x30, ecpriv.d, ecpriv.n); derb_free(&ecpriv);
+        RBig ver0; rb_from_u32(&ver0, 0);
+        DerBuf body; derb_begin(&body); derb_put_int(&body, &ver0);
+        derb_raw(&body, algseq.d, algseq.n);
+        derb_put(&body, 0x04, ecseq.d, ecseq.n); derb_free(&ecseq);
+        derb_put(&out, 0x30, body.d, body.n); derb_free(&body);
+        free(db); free(dfix);
+    }
+    derb_free(&algseq); free(raw);
+    Value res = ab_from_bytes(vm, (const char *)out.d, (int)out.n); derb_free(&out);
+    promise_settle(vm, p, 1, res); return 1;
+}
+static int ec_der_oid_match(const unsigned char *v, size_t l, int *cid) {
+    if (l == sizeof(ec_oid_p256_c) && !memcmp(v, ec_oid_p256_c, l)) { *cid = 0; return 1; }
+    if (l == sizeof(ec_oid_p384_c) && !memcmp(v, ec_oid_p384_c, l)) { *cid = 1; return 1; }
+    if (l == sizeof(ec_oid_p521_c) && !memcmp(v, ec_oid_p521_c, l)) { *cid = 2; return 1; }
+    return 0;
+}
+static int ec_import_der(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char *alg) {
+    int kind = ec_alg_kind(alg); int is_priv = !strcmp(fmt, "pkcs8"); free(fmt); free(alg);
+    size_t dn = 0; unsigned char *der = crypto_bs_copy(argv[1], &dn);
+    if (!der) return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'"), 1;
+    const unsigned char *p0 = der, *end0 = der + dn; int tag, cid = -1; const unsigned char *v; size_t l;
+    unsigned char *pubraw = NULL, *db = NULL; size_t publen = 0, dlen = 0;
+    int ok = 0;
+    if (der_next(&p0, end0, &tag, &v, &l) && tag == 0x30) {
+        const unsigned char *p1 = v, *end1 = v + l;
+        const unsigned char *av; size_t al;
+        int verok = 1;
+        if (is_priv) { const unsigned char *vv; size_t vl; verok = der_next(&p1, end1, &tag, &vv, &vl) && tag == 0x02; }
+        if (verok && der_next(&p1, end1, &tag, &av, &al) && tag == 0x30) {
+            const unsigned char *pa = av, *enda = av + al; const unsigned char *o1, *o2; size_t l1, l2;
+            if (der_next(&pa, enda, &tag, &o1, &l1) && tag == 0x06 && l1 == sizeof(ec_oid_ecpub_c) && !memcmp(o1, ec_oid_ecpub_c, l1)
+                && der_next(&pa, enda, &tag, &o2, &l2) && tag == 0x06 && ec_der_oid_match(o2, l2, &cid)) {
+                if (!is_priv) {
+                    const unsigned char *bv; size_t bl;
+                    if (der_next(&p1, end1, &tag, &bv, &bl) && tag == 0x03 && bl >= 2 && bv[0] == 0) {
+                        publen = bl - 1; pubraw = (unsigned char *)malloc(publen); memcpy(pubraw, bv + 1, publen); ok = 1;
+                    }
+                } else {
+                    const unsigned char *ov; size_t ol;
+                    if (der_next(&p1, end1, &tag, &ov, &ol) && tag == 0x04) {
+                        const unsigned char *p2 = ov, *end2 = ov + ol; const unsigned char *sv; size_t sl;
+                        if (der_next(&p2, end2, &tag, &sv, &sl) && tag == 0x30) {
+                            const unsigned char *p3 = sv, *end3 = sv + sl; RBig ver;
+                            if (der_parse_int(&p3, end3, &ver) && der_next(&p3, end3, &tag, &ov, &ol) && tag == 0x04) {
+                                dlen = ol; db = (unsigned char *)malloc(dlen); memcpy(db, ov, dlen);
+                                while (p3 < end3) {
+                                    if (!der_next(&p3, end3, &tag, &ov, &ol)) break;
+                                    if (tag == 0xa1) {
+                                        const unsigned char *p4 = ov, *end4 = ov + ol; const unsigned char *pv; size_t pl;
+                                        if (der_next(&p4, end4, &tag, &pv, &pl) && tag == 0x03 && pl >= 2 && pv[0] == 0) {
+                                            publen = pl - 1; pubraw = (unsigned char *)malloc(publen); memcpy(pubraw, pv + 1, publen);
+                                        }
+                                    }
+                                }
+                                ok = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    free(der);
+    if (!ok || cid < 0) { free(pubraw); free(db); return crypto_reject(vm, p, "DataError", "Invalid EC key data"), 1; }
+    EcCtx c; ec_ctx_init(&c, cid);
+    RBig d; rb_zero(&d);
+    if (is_priv) {
+        rb_from_bytes(&d, db, dlen);
+        if (d.n == 0 || rb_cmp(&d, &c.n) >= 0) { free(pubraw); free(db); return crypto_reject(vm, p, "DataError", "Invalid EC private key"), 1; }
+        if (!pubraw) {
+            EcPoint G, Q; RBig x, y; ec_gpoint(&c, &G); ec_pmul(&c, &G, &d, &Q);
+            if (!ec_point_affine(&c, &Q, &x, &y)) { free(db); return crypto_reject(vm, p, "DataError", "Invalid EC private key"), 1; }
+            publen = (size_t)(1 + 2 * c.bytes); pubraw = (unsigned char *)malloc(publen); pubraw[0] = 0x04;
+            rb_to_bytes(&x, pubraw + 1, (size_t)c.bytes); rb_to_bytes(&y, pubraw + 1 + c.bytes, (size_t)c.bytes);
+        } else {
+            if (publen != (size_t)(1 + 2 * c.bytes) || pubraw[0] != 0x04) { free(pubraw); free(db); return crypto_reject(vm, p, "DataError", "Invalid EC public key"), 1; }
+            RBig xm, ym; if (!ec_parse_point_m(&c, pubraw, publen, &xm, &ym)) { free(pubraw); free(db); return crypto_reject(vm, p, "DataError", "Invalid EC public key"), 1; }
+        }
+    } else {
+        if (!pubraw || publen != (size_t)(1 + 2 * c.bytes) || pubraw[0] != 0x04) { free(pubraw); return crypto_reject(vm, p, "DataError", "Invalid EC public key"), 1; }
+        RBig xm, ym; if (!ec_parse_point_m(&c, pubraw, publen, &xm, &ym)) { free(pubraw); return crypto_reject(vm, p, "DataError", "Invalid EC public key"), 1; }
+    }
+    static const char *const ec_sign_pub[] = {"verify", NULL}, *const ec_sign_priv[] = {"sign", NULL};
+    static const char *const ec_dh_pub[] = {NULL}, *const ec_dh_priv[] = {"deriveBits", "deriveKey", NULL};
+    const char *const *allowed = kind == 1 ? (is_priv ? ec_sign_priv : ec_sign_pub) : (is_priv ? ec_dh_priv : ec_dh_pub);
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!crypto_parse_usages(vm, argv[4], allowed, 1, &usages, &ename, &emsg)) { free(pubraw); free(db); return crypto_reject(vm, p, ename, emsg), 1; }
+    unsigned char *dfix = NULL;
+    if (is_priv) { dfix = (unsigned char *)malloc((size_t)c.bytes); memset(dfix, 0, (size_t)c.bytes); memcpy(dfix + (c.bytes - (int)dlen), db, dlen); }
+    Obj *k = ec_make_key(vm, kind, cid, is_priv, value_to_bool(argv[3]), usages, dfix, pubraw + 1, pubraw + 1 + c.bytes, NULL);
+    free(dfix); free(db); free(pubraw);
+    promise_settle(vm, p, 1, v_obj(k)); return 1;
+}
+static int ec_import_any(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char *alg) {
+    int kind = ec_alg_kind(alg);
+    if (kind < 0) { free(fmt); free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported import algorithm"), 1; }
+    if (!strcmp(fmt, "jwk")) return ec_import_jwk(vm, p, argc, argv, fmt, alg);
+    if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8")) return ec_import_der(vm, p, argc, argv, fmt, alg);
+    Value kcrv = argv[2].t == V_OBJ ? get_property(vm, argv[2], "namedCurve") : v_undef();
+    char *kcrvs = kcrv.t == V_STR ? value_to_cstring(vm, kcrv) : NULL;
+    int cid = ec_curve_id(kcrvs); free(kcrvs);
+    if (cid < 0) { free(fmt); free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported namedCurve"), 1; }
+    return ec_import_raw(vm, p, argc, argv, kind, cid, fmt, alg);
+}
+static int ec_export_jwk(VM *vm, Obj *p, Value keyv, char *fmt) {
+    free(fmt);
+    if (!crypto_key_valid(keyv)) return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey"), 1;
+    if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    int kind, cid, is_priv; if (!ec_key_info(vm, keyv, &kind, &cid, &is_priv)) return crypto_reject(vm, p, "NotSupportedError", "Unsupported key export algorithm"), 1;
+    Obj *key = keyv.u.o;
+    Obj *jwk = obj_new(OBJ_OBJECT);
+    obj_set(jwk, "key_ops", get_property(vm, keyv, "usages"));
+    obj_set(jwk, "ext", v_bool(1));
+    obj_set(jwk, "kty", v_str("EC"));
+    Value xv = obj_get(key, "__ec_x"), yv = obj_get(key, "__ec_y");
+    if (xv.t == V_STR) obj_set(jwk, "x", v_str(xv.u.s));
+    if (yv.t == V_STR) obj_set(jwk, "y", v_str(yv.u.s));
+    obj_set(jwk, "crv", v_str(ec_specs[cid].name));
+    if (is_priv) { Value dv = obj_get(key, "__ec_d"); if (dv.t == V_STR) obj_set(jwk, "d", v_str(dv.u.s)); }
+    if (!is_priv) { Value jav = obj_get(key, "__ec_jwk_alg"); if (jav.t == V_STR) obj_set(jwk, "alg", v_str(jav.u.s)); }
+    promise_settle(vm, p, 1, v_obj(jwk)); return 1;
+}
+static int ec_export_raw(VM *vm, Obj *p, Value keyv, char *fmt) {
+    free(fmt);
+    int kind, cid, is_priv;
+    if (!crypto_key_valid(keyv)) return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey"), 1;
+    if (!ec_key_info(vm, keyv, &kind, &cid, &is_priv)) return 0;
+    if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    if (is_priv) return crypto_reject(vm, p, "InvalidAccessError", "Key must be a public key"), 1;
+    size_t n = 0; unsigned char *raw = crypto_key_raw_copy(keyv, &n);
+    if (!raw) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    Value res = ab_from_bytes(vm, (const char *)raw, (int)n); free(raw);
+    promise_settle(vm, p, 1, res); return 1;
+}
+static int ec_key_priv_scalar(VM *vm, EcCtx *c, Obj *key, RBig *d) {
+    Value dv = obj_get(key, "__ec_d"); if (dv.t != V_STR) return 0;
+    size_t n = 0; unsigned char *b = rsa_b64url_dec(dv.u.s, &n);
+    if (!b || n == 0 || n > (size_t)c->bytes) { free(b); return 0; }
+    rb_from_bytes(d, b, n); free(b);
+    return d->n > 0 && rb_cmp(d, &c->n) < 0;
+}
+static int ec_key_pub_point(VM *vm, EcCtx *c, Obj *key, EcPoint *Q) {
+    Value rv = obj_get(key, "__raw"); size_t n = 0; unsigned char *raw = crypto_bs_copy(rv, &n);
+    if (!raw) return 0;
+    RBig xm, ym; int ok = ec_parse_point_m(c, raw, n, &xm, &ym);
+    free(raw);
+    if (!ok) return 0;
+    ec_pmake(c, &xm, &ym, Q); return 1;
+}
+static int ec_ecdsa_sign_verify(VM *vm, Obj *p, int isverify, int argc, Value *argv, char *alg) {
+    free(alg);
+    Value hashv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "hash") : v_undef();
+    if (hashv.t == V_UNDEF) return crypto_reject(vm, p, "TypeError", "ECDSA algorithm hash is required"), 1;
+    char canon[16]; int hw = crypto_hash_from_value(vm, hashv, canon);
+    if (hw < 0) return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"), 1;
+    int kind, cid, is_priv;
+    if (!ec_key_info(vm, argv[1], &kind, &cid, &is_priv) || kind != 1) return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"), 1;
+    if (!crypto_key_has_usage(vm, argv[1], isverify ? "verify" : "sign")) return crypto_reject(vm, p, "InvalidAccessError", isverify ? "Unable to use this key to verify" : "Unable to use this key to sign"), 1;
+    if ((!isverify && !is_priv) || (isverify && is_priv)) return crypto_reject(vm, p, "InvalidAccessError", "Key type mismatch"), 1;
+    Value datav = isverify ? argv[3] : argv[2];
+    size_t dn = 0; unsigned char *data = crypto_bs_copy(datav, &dn);
+    if (!data) return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'"), 1;
+    unsigned char dig[64]; size_t hlen = 0; crypto_hash_bytes(hw, data, dn, dig, &hlen); free(data);
+    EcCtx c; ec_ctx_init(&c, cid);
+    RBig z; int take = c.bytes < (int)hlen ? c.bytes : (int)hlen;
+    rb_from_bytes(&z, dig, (size_t)take); ec_nreduce(&c, &z);
+    Obj *key = argv[1].u.o;
+    if (!isverify) {
+        RBig d; if (!ec_key_priv_scalar(vm, &c, key, &d)) return crypto_reject(vm, p, "OperationError", "Invalid EC private key"), 1;
+        EcPoint G; ec_gpoint(&c, &G);
+        RBig r, s, k, x, y;
+        for (int tries = 0; tries < 64; tries++) {
+            ec_rand_scalar(&c, &k);
+            EcPoint R; ec_pmul(&c, &G, &k, &R);
+            if (!ec_point_affine(&c, &R, &x, &y)) continue;
+            r = x; ec_nreduce(&c, &r);
+            if (r.n == 0) continue;
+            RBig rM, dM, zM, sumM, kinv, t;
+            en_to_mont(&c, &r, &rM); en_to_mont(&c, &d, &dM);
+            en_mul(&c, &rM, &dM, &t); en_from_mont(&c, &t, &t);
+            en_add(&c, &z, &t, &sumM);
+            ec_ninv(&c, &k, &kinv);
+            RBig kM, sum_mont;
+            en_to_mont(&c, &kinv, &kM); en_to_mont(&c, &sumM, &sum_mont);
+            en_mul(&c, &kM, &sum_mont, &t); en_from_mont(&c, &t, &s);
+            if (s.n == 0) continue;
+            size_t sn = (size_t)c.bytes * 2; unsigned char *out = (unsigned char *)malloc(sn);
+            rb_to_bytes(&r, out, (size_t)c.bytes); rb_to_bytes(&s, out + c.bytes, (size_t)c.bytes);
+            Value res = ab_from_bytes(vm, (const char *)out, (int)sn); free(out);
+            promise_settle(vm, p, 1, res); return 1;
+        }
+        return crypto_reject(vm, p, "OperationError", "ECDSA signing failed"), 1;
+    }
+    size_t sn = 0; unsigned char *sig = crypto_bs_copy(argv[2], &sn);
+    if (!sig) return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'"), 1;
+    if (sn != (size_t)c.bytes * 2) { free(sig); promise_settle(vm, p, 1, v_bool(0)); return 1; }
+    RBig r, s; rb_from_bytes(&r, sig, (size_t)c.bytes); rb_from_bytes(&s, sig + c.bytes, (size_t)c.bytes); free(sig);
+    if (r.n == 0 || s.n == 0 || rb_cmp(&r, &c.n) >= 0 || rb_cmp(&s, &c.n) >= 0) { promise_settle(vm, p, 1, v_bool(0)); return 1; }
+    EcPoint Q; if (!ec_key_pub_point(vm, &c, key, &Q)) return crypto_reject(vm, p, "OperationError", "Invalid EC public key"), 1;
+    RBig w, u1, u2, tM;
+    ec_ninv(&c, &s, &w);
+    en_to_mont(&c, &z, &tM); en_to_mont(&c, &w, &u1); en_mul(&c, &tM, &u1, &u1); en_from_mont(&c, &u1, &u1);
+    en_to_mont(&c, &r, &tM); en_to_mont(&c, &w, &u2); en_mul(&c, &tM, &u2, &u2); en_from_mont(&c, &u2, &u2);
+    EcPoint G, A, B, R; ec_gpoint(&c, &G);
+    ec_pmul(&c, &G, &u1, &A); ec_pmul(&c, &Q, &u2, &B); ec_padd(&c, &A, &B, &R);
+    if (R.inf) { promise_settle(vm, p, 1, v_bool(0)); return 1; }
+    RBig x, y; if (!ec_point_affine(&c, &R, &x, &y)) { promise_settle(vm, p, 1, v_bool(0)); return 1; }
+    ec_nreduce(&c, &x);
+    promise_settle(vm, p, 1, v_bool(rb_eq(&x, &r))); return 1;
+}
+static int ec_ecdh_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, char *alg) {
+    free(alg);
+    if (argv[0].t != V_OBJ) return crypto_reject(vm, p, "TypeError", "ECDH algorithm parameters are required"), 1;
+    Value pubv = get_property(vm, argv[0], "public");
+    int k1, c1, priv1, k2, c2, priv2;
+    if (!ec_key_info(vm, argv[1], &k1, &c1, &priv1) || k1 != 2 || !priv1) return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"), 1;
+    if (!crypto_key_has_usage(vm, argv[1], iskey ? "deriveKey" : "deriveBits")) return crypto_reject(vm, p, "InvalidAccessError", iskey ? "Unable to use this key to deriveKey" : "Unable to use this key to deriveBits"), 1;
+    if (!ec_key_info(vm, pubv, &k2, &c2, &priv2) || k2 != 2 || priv2) return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"), 1;
+    if (c1 != c2) return crypto_reject(vm, p, "InvalidAccessError", "Named curve mismatch"), 1;
+    EcCtx c; ec_ctx_init(&c, c1);
+    Obj *privk = argv[1].u.o, *pubk = pubv.u.o;
+    RBig d; if (!ec_key_priv_scalar(vm, &c, privk, &d)) return crypto_reject(vm, p, "OperationError", "Invalid EC private key"), 1;
+    EcPoint Q, S; if (!ec_key_pub_point(vm, &c, pubk, &Q)) return crypto_reject(vm, p, "OperationError", "Invalid EC public key"), 1;
+    ec_pmul(&c, &Q, &d, &S);
+    if (S.inf) return crypto_reject(vm, p, "OperationError", "ECDH derived point at infinity"), 1;
+    RBig x, y; if (!ec_point_affine(&c, &S, &x, &y)) return crypto_reject(vm, p, "OperationError", "ECDH failed"), 1;
+    unsigned char *xb = (unsigned char *)malloc((size_t)c.bytes); rb_to_bytes(&x, xb, (size_t)c.bytes);
+    int outbits = 0;
+    static const char *const ec_hmac_usage[] = {"sign", "verify", NULL};
+    static const char *const ec_aes_usage[] = {"encrypt", "decrypt", "wrapKey", "unwrapKey", NULL};
+    char canon[16]; char dalg[16] = ""; int derived_hash = -1; Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!iskey) {
+        if (argc > 2 && argv[2].t != V_UNDEF && argv[2].t != V_NULL) {
+            double ld = value_to_number(argv[2]);
+            if (!(ld >= 0) || ld != (double)(long long)ld || ((long long)ld % 8) != 0) { free(xb); return crypto_reject(vm, p, "OperationError", "length must be a multiple of 8"), 1; }
+            outbits = (int)ld;
+        } else outbits = c.bytes * 8;
+        if (outbits > c.bytes * 8) { free(xb); return crypto_reject(vm, p, "OperationError", "derived bit length is too small"), 1; }
+    } else {
+        Value dv = argv[2];
+        char *dalg_up = crypto_alg_upper(vm, dv);
+        if (!strcmp(dalg_up, "HMAC")) {
+            Value dhv = dv.t == V_OBJ ? get_property(vm, dv, "hash") : v_undef();
+            if (dhv.t == V_UNDEF) { free(dalg_up); free(xb); return crypto_reject(vm, p, "TypeError", "HmacKeyParams.hash is required"), 1; }
+            derived_hash = crypto_hash_from_value(vm, dhv, canon);
+            if (derived_hash < 0) { free(dalg_up); free(xb); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"), 1; }
+            outbits = crypto_hash_block_bits(derived_hash);
+            if (dv.t == V_OBJ) {
+                Value lv = get_property(vm, dv, "length");
+                if (lv.t != V_UNDEF && lv.t != V_NULL) {
+                    double ld = value_to_number(lv);
+                    if (!(ld > 0) || ld != (double)(int)ld) { free(dalg_up); free(xb); return crypto_reject(vm, p, "OperationError", "HmacKeyParams.length is invalid"), 1; }
+                    outbits = (int)ld;
+                }
+            }
+            if (!crypto_parse_usages(vm, argv[4], ec_hmac_usage, 0, &usages, &ename, &emsg)) { free(dalg_up); free(xb); return crypto_reject(vm, p, ename, emsg), 1; }
+            strcpy(dalg, "HMAC");
+        } else if (!strcmp(dalg_up, "AES-GCM") || !strcmp(dalg_up, "AES-CBC") || !strcmp(dalg_up, "AES-CTR")) {
+            Value lv = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
+            if (lv.t == V_UNDEF) { free(dalg_up); free(xb); return crypto_reject(vm, p, "TypeError", "AesDerivedKeyParams.length is required"), 1; }
+            int bits = (int)value_to_number(lv);
+            if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); free(xb); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256"), 1; }
+            outbits = bits;
+            if (!crypto_parse_usages(vm, argv[4], ec_aes_usage, 0, &usages, &ename, &emsg)) { free(dalg_up); free(xb); return crypto_reject(vm, p, ename, emsg), 1; }
+            strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+        } else { free(dalg_up); free(xb); return crypto_reject(vm, p, "NotSupportedError", "Unsupported derived key algorithm"), 1; }
+        free(dalg_up);
+        if (outbits > c.bytes * 8) { free(xb); return crypto_reject(vm, p, "OperationError", "derived bit length is too small"), 1; }
+    }
+    size_t outlen = (size_t)(outbits / 8);
+    unsigned char *out = (unsigned char *)malloc(outlen ? outlen : 1);
+    for (size_t i = 0; i < outlen; i++) out[i] = i < (size_t)c.bytes ? xb[i] : 0;
+    free(xb);
+    if (!iskey) {
+        Value res = ab_from_bytes(vm, (const char *)out, (int)outlen); free(out);
+        promise_settle(vm, p, 1, res); return 1;
+    }
+    Obj *nk = crypto_new_key(vm, "secret", dalg, derived_hash, outbits, out, outlen, value_to_bool(argv[3]), usages);
+    free(out);
+    promise_settle(vm, p, 1, v_obj(nk)); return 1;
+}
+
 static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
     Obj *p = promise_new(vm);
     if (!(thisv.t == V_OBJ && thisv.u.o && thisv.u.o->is_subtle)) return crypto_reject(vm, p, "TypeError", "Illegal invocation");
@@ -2360,6 +3056,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
             promise_settle(vm, p, 1, v_obj(k));
             return v_obj(p);
         }
+        if (!strcmp(alg, "ECDSA") || !strcmp(alg, "ECDH")) { if (ec_generate_key(vm, p, argc, argv, alg)) return v_obj(p); }
         if (rsa_alg_kind_upper(alg) >= 0) { if (rsa_generate_key(vm, p, argc, argv, alg)) return v_obj(p); }
         free(alg);
         return crypto_reject(vm, p, "NotSupportedError", "Unsupported key generation algorithm");
@@ -2371,6 +3068,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         int extractable = value_to_bool(argv[3]);
         int fk = crypto_format_kind(fmt);
         if (fk == 0) { free(fmt); free(alg); return crypto_reject(vm, p, "TypeError", "Invalid KeyFormat enum value"); }
+        if (!strcmp(alg, "ECDSA") || !strcmp(alg, "ECDH")) { if (ec_import_any(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
         if (!strcmp(fmt, "jwk")) { if (rsa_import_jwk(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
         if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8")) { if (rsa_import_der(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
         if (fk != 1) { free(fmt); free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported key import format"); }
@@ -2414,8 +3112,11 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         char *fmt = value_to_cstring(vm, argv[0]);
         int fk = crypto_format_kind(fmt);
         if (fk == 0) { free(fmt); return crypto_reject(vm, p, "TypeError", "Invalid KeyFormat enum value"); }
-        if (!strcmp(fmt, "jwk")) { if (rsa_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); }
-        if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8")) { if (rsa_export_der(vm, p, argv[1], fmt)) return v_obj(p); }
+        { int ek_, ec_, ep_; int isec_ = crypto_key_valid(argv[1]) && ec_key_info(vm, argv[1], &ek_, &ec_, &ep_);
+          if (!strcmp(fmt, "jwk")) { if (isec_) { if (ec_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (rsa_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); }
+          if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8")) { if (isec_) { if (ec_export_der(vm, p, argv[1], fmt)) return v_obj(p); } else if (rsa_export_der(vm, p, argv[1], fmt)) return v_obj(p); }
+          if (fk == 1) { char *fd_ = xstrdup(fmt); if (ec_export_raw(vm, p, argv[1], fd_)) return v_obj(p); }
+        }
         if (fk != 1) { free(fmt); return crypto_reject(vm, p, "NotSupportedError", "Unsupported key export format"); }
         free(fmt);
         if (!crypto_key_valid(argv[1])) return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey");
@@ -2430,6 +3131,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         int isverify = id == B_SUBTLE_VERIFY;
         if (argc < (isverify ? 4 : 3)) return crypto_reject(vm, p, "TypeError", isverify ? "Failed to execute 'verify' on 'SubtleCrypto': 4 arguments required" : "Failed to execute 'sign' on 'SubtleCrypto': 3 arguments required");
         char *alg = crypto_alg_upper(vm, argv[0]);
+        if (!strcmp(alg, "ECDSA")) { if (ec_ecdsa_sign_verify(vm, p, isverify, argc, argv, alg)) return v_obj(p); }
         if (rsa_alg_kind_upper(alg) >= 0) { if (rsa_sign_verify_op(vm, p, isverify, argc, argv, alg)) return v_obj(p); }
         if (strcmp(alg, "HMAC")) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported signing algorithm"); }
         free(alg);
@@ -2524,6 +3226,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         int iskey = id == B_SUBTLE_DERIVEKEY;
         if (argc < (iskey ? 5 : 3)) return crypto_reject(vm, p, "TypeError", iskey ? "Failed to execute 'deriveKey' on 'SubtleCrypto': 5 arguments required" : "Failed to execute 'deriveBits' on 'SubtleCrypto': 3 arguments required");
         char *alg = crypto_alg_upper(vm, argv[0]);
+        if (!strcmp(alg, "ECDH")) { if (ec_ecdh_op(vm, p, iskey, argc, argv, alg)) return v_obj(p); }
         if (strcmp(alg, "PBKDF2") && strcmp(alg, "HKDF")) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported key derivation algorithm"); }
         int is_hkdf = !strcmp(alg, "HKDF");
         free(alg);
