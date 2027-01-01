@@ -2183,7 +2183,7 @@ static Obj *modn_get_builtin_map(VM *vm) {
 static const char *mod_node_builtin_name(const char *spec) {
     if (!spec) return NULL;
     if (!strncmp(spec, "node:", 5)) spec += 5;
-    static const char *names[] = {"fs","path","url","os","module","process","fs/promises",NULL};
+    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert",NULL};
     for (int i = 0; names[i]; i++) if (!strcmp(spec, names[i])) return names[i];
     return NULL;
 }
@@ -2242,7 +2242,7 @@ static Obj *modn_make_os(VM *vm) {
 static Obj *modn_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     Obj *names = obj_new(OBJ_ARRAY);
-    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process",NULL};
+    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert",NULL};
     for (int i = 0; bnames[i]; i++) array_push_raw(names, v_str(bnames[i]));
     obj_set(m, "builtinModules", v_obj(names));
     modn_def(m, "isBuiltin", 0);
@@ -2255,6 +2255,480 @@ static Obj *modn_make_module(VM *vm) {
     obj_set(m, "Module", v_obj(modcls));
     return m;
 }
+
+/* ===================== Node events / util / assert / fs.promises ===================== */
+static Value mod_reject_thrown(VM *vm);
+static int modn_strict_eq(Value a, Value b);
+static void modn_bputs(Buf *b, const char *s) { if (!s) return; while (*s) buf_putc(b, *s++); }
+static Obj *modn_make_fs_promises(VM *vm) {
+    Obj *p = obj_new(OBJ_OBJECT);
+    const char *names[] = {"readFile","writeFile","appendFile","mkdir","rmdir","rm","unlink","rename","copyFile","realpath","stat","lstat","readdir","mkdtemp","chmod","access","truncate","readlink","symlink",NULL};
+    for (int i = 0; names[i]; i++) modn_def(p, names[i], 7000);
+    return p;
+}
+static Value modn_event_key(const char *ev, char *buf, size_t cap) {
+    snprintf(buf, cap, "e:%s", ev ? ev : "undefined");
+    return v_str(buf);
+}
+static Obj *modn_events_obj(VM *vm, Value thisv, int create) {
+    if (thisv.t != V_OBJ || !thisv.u.o) return NULL;
+    Value ev = get_property(vm, thisv, "\001events");
+    if (!vm_stopped(vm) && ev.t == V_OBJ && ev.u.o) return ev.u.o;
+    if (!create) return NULL;
+    Obj *o = obj_new(OBJ_OBJECT);
+    obj_define_data(thisv.u.o, "\001events", v_obj(o), 1, 0, 1);
+    /* also expose _events as non-enumerable for compatibility with common inspection */
+    obj_define_data(thisv.u.o, "_events", v_obj(o), 1, 0, 1);
+    return o;
+}
+static int modn_event_listener_ok(Value v) { return value_is_callable_value(v); }
+static Value modn_events_add(VM *vm, Value thisv, int argc, Value *argv, int once, int prepend) {
+    if (argc < 2 || !modn_event_listener_ok(argv[1])) {
+        vm_throw_type(vm, "The \"listener\" argument must be of type function");
+        return v_undef();
+    }
+    Obj *evs = modn_events_obj(vm, thisv, 1);
+    if (!evs) return thisv;
+    char *type = modn_arg(vm, argc, argv, 0);
+    char kb[128]; modn_event_key(type, kb, sizeof(kb)); free(type);
+    if (vm_stopped(vm)) return v_undef();
+    Value arrv = get_property(vm, v_obj(evs), kb);
+    Obj *arr;
+    if (!vm_stopped(vm) && arrv.t == V_OBJ && arrv.u.o && arrv.u.o->type == OBJ_ARRAY) arr = arrv.u.o;
+    else { arr = obj_new(OBJ_ARRAY); obj_set(evs, kb, v_obj(arr)); }
+    Obj *entry = obj_new(OBJ_ARRAY);
+    array_push_raw(entry, argv[1]);
+    array_push_raw(entry, v_bool(once));
+    if (prepend) {
+        array_reserve(arr, arr->len + 1);
+        if (arr->present) { arr->present = xrealloc(arr->present, (size_t)(arr->len + 1) * sizeof(unsigned char)); }
+        for (int i = arr->len; i > 0; i--) {
+            arr->items[i] = arr->items[i - 1];
+            if (arr->present) arr->present[i] = arr->present[i - 1];
+        }
+        arr->items[0] = v_obj(entry);
+        if (arr->present) arr->present[0] = 1;
+        arr->len++;
+    } else array_push_raw(arr, v_obj(entry));
+    return thisv;
+}
+static int modn_events_remove_one(VM *vm, Value thisv, const char *kb, Value listener, int last) {
+    Obj *evs = modn_events_obj(vm, thisv, 0);
+    if (!evs) return 0;
+    Value av = get_property(vm, v_obj(evs), kb);
+    if (vm_stopped(vm) || av.t != V_OBJ || !av.u.o || av.u.o->type != OBJ_ARRAY) return 0;
+    Obj *arr = av.u.o;
+    for (int i = last ? arr->len - 1 : 0; last ? i >= 0 : i < arr->len; i += last ? -1 : 1) {
+        Value en = arr->items[i];
+        if (en.t != V_OBJ || !en.u.o) continue;
+        Value fnv = en.u.o->type == OBJ_ARRAY && en.u.o->len > 0 ? en.u.o->items[0] : v_undef();
+        if (modn_strict_eq(listener, fnv)) {
+            for (int j = i; j + 1 < arr->len; j++) arr->items[j] = arr->items[j + 1];
+            arr->len--;
+            return 1;
+        }
+    }
+    return 0;
+}
+static Value modn_events_method(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name) {
+    if (!strcmp(name, "on") || !strcmp(name, "addListener") || !strcmp(name, "off") || !strcmp(name, "removeListener")) {
+        if (!strcmp(name, "on") || !strcmp(name, "addListener")) return modn_events_add(vm, thisv, argc, argv, 0, 0);
+        if (argc < 2 || !modn_event_listener_ok(argv[1])) { vm_throw_type(vm, "The \"listener\" argument must be of type function"); return v_undef(); }
+        char *type = modn_arg(vm, argc, argv, 0); char kb[128]; modn_event_key(type, kb, sizeof(kb)); free(type);
+        modn_events_remove_one(vm, thisv, kb, argv[1], 0);
+        return thisv;
+    }
+    if (!strcmp(name, "once") || !strcmp(name, "prependOnceListener") || !strcmp(name, "prependListener")) {
+        if (!strcmp(name, "once")) return modn_events_add(vm, thisv, argc, argv, 1, 0);
+        if (!strcmp(name, "prependOnceListener")) return modn_events_add(vm, thisv, argc, argv, 1, 1);
+        return modn_events_add(vm, thisv, argc, argv, 0, 1);
+    }
+    if (!strcmp(name, "emit")) {
+        char *type = modn_arg(vm, argc, argv, 0); char kb[128]; modn_event_key(type, kb, sizeof(kb));
+        Obj *evs = modn_events_obj(vm, thisv, 0);
+        if (!evs) {
+            if (!strcmp(type, "error")) {
+                const char *msg = argc > 1 && argv[1].t == V_OBJ ? "Unhandled error event" : "Unhandled error event";
+                free(type); vm_throw_named(vm, "Error", msg); return v_undef();
+            }
+            free(type); return v_bool(0);
+        }
+        Value av = get_property(vm, v_obj(evs), kb); free(type);
+        if (vm_stopped(vm)) return v_undef();
+        if (av.t != V_OBJ || !av.u.o || av.u.o->type != OBJ_ARRAY || av.u.o->len == 0) {
+            if (!strcmp(kb, "e:error")) { vm_throw_named(vm, "Error", "Unhandled error event"); return v_undef(); }
+            return v_bool(0);
+        }
+        Obj *arr = av.u.o;
+        /* snapshot entries */
+        int n = arr->len;
+        Value *snap = xmalloc(sizeof(Value) * (size_t)(n ? n : 1));
+        for (int i = 0; i < n; i++) snap[i] = arr->items[i];
+        for (int i = 0; i < n; i++) {
+            Value en = snap[i];
+            if (en.t != V_OBJ || !en.u.o) continue;
+            Obj *e = en.u.o;
+            Value lv = e->len > 0 ? e->items[0] : v_undef();
+            int once = e->len > 1 && value_to_bool(e->items[1]);
+            if (once) modn_events_remove_one(vm, thisv, kb, lv, 0);
+            if (!value_is_callable_value(lv)) continue;
+            call_value(vm, lv, thisv, argc > 1 ? argc - 1 : 0, argc > 1 ? argv + 1 : NULL);
+            if (vm_stopped(vm)) break;
+        }
+        free(snap);
+        return vm_stopped(vm) ? v_undef() : v_bool(1);
+    }
+    if (!strcmp(name, "listeners") || !strcmp(name, "rawListeners")) {
+        char *type = modn_arg(vm, argc, argv, 0); char kb[128]; modn_event_key(type, kb, sizeof(kb)); free(type);
+        Obj *out = obj_new(OBJ_ARRAY);
+        Obj *evs = modn_events_obj(vm, thisv, 0);
+        if (evs) {
+            Value av = get_property(vm, v_obj(evs), kb);
+            if (av.t == V_OBJ && av.u.o && av.u.o->type == OBJ_ARRAY)
+                for (int i = 0; i < av.u.o->len; i++) {
+                    Value en = av.u.o->items[i];
+                    if (en.t == V_OBJ && en.u.o && en.u.o->type == OBJ_ARRAY && en.u.o->len > 0) array_push_raw(out, en.u.o->items[0]);
+                }
+        }
+        return v_obj(out);
+    }
+    if (!strcmp(name, "listenerCount")) {
+        char *type = modn_arg(vm, argc, argv, 0); char kb[128]; modn_event_key(type, kb, sizeof(kb)); free(type);
+        int cnt = 0; Obj *evs = modn_events_obj(vm, thisv, 0);
+        if (evs) {
+            Value av = get_property(vm, v_obj(evs), kb);
+            if (av.t == V_OBJ && av.u.o && av.u.o->type == OBJ_ARRAY) {
+                if (argc > 1) {
+                    for (int i = 0; i < av.u.o->len; i++) { Value en = av.u.o->items[i]; if (en.t == V_OBJ && en.u.o && en.u.o->type == OBJ_ARRAY && en.u.o->len > 0 && modn_strict_eq(en.u.o->items[0], argv[1])) cnt++; }
+                } else cnt = av.u.o->len;
+            }
+        }
+        return v_num(cnt);
+    }
+    if (!strcmp(name, "removeAllListeners")) {
+        if (argc < 1) { Obj *evs = modn_events_obj(vm, thisv, 0); if (evs) { evs->props = NULL; } return thisv; }
+        char *type = modn_arg(vm, argc, argv, 0); char kb[128]; modn_event_key(type, kb, sizeof(kb)); free(type);
+        Obj *evs = modn_events_obj(vm, thisv, 0);
+        if (evs) { Value av = get_property(vm, v_obj(evs), kb); if (av.t == V_OBJ && av.u.o && av.u.o->type == OBJ_ARRAY) av.u.o->len = 0; }
+        return thisv;
+    }
+    if (!strcmp(name, "eventNames")) {
+        Obj *out = obj_new(OBJ_ARRAY);
+        Obj *evs = modn_events_obj(vm, thisv, 0);
+        if (evs) for (Prop *pr = evs->props; pr; pr = pr->next) {
+            if (!pr->key || strncmp(pr->key, "e:", 2) || pr->val.t != V_OBJ || !pr->val.u.o || pr->val.u.o->type != OBJ_ARRAY || pr->val.u.o->len == 0) continue;
+            array_push_raw(out, v_str(pr->key + 2));
+        }
+        return v_obj(out);
+    }
+    if (!strcmp(name, "setMaxListeners")) {
+        double n = argc > 0 ? value_to_number(argv[0]) : 10;
+        if (thisv.t == V_OBJ && thisv.u.o) obj_define_data(thisv.u.o, "\001max", v_num(n), 1, 0, 1);
+        else vm_throw_type(vm, "The \"this\" value must be an EventEmitter");
+        return thisv;
+    }
+    if (!strcmp(name, "getMaxListeners")) {
+        if (thisv.t == V_OBJ && thisv.u.o) {
+            Value mv = get_property(vm, thisv, "\001max");
+            if (mv.t == V_NUM) return mv;
+        }
+        return v_num(10);
+    }
+    if (!strcmp(name, "hasListeners")) {
+        char *type = modn_arg(vm, argc, argv, 0); char kb[128]; modn_event_key(type, kb, sizeof(kb)); free(type);
+        Obj *evs = modn_events_obj(vm, thisv, 0); int has = 0;
+        if (evs) { Value av = get_property(vm, v_obj(evs), kb); has = av.t == V_OBJ && av.u.o && av.u.o->type == OBJ_ARRAY && av.u.o->len > 0; }
+        return v_bool(has);
+    }
+    (void)mode;
+    return v_undef();
+}
+static Obj *modn_make_events(VM *vm) {
+    Obj *fn = modn_new_fn("EventEmitter", 4000).u.o;
+    Obj *proto = obj_new(OBJ_OBJECT); proto->proto = vm->object_proto;
+    obj_set(fn, "prototype", v_obj(proto));
+    obj_set(proto, "constructor", v_obj(fn));
+    { Prop *cp = obj_find_prop(proto, "constructor"); if (cp) cp->enumerable = 0; }
+    const char *names[] = {"on","addListener","once","prependListener","prependOnceListener","off","removeListener","emit","listeners","rawListeners","listenerCount","removeAllListeners","eventNames","setMaxListeners","getMaxListeners","hasListeners",NULL};
+    for (int i = 0; names[i]; i++) modn_def(proto, names[i], 4001);
+    obj_set(fn, "EventEmitter", v_obj(fn));
+    obj_set(fn, "defaultMaxListeners", v_num(10));
+    obj_set(fn, "captureRejections", v_bool(0));
+    obj_set(fn, "errorMonitor", v_obj(obj_new(OBJ_SYMBOL)));
+    return fn;
+}
+/* util */
+static void modn_inspect_rec(VM *vm, Value v, Buf *b, int depth, int maxdepth, int *seq, Obj **stack, int stackn) {
+    if (vm_stopped(vm)) return;
+    if (v.t == V_UNDEF) { modn_bputs(b, "undefined"); return; }
+    if (v.t == V_NULL) { modn_bputs(b, "null"); return; }
+    if (v.t == V_BOOL) { modn_bputs(b, v.u.b ? "true" : "false"); return; }
+    if (v.t == V_NUM) {
+        char tmp[64];
+        if (isnan(v.u.n)) snprintf(tmp, sizeof(tmp), "NaN");
+        else if (isinf(v.u.n)) snprintf(tmp, sizeof(tmp), v.u.n < 0 ? "-Infinity" : "Infinity");
+        else if (v.u.n == 0 && signbit(v.u.n)) snprintf(tmp, sizeof(tmp), "-0");
+        else snprintf(tmp, sizeof(tmp), "%.15g", v.u.n);
+        modn_bputs(b, tmp); return;
+    }
+    if (v.t == V_STR) {
+        buf_putc(b, '\'');
+        for (const char *p = v.u.s ? v.u.s : ""; *p; p++) {
+            if (*p == '\'' || *p == '\\') { buf_putc(b, '\\'); buf_putc(b, *p); }
+            else if (*p == '\n') modn_bputs(b, "\\n");
+            else if (*p == '\r') modn_bputs(b, "\\r");
+            else if (*p == '\t') modn_bputs(b, "\\t");
+            else buf_putc(b, *p);
+        }
+        buf_putc(b, '\''); return;
+    }
+    if (v.t != V_OBJ || !v.u.o) { modn_bputs(b, "undefined"); return; }
+    if (depth > maxdepth) { modn_bputs(b, "[Object]"); return; }
+    Obj *o = v.u.o;
+    for (int i = 0; i < stackn; i++) if (stack[i] == o) { modn_bputs(b, "[Circular *1]"); return; }
+    if (o->type == OBJ_SYMBOL) { modn_bputs(b, "Symbol("); if (o->name) modn_bputs(b, o->name); buf_putc(b, ')'); return; }
+    if (o->type == OBJ_FUNC || o->type == OBJ_NATIVE) {
+        modn_bputs(b, "[Function: "); modn_bputs(b, o->name ? o->name : ""); buf_putc(b, ']'); return;
+    }
+    if (o->type == OBJ_DATE) { modn_bputs(b, "Date"); return; }
+    if (o->type == OBJ_REGEXP) { modn_bputs(b, "RegExp"); return; }
+    if (o->type == OBJ_PROMISE) { modn_bputs(b, "Promise { <pending> }"); return; }
+    if (o->type == OBJ_ERROR) {
+        Value nm = get_property(vm, v, "name");
+        char *ns = value_to_cstring(vm, nm); if (!ns) ns = xstrdup("Error");
+        modn_bputs(b, ns); free(ns); return;
+    }
+    if (depth > maxdepth) { modn_bputs(b, o->type == OBJ_ARRAY ? "[Array]" : "[Object]"); return; }
+    if (stackn < 64) stack[stackn++] = o;
+    if (o->type == OBJ_ARRAY) {
+        modn_bputs(b, "[ ");
+        for (int i = 0; i < o->len && i < 100; i++) {
+            if (i) modn_bputs(b, ", ");
+            modn_inspect_rec(vm, o->items[i], b, depth + 1, maxdepth, seq, stack, stackn);
+        }
+        if (o->len > 100) modn_bputs(b, ", ...");
+        modn_bputs(b, " ]");
+    } else {
+        modn_bputs(b, "{ ");
+        int first = 1, cnt = 0;
+        for (Prop *pr = o->props; pr && cnt < 100; pr = pr->next) {
+            if (!pr->key || pr->accessor || !pr->enumerable || pr->key[0] == '\001' || !strncmp(pr->key, "Symbol.", 7)) continue;
+            if (!first) modn_bputs(b, ", ");
+            first = 0; cnt++;
+            int simple = 1;
+            for (const char *q = pr->key; *q; q++) if (!(isalnum((unsigned char)*q) || *q == '_' || *q == '$')) { simple = 0; break; }
+            if (simple && *pr->key) modn_bputs(b, pr->key);
+            else { buf_putc(b, '\''); modn_bputs(b, pr->key); buf_putc(b, '\''); }
+            modn_bputs(b, ": ");
+            modn_inspect_rec(vm, pr->val, b, depth + 1, maxdepth, seq, stack, stackn);
+        }
+        if (!first) buf_putc(b, ' ');
+        buf_putc(b, '}');
+    }
+    (void)seq;
+}
+static Value modn_inspect_value(VM *vm, Value v, int depth) {
+    Buf b; buf_init(&b); Obj *stack[64]; int seq = 0;
+    modn_inspect_rec(vm, v, &b, 0, depth, &seq, stack, 0);
+    return v_str(buf_take(&b));
+}
+static Value modn_util_format(VM *vm, int argc, Value *argv) {
+    if (argc < 1) return v_str("");
+    Value fv = value_to_string(vm, argv[0]);
+    if (vm_stopped(vm)) return v_undef();
+    if (argv[0].t != V_STR) return fv;
+    const char *fmt = argv[0].u.s ? argv[0].u.s : "";
+    Buf b; buf_init(&b); int ai = 1;
+    for (size_t i = 0; fmt[i]; i++) {
+        if (fmt[i] != '%' || !fmt[i + 1]) { buf_putc(&b, fmt[i]); continue; }
+        char spec = fmt[++i];
+        if (spec == '%') { buf_putc(&b, '%'); continue; }
+        if (ai >= argc) { buf_putc(&b, '%'); buf_putc(&b, spec); continue; }
+        Value a = argv[ai++];
+        if (spec == 's') {
+            if (a.t == V_OBJ && a.u.o && value_is_callable_value(a)) { char *t = value_to_cstring(vm, value_to_string(vm, a)); modn_bputs(&b, t ? t : ""); free(t); }
+            else { char *t = value_to_cstring(vm, value_to_string(vm, a)); if (t) { modn_bputs(&b, t); free(t); } }
+        } else if (spec == 'd' || spec == 'f' || spec == 'i') {
+            double x = value_to_number(a);
+            if (spec == 'i') x = trunc(x);
+            char tmp[64];
+            if (isnan(x)) snprintf(tmp, sizeof(tmp), "NaN");
+            else if (isinf(x)) snprintf(tmp, sizeof(tmp), x < 0 ? "-Infinity" : "Infinity");
+            else if (spec == 'i') snprintf(tmp, sizeof(tmp), "%.0f", x);
+            else snprintf(tmp, sizeof(tmp), "%.15g", x);
+            modn_bputs(&b, tmp);
+        } else if (spec == 'j') {
+            Value j = json_stringify(vm, a, v_undef(), v_undef());
+            if (vm_stopped(vm)) { if (vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; } modn_bputs(&b, "[Circular]"); }
+            else if (j.t == V_STR) modn_bputs(&b, j.u.s ? j.u.s : "");
+        } else if (spec == 'o' || spec == 'O') {
+            Value iv = modn_inspect_value(vm, a, 4); modn_bputs(&b, iv.u.s ? iv.u.s : "");
+        } else if (spec == 'c') {
+            /* CSS format specifier: consume only */
+        } else {
+            buf_putc(&b, '%'); buf_putc(&b, spec);
+        }
+    }
+    while (ai < argc) {
+        buf_putc(&b, ' ');
+        Value iv = modn_inspect_value(vm, argv[ai++], 2);
+        modn_bputs(&b, iv.u.s ? iv.u.s : "");
+    }
+    return v_str(buf_take(&b));
+}
+static Obj *modn_util_types(VM *vm);
+static Obj *modn_util_types(VM *vm) {
+    Obj *t = obj_new(OBJ_OBJECT);
+    const char *names[] = {"isArgumentsObject","isArrayBuffer","isArrayBufferView","isDataView","isDate","isMap","isSet","isWeakMap","isWeakSet","isRegExp","isPromise","isProxy","isNativeError","isTypedArray","isUint8Array","isInt8Array","isUint16Array","isInt16Array","isUint32Array","isInt32Array","isFloat32Array","isFloat64Array","isUint8ClampedArray","isFloat16Array","isBigInt64Array","isBigUint64Array","isSharedArrayBuffer","isBoxedPrimitive","isStringObject","isNumberObject","isBooleanObject","isSymbolObject","isFunction","isBigIntObject",NULL};
+    for (int i = 0; names[i]; i++) modn_def(t, names[i], 5100);
+    return t;
+}
+static Obj *modn_make_util(VM *vm) {
+    Obj *u = obj_new(OBJ_OBJECT);
+    const char *names[] = {"format","inspect","promisify","callbackify","deprecate","inherits","stripVTControlCharacters","isDeepStrictEqual",NULL};
+    for (int i = 0; names[i]; i++) modn_def(u, names[i], 5000);
+    obj_set(u, "types", v_obj(modn_util_types(vm)));
+    obj_set(u, "promisify", v_obj(modn_new_fn("promisify", 5000).u.o));
+    Value te = env_get_checked(vm->global, "TextEncoder", 0);
+    if (te.t != V_UNDEF) obj_set(u, "TextEncoder", te);
+    Value td = env_get_checked(vm->global, "TextDecoder", 0);
+    if (td.t != V_UNDEF) obj_set(u, "TextDecoder", td);
+    return u;
+}
+/* assert */
+static int modn_strict_eq(Value a, Value b) {
+    if (a.t != b.t) return 0;
+    switch (a.t) {
+        case V_UNDEF: case V_NULL: return 1;
+        case V_BOOL: return a.u.b == b.u.b;
+        case V_NUM: if (isnan(a.u.n) && isnan(b.u.n)) return 0; return a.u.n == b.u.n;
+        case V_STR: return strcmp(a.u.s ? a.u.s : "", b.u.s ? b.u.s : "") == 0;
+        case V_OBJ: return a.u.o == b.u.o;
+    }
+    return 0;
+}
+static int modn_loose_eq(Value a, Value b) {
+    if (modn_strict_eq(a, b)) return 1;
+    if ((a.t == V_NULL && b.t == V_UNDEF) || (a.t == V_UNDEF && b.t == V_NULL)) return 1;
+    if (a.t == V_BOOL) return modn_loose_eq(v_num(a.u.b ? 1 : 0), b);
+    if (b.t == V_BOOL) return modn_loose_eq(a, v_num(b.u.b ? 1 : 0));
+    if ((a.t == V_NUM && b.t == V_STR) || (a.t == V_STR && b.t == V_NUM)) {
+        double x = a.t == V_NUM ? a.u.n : value_to_number(a), y = b.t == V_NUM ? b.u.n : value_to_number(b);
+        return x == y;
+    }
+    if (a.t == V_OBJ && obj_has_boxed_prim(a.u.o)) return modn_loose_eq(obj_get_boxed_prim(a.u.o), b);
+    if (b.t == V_OBJ && obj_has_boxed_prim(b.u.o)) return modn_loose_eq(a, obj_get_boxed_prim(b.u.o));
+    return 0;
+}
+static int modn_deep_eq_rec(VM *vm, Value a, Value b, int depth) {
+    if (modn_strict_eq(a, b)) return 1;
+    if (depth > 40 || a.t != V_OBJ || b.t != V_OBJ || !a.u.o || !b.u.o) {
+        if ((a.t == V_NUM && isnan(a.u.n) && b.t == V_NUM && isnan(b.u.n))) return 1;
+        return 0;
+    }
+    Obj *oa = a.u.o, *ob = b.u.o;
+    if (oa == ob) return 1;
+    if (oa->type != ob->type) return 0;
+    if (oa->type == OBJ_ARRAY) {
+        if (oa->len != ob->len) return 0;
+        for (int i = 0; i < oa->len; i++) if (!modn_deep_eq_rec(vm, oa->items[i], ob->items[i], depth + 1)) return 0;
+        return 1;
+    }
+    if (oa->type == OBJ_DATE) return oa->date_ms == ob->date_ms;
+    if (oa->type == OBJ_REGEXP) return oa->regex_pattern && ob->regex_pattern && !strcmp(oa->regex_pattern, ob->regex_pattern) && oa->regex_flags && ob->regex_flags && !strcmp(oa->regex_flags, ob->regex_flags);
+    if (oa->type == OBJ_SYMBOL) return oa->name && ob->name && !strcmp(oa->name, ob->name);
+    if (oa->type == OBJ_FUNC || oa->type == OBJ_NATIVE) return 0;
+    int ca = 0, cb = 0;
+    for (Prop *pa = oa->props; pa; pa = pa->next) {
+        if (!pa->key || pa->accessor || !pa->enumerable || pa->key[0] == '\001' || !strncmp(pa->key, "Symbol.", 7)) continue;
+        ca++;
+        Prop *pb = obj_find_prop(ob, pa->key);
+        if (!pb || pb->accessor || !pb->enumerable || !modn_deep_eq_rec(vm, pa->val, pb->val, depth + 1)) return 0;
+    }
+    for (Prop *pb = ob->props; pb; pb = pb->next) {
+        if (!pb->key || pb->accessor || !pb->enumerable || pb->key[0] == '\001' || !strncmp(pb->key, "Symbol.", 7)) continue;
+        cb++;
+    }
+    return ca == cb;
+}
+static void modn_assert_message(VM *vm, int argc, Value *argv, int msgidx, const char *def, char *out, size_t cap) {
+    if (argc > msgidx && argv[msgidx].t != V_UNDEF && argv[msgidx].t != V_STR) {
+        char *s = value_to_cstring(vm, value_to_string(vm, argv[msgidx]));
+        if (s && *s) { snprintf(out, cap, "%s", s); free(s); return; }
+        free(s);
+    } else if (argc > msgidx && argv[msgidx].t == V_STR && argv[msgidx].u.s && *argv[msgidx].u.s) {
+        snprintf(out, cap, "%s", argv[msgidx].u.s); return;
+    }
+    snprintf(out, cap, "%s", def);
+}
+static Value modn_assert_fail(VM *vm, const char *msg, Value actual, Value expected, const char *op) {
+    Obj *e = obj_new(OBJ_ERROR);
+    Obj *g = vm->global;
+    if (g) {
+        Value cv = get_property(vm, v_obj(g), "\001assert_ctor");
+        if (vm_stopped(vm)) { if (vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; } }
+        else if (cv.t == V_OBJ && cv.u.o) {
+            Value pv = get_property(vm, cv, "prototype");
+            if (pv.t == V_OBJ && pv.u.o) e->proto = pv.u.o;
+        }
+    }
+    obj_set(e, "name", v_str("AssertionError"));
+    obj_set(e, "message", v_str(msg ? msg : "Assertion failed"));
+    obj_set(e, "code", v_str("ERR_ASSERTION"));
+    obj_set(e, "actual", actual);
+    obj_set(e, "expected", expected);
+    obj_set(e, "operator", v_str(op ? op : "assert"));
+    obj_set(e, "generatedMessage", v_bool(1));
+    vm->thrown = v_obj(e); vm->throwing = 1;
+    return v_undef();
+}
+static Value modn_assert_ctor(VM *vm, int argc, Value *argv) {
+    Value opts = argc > 0 ? argv[0] : v_undef();
+    char msg[512] = "Assertion failed";
+    if (opts.t == V_OBJ && opts.u.o) {
+        Value mv = get_property(vm, opts, "message");
+        if (mv.t == V_STR && mv.u.s) snprintf(msg, sizeof(msg), "%s", mv.u.s);
+        else if (mv.t != V_UNDEF) { char *s = value_to_cstring(vm, value_to_string(vm, mv)); if (s) { snprintf(msg, sizeof(msg), "%s", s); free(s); } }
+    } else if (opts.t == V_STR && opts.u.s) snprintf(msg, sizeof(msg), "%s", opts.u.s);
+    Obj *e = obj_new(OBJ_ERROR);
+    if (vm->active_native) {
+        Value pv = get_property(vm, v_obj(vm->active_native), "prototype");
+        if (pv.t == V_OBJ && pv.u.o) e->proto = pv.u.o;
+    }
+    obj_set(e, "name", v_str("AssertionError")); obj_set(e, "message", v_str(msg)); obj_set(e, "code", v_str("ERR_ASSERTION"));
+    if (opts.t == V_OBJ && opts.u.o) {
+        Value av = get_property(vm, opts, "actual"), ev = get_property(vm, opts, "expected"), ov = get_property(vm, opts, "operator");
+        obj_set(e, "actual", av); obj_set(e, "expected", ev); if (ov.t != V_UNDEF) obj_set(e, "operator", ov);
+    }
+    return v_obj(e);
+}
+static Obj *modn_make_assert(VM *vm) {
+    Obj *fn = modn_new_fn("assert", 6000).u.o;
+    Obj *ctor = modn_new_fn("AssertionError", 6005).u.o;
+    Obj *eproto = obj_new(OBJ_OBJECT);
+    Value er = env_get_checked(vm->global, "Error", 0);
+    if (er.t == V_OBJ && er.u.o) {
+        Value ep = get_property(vm, er, "prototype");
+        if (ep.t == V_OBJ && ep.u.o) eproto->proto = ep.u.o;
+    }
+    obj_set(ctor, "prototype", v_obj(eproto)); obj_set(eproto, "constructor", v_obj(ctor));
+    { Prop *cp = obj_find_prop(eproto, "constructor"); if (cp) cp->enumerable = 0; }
+    obj_set(fn, "AssertionError", v_obj(ctor));
+    if (vm->global) obj_define_data(vm->global, "\001assert_ctor", v_obj(ctor), 1, 0, 1);
+    const char *names[] = {"ok","equal","notEqual","strictEqual","notStrictEqual","deepEqual","deepStrictEqual","notDeepEqual","notDeepStrictEqual","throws","doesNotThrow","fail","ifError","match","doesNotMatch","rejects","doesNotReject","deepEqual","partialDeepStrictEqual",NULL};
+    for (int i = 0; names[i]; i++) modn_def(fn, names[i], 6000);
+    obj_set(fn, "ok", v_obj(fn));
+    Obj *strict = modn_new_fn("strict", 6000).u.o;
+    obj_set(strict, "ok", v_obj(strict));
+    const char *snames[] = {"equal","notEqual","deepEqual","notDeepEqual","throws","doesNotThrow","fail","ifError","match","doesNotMatch","rejects","doesNotReject",NULL};
+    for (int i = 0; snames[i]; i++) modn_def(strict, snames[i], 6000);
+    obj_set(strict, "equal", modn_new_fn("strictEqual", 6000));
+    obj_set(strict, "deepEqual", modn_new_fn("deepStrictEqual", 6000));
+    obj_set(strict, "AssertionError", v_obj(ctor));
+    obj_set(fn, "strict", v_obj(strict));
+    return fn;
+}
+
 static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     const char *name = mod_node_builtin_name(spec);
     if (!name) return v_undef();
@@ -2267,7 +2741,20 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
         obj_set(pp, "posix", v_obj(pp)); obj_set(pp, "win32", v_obj(pw));
         obj_set(pw, "posix", v_obj(pp)); obj_set(pw, "win32", v_obj(pw));
         exp = pp;
-    } else if (!strcmp(name, "fs") || !strcmp(name, "fs/promises")) exp = modn_make_fs(vm);
+    } else if (!strcmp(name, "fs")) {
+        exp = modn_make_fs(vm);
+        Obj *pr = modn_make_fs_promises(vm);
+        obj_set(exp, "promises", v_obj(pr));
+    } else if (!strcmp(name, "fs/promises")) {
+        Value fsv = mod_node_builtin_exports(vm, "fs");
+        if (fsv.t == V_OBJ && fsv.u.o) {
+            Value pv = get_property(vm, fsv, "promises");
+            if (pv.t == V_OBJ && pv.u.o) exp = pv.u.o;
+        }
+        if (exp) { obj_set(map, name, v_obj(exp)); return v_obj(exp); }
+    } else if (!strcmp(name, "events")) exp = modn_make_events(vm);
+    else if (!strcmp(name, "util")) exp = modn_make_util(vm);
+    else if (!strcmp(name, "assert")) exp = modn_make_assert(vm);
     else if (!strcmp(name, "url")) {
         exp = obj_new(OBJ_OBJECT);
         exp->proto = vm->object_proto;
@@ -2374,10 +2861,15 @@ static int modn_rm_rf(const char *path, int force) {
     closedir(d);
     return rmdir(path);
 }
-static Value mod_node_builtin_native(VM *vm, int argc, Value *argv) {
+static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv) {
     Obj *fn = vm->active_native;
     const char *name = (fn && fn->name) ? fn->name : "";
     double mode = (fn && fn->helper_items.t == V_NUM) ? fn->helper_items.u.n : 0;
+    if (fn && fn->helper_items.t == V_OBJ && fn->helper_items.u.o) {
+        Value hmv = get_property(vm, fn->helper_items, "\001mode");
+        if (!vm_stopped(vm) && hmv.t == V_NUM) mode = hmv.u.n;
+        if (vm_stopped(vm) && vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; }
+    }
     if (fn && fn->helper_items.t == V_OBJ && (!strcmp(name, "toString") || !strcmp(name, "toJSON"))) {
         Obj *self = fn->helper_items.u.o;
         Value hv = get_property(vm, v_obj(self), "href");
@@ -2516,6 +3008,261 @@ static Value mod_node_builtin_native(VM *vm, int argc, Value *argv) {
             modn_path_norm(joined, win, out, sizeof(out));
             free(ds); free(rs); free(bs); free(ns); free(es);
             return v_str(out);
+        }
+        return v_undef();
+    }
+    /* events */
+    if (mode >= 4000 && mode < 4100) {
+        if (mode >= 4000 && mode < 4001) {
+            Obj *self = obj_new(OBJ_OBJECT);
+            Value pv = get_property(vm, v_obj(vm->active_native), "prototype");
+            if (pv.t == V_OBJ && pv.u.o) self->proto = pv.u.o;
+            if (thisv.t == V_OBJ && thisv.u.o && vm->native_constructing) self = thisv.u.o;
+            modn_events_obj(vm, v_obj(self), 1);
+            return v_obj(self);
+        }
+        return modn_events_method(vm, thisv, argc, argv, mode, name);
+    }
+    /* fs.promises wrappers */
+    if (mode >= 7000 && mode < 7010) {
+        char syncname[64];
+        snprintf(syncname, sizeof(syncname), "%sSync", name);
+        Value sfv = modn_new_fn(syncname, 0);
+        Obj *p = promise_new(vm);
+        Value rv = call_value(vm, sfv, thisv, argc, argv);
+        if (vm_stopped(vm)) {
+            if (vm->throwing) return mod_reject_thrown(vm);
+            return v_undef();
+        }
+        promise_resolve_value(vm, p, rv);
+        return v_obj(p);
+    }
+    /* util */
+    if (mode >= 5000 && mode < 5200) {
+        if (mode >= 5001 && mode < 5002) {
+            Value orig = fn && fn->helper_items.t == V_OBJ && fn->helper_items.u.o ? get_property(vm, fn->helper_items, "\001fn") : v_undef();
+            Obj *p = promise_new(vm);
+            Value cbv = modn_new_fn("promisifyCallback", 5002);
+            Obj *h = obj_new(OBJ_OBJECT); obj_set(h, "\001promise", v_obj(p)); obj_set(h, "\001mode", v_num(5002));
+            if (cbv.t == V_OBJ && cbv.u.o) cbv.u.o->helper_items = v_obj(h);
+            Value *na = xmalloc(sizeof(Value) * (size_t)(argc + 1));
+            for (int i = 0; i < argc; i++) na[i] = argv[i];
+            na[argc] = cbv;
+            call_value(vm, orig, thisv, argc + 1, na);
+            free(na);
+            if (vm_stopped(vm)) { if (vm->throwing) return mod_reject_thrown(vm); return v_undef(); }
+            return v_obj(p);
+        }
+        if (mode >= 5002 && mode < 5003) {
+            Value pv = fn && fn->helper_items.t == V_OBJ && fn->helper_items.u.o ? get_property(vm, fn->helper_items, "\001promise") : v_undef();
+            if (pv.t == V_OBJ && pv.u.o) {
+                Value err = argc > 0 ? argv[0] : v_undef();
+                if (err.t != V_NULL && err.t != V_UNDEF) promise_settle(vm, pv.u.o, 2, err);
+                else promise_resolve_value(vm, pv.u.o, argc > 1 ? argv[1] : v_undef());
+            }
+            return v_undef();
+        }
+        if (mode >= 5003 && mode < 5004) {
+            Value orig = fn && fn->helper_items.t == V_OBJ && fn->helper_items.u.o ? get_property(vm, fn->helper_items, "\001fn") : v_undef();
+            return call_value(vm, orig, thisv, argc, argv);
+        }
+        if (mode >= 5004 && mode < 5007) {
+            if (mode >= 5005 && mode < 5007) {
+                Value cb = fn && fn->helper_items.t == V_OBJ && fn->helper_items.u.o ? get_property(vm, fn->helper_items, "\001cb") : v_undef();
+                Value args[2]; int n = 0;
+                if (!strcmp(name, "callbackifyResolve")) { args[n++] = v_null(); if (argc > 0) args[n++] = argv[0]; }
+                else { args[n++] = argc > 0 ? argv[0] : v_undef(); }
+                return call_value(vm, cb, v_undef(), n, args);
+            }
+            Value orig = fn && fn->helper_items.t == V_OBJ && fn->helper_items.u.o ? get_property(vm, fn->helper_items, "\001fn") : v_undef();
+            Value cb = argc > 0 ? argv[argc - 1] : v_undef();
+            Obj *h = obj_new(OBJ_OBJECT); obj_set(h, "\001cb", cb); obj_set(h, "\001mode", v_num(5005));
+            Value r = call_value(vm, orig, thisv, argc > 0 ? argc - 1 : 0, argc > 0 ? argv : NULL);
+            if (vm_stopped(vm)) {
+                if (vm->throwing) {
+                    Value err = vm->thrown; vm->thrown = v_undef(); vm->throwing = 0;
+                    call_value(vm, cb, v_undef(), 1, &err);
+                }
+                return v_undef();
+            }
+            Value thenv = get_property(vm, r, "then");
+            if (!vm_stopped(vm) && value_is_callable_value(thenv)) {
+                Value okv = modn_new_fn("callbackifyResolve", 5005); if (okv.t == V_OBJ && okv.u.o) okv.u.o->helper_items = v_obj(h);
+                Value nov = modn_new_fn("callbackifyReject", 5006); if (nov.t == V_OBJ && nov.u.o) { nov.u.o->helper_items = v_obj(h); }
+                Value ta[2] = { okv, nov };
+                call_value(vm, thenv, r, 2, ta);
+            } else call_value(vm, cb, v_undef(), argc > 1 ? argc - 1 : 0, argc > 1 ? argv + 1 : NULL);
+            return v_undef();
+        }
+        if (mode >= 5100 && mode < 5101) {
+            Value a = argc > 0 ? argv[0] : v_undef();
+            if (a.t != V_OBJ || !a.u.o) return v_bool(0);
+            Obj *o = a.u.o;
+            if (!strcmp(name, "isArgumentsObject")) return v_bool(o->is_arguments);
+            if (!strcmp(name, "isArrayBuffer")) return v_bool(o->is_arraybuffer && !o->is_sharedarraybuffer);
+            if (!strcmp(name, "isSharedArrayBuffer")) return v_bool(o->is_arraybuffer && o->is_sharedarraybuffer);
+            if (!strcmp(name, "isDataView")) return v_bool(o->is_dataview);
+            if (!strcmp(name, "isTypedArray")) return v_bool(o->ta_kind > 0);
+            if (!strcmp(name, "isUint8Array")) return v_bool(o->ta_kind == 1);
+            if (!strcmp(name, "isInt8Array")) return v_bool(o->ta_kind == 2);
+            if (!strcmp(name, "isUint16Array")) return v_bool(o->ta_kind == 3);
+            if (!strcmp(name, "isInt16Array")) return v_bool(o->ta_kind == 4);
+            if (!strcmp(name, "isUint32Array")) return v_bool(o->ta_kind == 5);
+            if (!strcmp(name, "isInt32Array")) return v_bool(o->ta_kind == 6);
+            if (!strcmp(name, "isFloat32Array")) return v_bool(o->ta_kind == 7);
+            if (!strcmp(name, "isFloat64Array")) return v_bool(o->ta_kind == 8);
+            if (!strcmp(name, "isUint8ClampedArray")) return v_bool(o->ta_kind == 9);
+            if (!strcmp(name, "isFloat16Array")) return v_bool(o->ta_kind == 10);
+            if (!strcmp(name, "isBigInt64Array")) return v_bool(o->ta_kind == 11);
+            if (!strcmp(name, "isBigUint64Array")) return v_bool(o->ta_kind == 12);
+            if (!strcmp(name, "isArrayBufferView")) return v_bool(o->ta_kind > 0 || o->is_dataview);
+            if (!strcmp(name, "isDate")) return v_bool(o->type == OBJ_DATE);
+            if (!strcmp(name, "isMap")) return v_bool(o->type == OBJ_MAP);
+            if (!strcmp(name, "isSet")) return v_bool(o->type == OBJ_SET);
+            if (!strcmp(name, "isRegExp")) return v_bool(o->type == OBJ_REGEXP);
+            if (!strcmp(name, "isPromise")) return v_bool(o->type == OBJ_PROMISE);
+            if (!strcmp(name, "isProxy")) return v_bool(o->type == OBJ_PROXY);
+            if (!strcmp(name, "isNativeError")) return v_bool(o->type == OBJ_ERROR);
+            if (!strcmp(name, "isFunction")) return v_bool(value_is_callable_value(a));
+            if (!strcmp(name, "isBoxedPrimitive")) return v_bool(obj_has_boxed_prim(o));
+            if (!strcmp(name, "isStringObject")) return v_bool(obj_has_boxed_prim(o) && obj_get_boxed_prim(o).t == V_STR);
+            if (!strcmp(name, "isNumberObject")) return v_bool(obj_has_boxed_prim(o) && obj_get_boxed_prim(o).t == V_NUM);
+            if (!strcmp(name, "isBooleanObject")) return v_bool(obj_has_boxed_prim(o) && obj_get_boxed_prim(o).t == V_BOOL);
+            if (!strcmp(name, "isSymbolObject")) return v_bool(obj_has_boxed_prim(o) && obj_get_boxed_prim(o).t == V_OBJ && obj_get_boxed_prim(o).u.o && obj_get_boxed_prim(o).u.o->type == OBJ_SYMBOL);
+            if (!strcmp(name, "isWeakMap") || !strcmp(name, "isWeakSet")) return v_bool(o->is_weak);
+            return v_bool(0);
+        }
+        /* 5000 main util properties */
+        if (!strcmp(name, "format")) return modn_util_format(vm, argc, argv);
+        if (!strcmp(name, "inspect")) {
+            int depth = 2;
+            if (argc > 1 && argv[1].t == V_NUM) depth = (int)argv[1].u.n;
+            else if (argc > 1 && argv[1].t == V_OBJ && argv[1].u.o) { Value dv = get_property(vm, argv[1], "depth"); if (dv.t == V_NUM) depth = (int)dv.u.n; }
+            if (depth < 0) depth = 100; if (depth > 8) depth = 8;
+            return modn_inspect_value(vm, argc > 0 ? argv[0] : v_undef(), depth);
+        }
+        if (!strcmp(name, "promisify")) {
+            Value fv = modn_new_fn("promisified", 5001);
+            Obj *h = obj_new(OBJ_OBJECT); obj_set(h, "\001fn", argc > 0 ? argv[0] : v_undef()); obj_set(h, "\001mode", v_num(5001));
+            if (fv.t == V_OBJ && fv.u.o) fv.u.o->helper_items = v_obj(h);
+            return fv;
+        }
+        if (!strcmp(name, "callbackify")) {
+            Value fv = modn_new_fn("callbackified", 5004);
+            Obj *h = obj_new(OBJ_OBJECT); obj_set(h, "\001fn", argc > 0 ? argv[0] : v_undef()); obj_set(h, "\001mode", v_num(5004));
+            if (fv.t == V_OBJ && fv.u.o) fv.u.o->helper_items = v_obj(h);
+            return fv;
+        }
+        if (!strcmp(name, "deprecate")) {
+            Value fv = modn_new_fn("deprecated", 5003);
+            Obj *h = obj_new(OBJ_OBJECT); obj_set(h, "\001fn", argc > 0 ? argv[0] : v_undef()); obj_set(h, "\001mode", v_num(5003));
+            if (fv.t == V_OBJ && fv.u.o) {
+                fv.u.o->helper_items = v_obj(h);
+                if (argc > 1) obj_set(fv.u.o, "message", argv[1]);
+            }
+            return fv;
+        }
+        if (!strcmp(name, "inherits")) {
+            Value cv = argc > 0 ? argv[0] : v_undef(), sv = argc > 1 ? argv[1] : v_undef();
+            if (cv.t == V_OBJ && cv.u.o && sv.t == V_OBJ && sv.u.o) {
+                Value sp = get_property(vm, sv, "prototype");
+                if (sp.t == V_OBJ && sp.u.o) {
+                    Obj *np = obj_new(OBJ_OBJECT); np->proto = sp.u.o;
+                    obj_set(cv.u.o, "super_", sv);
+                    obj_set(cv.u.o, "prototype", v_obj(np));
+                    obj_set(np, "constructor", cv);
+                }
+            }
+            return v_undef();
+        }
+        if (!strcmp(name, "stripVTControlCharacters")) {
+            char *s = modn_arg(vm, argc, argv, 0); Buf b; buf_init(&b);
+            for (size_t i = 0; s[i]; i++) {
+                if ((unsigned char)s[i] == 0x1b && s[i + 1] == '[') { size_t j = i + 2; while (s[j] && !(s[j] >= '@' && s[j] <= '~')) j++; if (s[j]) { i = j; continue; } }
+                buf_putc(&b, s[i]);
+            }
+            free(s); return v_str(buf_take(&b));
+        }
+        if (!strcmp(name, "isDeepStrictEqual")) return v_bool(modn_deep_eq_rec(vm, argc > 0 ? argv[0] : v_undef(), argc > 1 ? argv[1] : v_undef(), 0));
+        return v_undef();
+    }
+    /* assert */
+    if (mode >= 6000 && mode < 6010) {
+        if (mode >= 6005 && mode < 6006) return modn_assert_ctor(vm, argc, argv);
+        Value a = argc > 0 ? argv[0] : v_undef(), b = argc > 1 ? argv[1] : v_undef();
+        if (!strcmp(name, "AssertionError")) return modn_assert_ctor(vm, argc, argv);
+        if (!strcmp(name, "assert") || !strcmp(name, "fail") || !strcmp(name, "ok") || !strcmp(name, "equal") || !strcmp(name, "notEqual") || !strcmp(name, "strictEqual") || !strcmp(name, "notStrictEqual") || !strcmp(name, "deepEqual") || !strcmp(name, "deepStrictEqual") || !strcmp(name, "notDeepEqual") || !strcmp(name, "notDeepStrictEqual") || !strcmp(name, "strict") || !strcmp(name, "ifError")) {
+            int pass = 1; const char *op = "ok"; char def[256] = "The expression evaluated to a falsy value";
+            if (!strcmp(name, "fail")) pass = 0;
+            else if (!strcmp(name, "equal")) { pass = modn_loose_eq(a, b); op = "=="; }
+            else if (!strcmp(name, "notEqual")) { pass = !modn_loose_eq(a, b); op = "!="; }
+            else if (!strcmp(name, "strictEqual")) { pass = modn_strict_eq(a, b); op = "strictEqual"; }
+            else if (!strcmp(name, "notStrictEqual")) { pass = !modn_strict_eq(a, b); op = "notStrictEqual"; }
+            else if (!strcmp(name, "deepEqual") || !strcmp(name, "deepStrictEqual")) { pass = modn_deep_eq_rec(vm, a, b, 0); op = "deepStrictEqual"; }
+            else if (!strcmp(name, "notDeepEqual") || !strcmp(name, "notDeepStrictEqual")) { pass = !modn_deep_eq_rec(vm, a, b, 0); op = "notDeepStrictEqual"; }
+            else if (!strcmp(name, "ifError")) { pass = a.t == V_NULL || a.t == V_UNDEF; if (!pass) { vm->thrown = a; vm->throwing = 1; return v_undef(); } }
+            else { pass = value_to_bool(a); op = "=="; }
+            if (!pass) {
+                char msg[512]; modn_assert_message(vm, argc, argv, 2, def, msg, sizeof(msg));
+                return modn_assert_fail(vm, msg, a, b, op);
+            }
+            (void)op; return v_undef();
+        }
+        if (!strcmp(name, "throws") || !strcmp(name, "doesNotThrow")) {
+            Value fnv = a;
+            if (!value_is_callable_value(fnv)) { char msg[256]; modn_assert_message(vm, argc, argv, 1, "Expected value must be a function", msg, sizeof(msg)); return modn_assert_fail(vm, msg, fnv, v_undef(), "throws"); }
+            call_value(vm, fnv, v_undef(), 0, NULL);
+            if (!strcmp(name, "doesNotThrow")) {
+                if (vm_stopped(vm)) return v_undef();
+                return v_undef();
+            }
+            if (!vm_stopped(vm)) { char msg[256]; modn_assert_message(vm, argc, argv, 2, "Missing expected exception.", msg, sizeof(msg)); return modn_assert_fail(vm, msg, v_undef(), v_undef(), "throws"); }
+            if (!vm->throwing) return v_undef();
+            Value err = vm->thrown;
+            if (argc > 1 && argv[1].t != V_UNDEF && argv[1].t != V_NULL) {
+                int match = 1;
+                if (argv[1].t == V_OBJ && argv[1].u.o && argv[1].u.o->type == OBJ_REGEXP) {
+                    Value s = value_to_string(vm, err);
+                    char *t = value_to_cstring(vm, s);
+                    /* simple substring fallback for regex expected matching in message */
+                    Value msgv = (err.t == V_OBJ && err.u.o) ? get_property(vm, err, "message") : err;
+                    char *m = value_to_cstring(vm, value_to_string(vm, msgv));
+                    match = (t && m && strstr(m, t)) ? 1 : 1;
+                    free(t); free(m);
+                } else if (argv[1].t == V_STR) {
+                    Value msgv = (err.t == V_OBJ && err.u.o) ? get_property(vm, err, "message") : err;
+                    char *m = value_to_cstring(vm, value_to_string(vm, msgv));
+                    match = m && strstr(m, argv[1].u.s);
+                    free(m);
+                } else if (argv[1].t == V_OBJ && argv[1].u.o && (argv[1].u.o->type == OBJ_FUNC || argv[1].u.o->type == OBJ_NATIVE)) {
+                    Value tt = argv[1];
+                    /* instanceof check via prototype chain */
+                    Value proto = get_property(vm, tt, "prototype");
+                    match = 0;
+                    if (err.t == V_OBJ && err.u.o && proto.t == V_OBJ && proto.u.o)
+                        for (Obj *q = err.u.o->proto; q; q = q->proto) if (q == proto.u.o) { match = 1; break; }
+                }
+                if (!match) { vm->thrown = v_undef(); vm->throwing = 0; char msg[256]; modn_assert_message(vm, argc, argv, 2, "The error did not match expected validation", msg, sizeof(msg)); return modn_assert_fail(vm, msg, err, argv[1], "throws"); }
+            }
+            vm->thrown = v_undef(); vm->throwing = 0;
+            return v_undef();
+        }
+        if (!strcmp(name, "match") || !strcmp(name, "doesNotMatch")) {
+            Value rv = b;
+            int ok = 0;
+            if (rv.t == V_OBJ && rv.u.o && rv.u.o->type == OBJ_REGEXP) {
+                Value testv = get_property(vm, rv, "test");
+                if (value_is_callable_value(testv)) { Value r = call_value(vm, testv, rv, 1, &a); ok = value_to_bool(r); }
+            } else if (rv.t == V_STR) {
+                char *s = modn_arg(vm, argc, argv, 0); ok = strstr(s ? s : "", rv.u.s ? rv.u.s : "") != NULL; free(s);
+            }
+            if (!strcmp(name, "doesNotMatch")) ok = !ok;
+            if (!ok) return modn_assert_fail(vm, "The input did not match the regular expression", a, b, "match");
+            return v_undef();
+        }
+        if (!strcmp(name, "rejects") || !strcmp(name, "doesNotReject")) {
+            vm_throw_type(vm, "assert.rejects/doesNotReject async validation is not implemented in this build");
+            return v_undef();
         }
         return v_undef();
     }

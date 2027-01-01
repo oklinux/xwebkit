@@ -10027,7 +10027,7 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
     }
     case B_CJS_REQUIRE: return mod_cjs_require_native(vm, argc, argv);
     case B_CJS_REQUIRE_RESOLVE: return mod_cjs_require_resolve_native(vm, argc, argv);
-    case B_NODE_BUILTIN: return mod_node_builtin_native(vm, argc, argv);
+    case B_NODE_BUILTIN: return mod_node_builtin_native(vm, thisv, argc, argv);
     case B_GC_COLLECT: if (vm) vm->gc_requested = 1; return v_undef();
     case B_GC_STATS: {
         Obj *o = obj_new(OBJ_OBJECT);
