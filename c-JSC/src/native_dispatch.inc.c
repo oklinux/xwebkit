@@ -20507,6 +20507,19 @@ double w = 0, h = 0; if (argc > 0 && argv[0].t == V_OBJ) { Value wv = get_proper
         }
         return v_str(buf);
     }
+    case B_URL_REVOKE: {
+        if (argc > 0 && vm->global_object) {
+            char *u = value_to_cstring(vm, argv[0]);
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+            else if (u && *u) {
+                Value mv = get_property(vm, v_obj(vm->global_object), "\001blob_urls");
+                if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+                else if (mv.t == V_OBJ && mv.u.o) delete_property_value(vm, mv, u);
+            }
+            free(u);
+        }
+        return v_undef();
+    }
     case B_URL_CANPARSE: {
         if (argc < 1) return v_bool(0);
         char *inp = value_to_cstring(vm, argv[0]);

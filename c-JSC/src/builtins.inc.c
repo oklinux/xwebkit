@@ -1503,7 +1503,7 @@ static void init_builtins(VM *vm) {
     def_native(url_ctor, "canParse", B_URL_CANPARSE);
     def_native(url_ctor, "parse", B_URL_PARSE);
     def_native(url_ctor, "createObjectURL", B_URL_OBJURL);
-    def_native(url_ctor, "revokeObjectURL", B_WIN_NOOP);
+    def_native(url_ctor, "revokeObjectURL", B_URL_REVOKE);
     env_define(g, "URL", v_obj(url_ctor));
     Obj *usp_ctor = obj_new(OBJ_NATIVE); usp_ctor->native_id = B_USP_CTOR; usp_ctor->name = xstrdup("URLSearchParams");
     Obj *usp_proto = obj_new(OBJ_OBJECT);

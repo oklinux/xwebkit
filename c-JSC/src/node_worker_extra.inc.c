@@ -1,9 +1,22 @@
-static Value mwt_json_value(VM *vm, Value v);
 static int mwt_write_all(int fd, const void *buf, size_t n);
-static int mwt_send_json(VM *vm, int fd, Value val);
+static int mwt_send_frame(VM *vm, int fd, Value val);
+static Value mwt_decode_frame(VM *vm, const char *data, size_t len);
+static char *mwt_hex_enc(const unsigned char *p, int n);
+static unsigned char *mwt_hex_dec(const char *s, int *outn);
 static int mwt_write_frame(int fd, const char *data, size_t len);
 static Obj *mwt_worker_list(VM *vm, int create);
 static Value mwt_child_port_obj(VM *vm, int create);
+static void mwt_rethrow_dom_clone(VM *vm) {
+    char *msg = NULL;
+    if (vm->throwing && vm->thrown.t == V_OBJ && vm->thrown.u.o) {
+        Prop *mp = obj_find_prop(vm->thrown.u.o, "message");
+        if (mp && !mp->accessor && mp->val.t == V_STR && mp->val.u.s) msg = xstrdup(mp->val.u.s);
+    }
+    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+    if (!msg) msg = xstrdup("could not be cloned");
+    vm_throw_dom_exception(vm, "DataCloneError", msg);
+    free(msg);
+}
 static int mwt_flag(VM *vm, Obj *o, const char *key);
 /* c-JSC Node worker_threads compatibility (MessageChannel/MessagePort,
  * BroadcastChannel, environment data, transferable markers).
@@ -313,9 +326,8 @@ static Value mwt_native(VM *vm, Value thisv, int argc, Value *argv, double mode,
         Value ipcw = mwt_hidden(vm, self, "\001wt_ipc_wr");
         if (ipcw.t == V_NUM) {
             Value val = argc > 0 ? argv[0] : v_undef();
-            if (mwt_send_json(vm, (int)ipcw.u.n, val) != 0) {
-                modn_throw_code(vm, "Error", "ERR_IPC_CHANNEL_CLOSED", "Channel closed");
-            }
+            int src_rc = mwt_send_frame(vm, (int)ipcw.u.n, val);
+            if (src_rc == -1) modn_throw_code(vm, "Error", "ERR_IPC_CHANNEL_CLOSED", "Channel closed");
             return v_undef();
         }
         Value peer = mwt_hidden(vm, self, "\001wt_peer");
@@ -585,9 +597,21 @@ static Value mwt_native(VM *vm, Value thisv, int argc, Value *argv, double mode,
             free(entry); free(wname); unlink(tmp_wrap); if (tmp_entry[0]) unlink(tmp_entry);
             modn_throw_errno(vm, "pipe", "worker", errno); return v_undef();
         }
-        Value wdv = mwt_json_value(vm, wd);
-        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); wdv = v_undef(); }
-        char *wdstr = (wdv.t == V_STR && wdv.u.s) ? xstrdup(wdv.u.s) : xstrdup("");
+        char *wdstr = NULL;
+        {
+            int wdok = 0;
+            Value wdb = mv8x_serialize_value(vm, wd, &wdok);
+            if (!wdok) {
+                mwt_rethrow_dom_clone(vm);
+                free(entry); unlink(tmp_wrap); if (tmp_entry[0]) unlink(tmp_entry);
+                close(p2c[0]); close(p2c[1]); close(c2p[0]); close(c2p[1]);
+                return v_undef();
+            }
+            unsigned char *wp = NULL; int wn = 0;
+            if (modb_get_ta_bytes(vm, wdb, &wp, &wn)) wdstr = mwt_hex_enc(wp, wn);
+            else wdstr = xstrdup("");
+            free(wp);
+        }
         char exe[PATH_MAX]; ssize_t el = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
         if (el < 0) { snprintf(exe, sizeof(exe), "/proc/self/exe"); el = (ssize_t)strlen(exe); } else exe[el] = 0;
         static int next_tid = 1; int tid = next_tid++;
@@ -646,7 +670,8 @@ static Value mwt_native(VM *vm, Value thisv, int argc, Value *argv, double mode,
         Value wrv = obj_get(thisv.u.o, "\001wt_wr");
         if (wrv.t != V_NUM || wrv.u.n < 0) { modn_throw_code(vm, "Error", "ERR_WORKER_NOT_RUNNING", "Worker is not running"); return v_undef(); }
         Value val = argc > 0 ? argv[0] : v_undef();
-        if (mwt_send_json(vm, (int)wrv.u.n, val) != 0) modn_throw_code(vm, "Error", "ERR_IPC_CHANNEL_CLOSED", "Channel closed");
+        int src_rc = mwt_send_frame(vm, (int)wrv.u.n, val);
+        if (src_rc == -1) modn_throw_code(vm, "Error", "ERR_IPC_CHANNEL_CLOSED", "Channel closed");
         return v_undef();
     }
     if (mode >= 14272 && mode < 14273) { /* Worker.prototype.terminate */
@@ -740,21 +765,6 @@ static Obj *mwt_port_proto(VM *vm) {
 
 
 /* ---------- real worker processes via fork+pipe ---------- */
-static Value mwt_json_value(VM *vm, Value v) {
-    Value j = env_get(vm->global, "JSON");
-    if (j.t != V_OBJ || !j.u.o) return v_undef();
-    Value f = get_property(vm, j, "stringify");
-    if (vm_stopped(vm) || !value_is_callable_value(f)) return v_undef();
-    return call_value(vm, f, j, 1, &v);
-}
-static Value mwt_json_parse(VM *vm, const char *text) {
-    Value j = env_get(vm->global, "JSON");
-    if (j.t != V_OBJ || !j.u.o) return v_undef();
-    Value f = get_property(vm, j, "parse");
-    if (vm_stopped(vm) || !value_is_callable_value(f)) return v_undef();
-    Value a = v_str(text ? text : "null");
-    return call_value(vm, f, j, 1, &a);
-}
 static int mwt_write_all(int fd, const void *buf, size_t n) {
     const unsigned char *p = (const unsigned char *)buf;
     while (n > 0) {
@@ -793,12 +803,39 @@ static char *mwt_read_frame(int fd, size_t *outlen) {
     if (len && mwt_read_full(fd, buf, len) <= 0) { free(buf); return NULL; }
     buf[len] = 0; *outlen = len; return buf;
 }
-static int mwt_send_json(VM *vm, int fd, Value val) {
-    Value sv = mwt_json_value(vm, val);
-    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); return -1; }
-    if (sv.t != V_STR) return mwt_write_frame(fd, "null", 4);
-    const char *str = sv.u.s ? sv.u.s : "null";
-    return mwt_write_frame(fd, str, strlen(str));
+static int mwt_send_frame(VM *vm, int fd, Value val) {
+    int ok = 0;
+    Value bv = mv8x_serialize_value(vm, val, &ok);
+    if (!ok) { mwt_rethrow_dom_clone(vm); return -2; }
+    unsigned char *p = NULL; int n = 0;
+    if (!modb_get_ta_bytes(vm, bv, &p, &n)) { free(p); return -1; }
+    int rc = mwt_write_frame(fd, p ? (const char *)p : "", (size_t)n);
+    free(p);
+    return rc == 0 ? 0 : -1;
+}
+static Value mwt_decode_frame(VM *vm, const char *data, size_t len) {
+    int ok = 0;
+    Value r = mv8x_deserialize_bytes(vm, (const unsigned char *)data, (int)len, &ok);
+    if (!ok) { if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); } return v_undef(); }
+    return r;
+}
+static char *mwt_hex_enc(const unsigned char *p, int n) {
+    static const char hx[] = "0123456789abcdef";
+    char *s = xmalloc((size_t)n * 2 + 1);
+    for (int i = 0; i < n; i++) { s[i*2] = hx[(p[i] >> 4) & 15]; s[i*2+1] = hx[p[i] & 15]; }
+    s[(size_t)n * 2] = 0; return s;
+}
+static unsigned char *mwt_hex_dec(const char *s, int *outn) {
+    size_t l = s ? strlen(s) : 0; if (l & 1) return NULL;
+    int n = (int)(l / 2); unsigned char *out = xmalloc((size_t)(n > 0 ? n : 1));
+    for (int i = 0; i < n; i++) {
+        int hi = -1, lo = -1; char a = s[i*2], b = s[i*2+1];
+        if (a >= '0' && a <= '9') hi = a - '0'; else if (a >= 'a' && a <= 'f') hi = a - 'a' + 10; else if (a >= 'A' && a <= 'F') hi = a - 'A' + 10;
+        if (b >= '0' && b <= '9') lo = b - '0'; else if (b >= 'a' && b <= 'f') lo = b - 'a' + 10; else if (b >= 'A' && b <= 'F') lo = b - 'A' + 10;
+        if (hi < 0 || lo < 0) { free(out); return NULL; }
+        out[i] = (unsigned char)((hi << 4) | lo);
+    }
+    *outn = n; return out;
 }
 static Obj *mwt_worker_list(VM *vm, int create) {
     if (!vm->global_object) return NULL;
@@ -857,7 +894,7 @@ static int mwt_poll_worker(VM *vm, Value wv) {
             if (pf.revents & (POLLIN | POLLHUP)) {
                 size_t len = 0; char *frame = mwt_read_frame(rd, &len);
                 if (frame) {
-                    Value msg = mwt_json_parse(vm, frame);
+                    Value msg = mwt_decode_frame(vm, frame, len);
                     free(frame);
                     if (!vm_stopped(vm)) { Value m = msg; mwt_emit_worker_event(vm, wv, "message", 1, &m); did = 1; }
                     else { vm->throwing = 0; vm->thrown = v_undef(); }
@@ -908,7 +945,7 @@ static int mwt_poll_child(VM *vm) {
     if (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLIN | POLLHUP))) {
         size_t len = 0; char *frame = mwt_read_frame(rd, &len);
         if (!frame) { mwt_set_flag(vm, p, "\001wt_closed", 1); return 1; }
-        Value msg = mwt_json_parse(vm, frame); free(frame);
+        Value msg = mwt_decode_frame(vm, frame, len); free(frame);
         if (!vm_stopped(vm)) {
             Value args[2]; args[0] = v_str("message"); args[1] = msg;
             modn_events_method(vm, cp, 2, args, 0, "emit");
@@ -1011,8 +1048,15 @@ static Obj *mwt_make_module(VM *vm) {
         child_port = mwt_child_port_obj(vm, 1);
         if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); child_port = v_null(); }
         const char *ds = getenv("CJSC_WORKER_DATA");
-        if (ds && *ds) child_data = mwt_json_parse(vm, ds);
-        else child_data = v_undef();
+        if (ds && *ds) {
+            int dn = 0; unsigned char *db = mwt_hex_dec(ds, &dn);
+            if (db) {
+                int dok = 0;
+                child_data = mv8x_deserialize_bytes(vm, db, dn, &dok);
+                free(db);
+                if (!dok) child_data = v_undef();
+            } else child_data = v_undef();
+        } else child_data = v_undef();
         if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); child_data = v_undef(); }
         const char *ids = getenv("CJSC_WORKER_ID"); if (ids) child_tid = atof(ids);
         const char *nms = getenv("CJSC_WORKER_NAME"); child_name = (nms && *nms) ? xstrdup(nms) : xstrdup("");

@@ -2267,6 +2267,10 @@ static void ncleg_attach_cipher_proto(VM *vm, Obj *o, int enc);
 static Value ncea_dh_make_ctor(VM *vm);
 static Value ncea_dhg_make_ctor(VM *vm);
 static Obj *modmore_make_v8(VM *vm);
+static Obj *mv8x_make_module(VM *vm);
+static Value mv8x_serialize_value(VM *vm, Value v, int *ok);
+static Value mv8x_deserialize_bytes(VM *vm, const unsigned char *p, int n, int *ok);
+static Value mv8x_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *modmore_make_tty(VM *vm);
 static Obj *modmore_make_domain(VM *vm);
 static Obj *modmore_make_stream_web(VM *vm);
@@ -6381,7 +6385,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     else if (!strcmp(name, "dns")) exp = moddn_make_module(vm);
     else if (!strcmp(name, "dns/promises")) exp = moddn_make_promises_module(vm);
     else if (!strcmp(name, "vm")) exp = modmore_make_vm(vm);
-    else if (!strcmp(name, "v8")) exp = modmore_make_v8(vm);
+    else if (!strcmp(name, "v8")) exp = mv8x_make_module(vm);
     else if (!strcmp(name, "tty")) exp = modmore_make_tty(vm);
     else if (!strcmp(name, "domain")) exp = modmore_make_domain(vm);
     else if (!strcmp(name, "stream/web")) exp = modmore_make_stream_web(vm);
@@ -6714,6 +6718,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 15600 && mode < 15700) return mzx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15700 && mode < 15800) return mme_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15800 && mode < 15900) return msc_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 15900 && mode < 16000) return mv8x_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15300 && mode < 15400) return mnetx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12000 && mode < 12200) return modnet_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 11000 && mode < 11200) return modc_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7716,3 +7721,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_zlib_extra.inc.c"
 #include "node_module_extra.inc.c"
 #include "node_misc_extra.inc.c"
+#include "node_v8_extra.inc.c"
