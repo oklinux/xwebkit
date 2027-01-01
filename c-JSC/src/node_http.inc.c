@@ -1,5 +1,7 @@
 /* c-JSC Node http builtin on top of net: server, request/get, IncomingMessage,
  * ServerResponse, ClientRequest. Pure C99/libc, event-driven via net pump. */
+static void mhe_validate_value(VM *vm, Value namev, Value valv);
+static const char *mhe_status_message(int status);
 typedef struct HttpConn {
     Value hsrvv;
     Value sockv;
@@ -194,6 +196,8 @@ static Value http_res_get_headers(VM *vm, Value resv) {
     return v_obj(h);
 }
 static void http_res_set_header_impl(VM *vm, Value resv, Value nv, Value vv) {
+    mhe_validate_value(vm, nv, vv);
+    if (vm_stopped(vm)) return;
     Value hv = http_res_get_headers(vm, resv);
     if (hv.t != V_OBJ) return;
     char *name = value_to_cstring(vm, nv);
@@ -221,10 +225,8 @@ static void http_send_response(VM *vm, Value resv) {
     if (smv.t == V_STR && smv.u.s && smv.u.s[0]) smowned = xstrdup(smv.u.s); else smowned = xstrdup("");
     if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
     if (!smowned[0]) {
-        switch (status) { case 200: smsg = "OK"; break; case 201: smsg = "Created"; break; case 204: smsg = "No Content"; break;
-            case 301: smsg = "Moved Permanently"; break; case 302: smsg = "Found"; break; case 304: smsg = "Not Modified"; break;
-            case 400: smsg = "Bad Request"; break; case 401: smsg = "Unauthorized"; break; case 403: smsg = "Forbidden"; break;
-            case 404: smsg = "Not Found"; break; case 405: smsg = "Method Not Allowed"; break; case 500: smsg = "Internal Server Error"; break; default: smsg = "OK"; break; }
+        const char *std = mhe_status_message(status);
+        smsg = (std && std[0]) ? std : "unknown";
     } else smsg = smowned;
     Value hv = http_res_get_headers(vm, resv);
     Value bodyv = get_property(vm, resv, "\001body");
@@ -281,16 +283,17 @@ static Value http_make_res(VM *vm, Value sockv) {
 static Value http_make_incoming(VM *vm, int is_response) {
     Obj *o = obj_new(OBJ_OBJECT); o->proto = modhttp_req_proto(vm);
     obj_set(o, "\001http_kind", v_str("req"));
-    if (is_response) {
-        obj_set(o, "statusCode", v_num(200)); obj_set(o, "statusMessage", v_str("OK"));
-    } else {
-        obj_set(o, "method", v_str("GET")); obj_set(o, "url", v_str("/"));
-        obj_set(o, "httpVersion", v_str("1.1"));
-        obj_set(o, "httpVersionMajor", v_num(1)); obj_set(o, "httpVersionMinor", v_num(1));
-    }
+    obj_set(o, "method", v_null()); obj_set(o, "url", v_str(""));
+    obj_set(o, "statusCode", v_null()); obj_set(o, "statusMessage", v_null());
+    obj_set(o, "httpVersion", v_null());
+    obj_set(o, "httpVersionMajor", v_null()); obj_set(o, "httpVersionMinor", v_null());
     obj_set(o, "headers", v_obj(obj_new(OBJ_OBJECT)));
     obj_set(o, "rawHeaders", v_obj(obj_new(OBJ_ARRAY)));
+    obj_set(o, "rawTrailers", v_obj(obj_new(OBJ_ARRAY)));
+    obj_set(o, "trailers", v_obj(obj_new(OBJ_OBJECT)));
     obj_set(o, "complete", v_bool(0)); obj_set(o, "aborted", v_bool(0));
+    obj_set(o, "upgrade", v_null()); obj_set(o, "socket", v_null());
+    obj_set(o, "joinDuplicateHeaders", v_bool(0));
     obj_set(o, "readable", v_bool(1)); obj_set(o, "destroyed", v_bool(0));
     return v_obj(o);
 }
@@ -355,6 +358,7 @@ static void http_parse_request(VM *vm, HttpConn *hc) {
     char vbuf[32]; snprintf(vbuf, sizeof(vbuf), "%s", ver);
     char *vp = vbuf; if (!strncmp(vp, "HTTP/", 5)) vp += 5;
     obj_set(reqv.u.o, "httpVersion", v_str(vp));
+    { int mj = 1, mn = 1; if (sscanf(vp, "%d.%d", &mj, &mn) == 2) { obj_set(reqv.u.o, "httpVersionMajor", v_num(mj)); obj_set(reqv.u.o, "httpVersionMinor", v_num(mn)); } }
     obj_set(reqv.u.o, "headers", hdrs);
     obj_set(reqv.u.o, "rawHeaders", v_obj(raw));
     obj_set(reqv.u.o, "socket", hc->sockv);
@@ -454,6 +458,7 @@ static void http_cli_parse(VM *vm, HttpCli *c) {
     obj_set(respv.u.o, "connection", c->sockv);
     char *vp = ver; if (!strncmp(vp, "HTTP/", 5)) vp += 5;
     obj_set(respv.u.o, "httpVersion", v_str(vp));
+    { int mj = 1, mn = 1; if (sscanf(vp, "%d.%d", &mj, &mn) == 2) { obj_set(respv.u.o, "httpVersionMajor", v_num(mj)); obj_set(respv.u.o, "httpVersionMinor", v_num(mn)); } }
     c->respv = respv; c->resp_emitted = 1;
     http_emit(vm, c->creqv, "response", 1, &respv);
     free(ver); free(code); free(msg);
@@ -538,7 +543,7 @@ static Obj *modhttp_req_proto(VM *vm) {
     static Obj *proto = NULL;
     if (proto) return proto;
     proto = obj_new(OBJ_OBJECT); proto->proto = http_ee_proto(vm);
-    const char *ms[] = {"setEncoding","pause","resume","destroy","pipe","read",NULL};
+    const char *ms[] = {"setEncoding","pause","resume","destroy","pipe","read","setTimeout","_read","_destroy","_addHeaderLines","_addHeaderLine","_addHeaderLineDistinct","_dump",NULL};
     for (int i = 0; ms[i]; i++) modn_def(proto, ms[i], 12201);
     return proto;
 }
@@ -1029,6 +1034,7 @@ static Value modhttp_native(VM *vm, Value thisv, int argc, Value *argv, double m
         }
         if (!strcmp(k, "req")) {
             if (!strcmp(nm, "setEncoding") || !strcmp(nm, "pause") || !strcmp(nm, "resume") || !strcmp(nm, "destroy") || !strcmp(nm, "read") || !strcmp(nm, "pipe")) return thisv;
+            if (!strcmp(nm, "setTimeout") || !strcmp(nm, "_read") || !strcmp(nm, "_destroy") || !strcmp(nm, "_addHeaderLines") || !strcmp(nm, "_addHeaderLine") || !strcmp(nm, "_addHeaderLineDistinct") || !strcmp(nm, "_dump")) return mhe_native(vm, thisv, argc, argv, 14507, nm, fn);
             return thisv;
         }
         return v_undef();
@@ -1050,5 +1056,5 @@ static Obj *modhttp_make_module(VM *vm) {
     obj_set(m, "METHODS", v_obj(meth));
     obj_set(m, "STATUS_CODES", v_obj(obj_new(OBJ_OBJECT)));
     obj_set(m, "globalAgent", v_obj(obj_new(OBJ_OBJECT)));
-    return m;
+    return mhe_augment_http(vm, m);
 }
