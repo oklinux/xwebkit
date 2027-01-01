@@ -5,6 +5,7 @@
 static char **mod_conditions = NULL;
 static int mod_condition_count = 0;
 static int mod_condition_cap = 0;
+static int mod_condition_mode = 0; /* 0 = ESM (import), 1 = CommonJS (require) */
 static void mod_add_condition(const char *name) {
     if (!name || !*name) return;
     for (int i = 0; i < mod_condition_count; i++)
@@ -17,8 +18,9 @@ static void mod_add_condition(const char *name) {
 }
 static int mod_condition_is_active(const char *name) {
     if (!name || !*name) return 0;
-    if (!strcmp(name, "import") || !strcmp(name, "node") || !strcmp(name, "default")) return 1;
-    if (!strcmp(name, "require")) return 0;
+    if (!strcmp(name, "node") || !strcmp(name, "default")) return 1;
+    if (!strcmp(name, "import")) return mod_condition_mode == 0;
+    if (!strcmp(name, "require")) return mod_condition_mode == 1;
     for (int i = 0; i < mod_condition_count; i++)
         if (!strcmp(mod_conditions[i], name)) return 1;
     return 0;
@@ -359,7 +361,9 @@ static char *mod_resolve_candidate(VM *vm, const char *candidate, char out[PATH_
     if (!candidate || !*candidate || depth > 12) return NULL;
     if (mod_is_file(candidate)) return realpath(candidate, out) ? out : NULL;
     if (allow_ext) {
-        static const char *exts[] = { ".mjs", ".js", ".json", ".cjs", NULL };
+        static const char *exts_esm[] = { ".mjs", ".js", ".json", ".cjs", NULL };
+        static const char *exts_cjs[] = { ".js", ".json", ".cjs", ".mjs", NULL };
+        const char **exts = mod_condition_mode ? exts_cjs : exts_esm;
         char tryp[PATH_MAX];
         for (int i = 0; exts[i]; i++) {
             snprintf(tryp, sizeof(tryp), "%s%s", candidate, exts[i]);
@@ -377,7 +381,9 @@ static char *mod_resolve_candidate(VM *vm, const char *candidate, char out[PATH_
                 if (mod_resolve_candidate(vm, mp, out, 1, depth + 1)) return out;
             }
         }
-        static const char *idxs[] = { "index.mjs", "index.js", "index.json", "index.cjs", NULL };
+        static const char *idxs_esm[] = { "index.mjs", "index.js", "index.json", "index.cjs", NULL };
+        static const char *idxs_cjs[] = { "index.js", "index.json", "index.cjs", "index.mjs", NULL };
+        const char **idxs = mod_condition_mode ? idxs_cjs : idxs_esm;
         char ip[PATH_MAX];
         for (int i = 0; idxs[i]; i++) {
             snprintf(ip, sizeof(ip), "%s/%s", candidate, idxs[i]);
@@ -677,6 +683,10 @@ static Value module_load_spec(VM *vm, const char *spec, const char *base_path);
 static Value module_load_spec_ex(VM *vm, const char *spec, const char *base_path, const char *attr_type);
 static Value module_load_spec_full(VM *vm, const char *spec, const char *base_path, const char *attr_type,
                                    const char *bad_key, const char *bad_val);
+static Value mod_cjs_load(VM *vm, const char *filename, Obj *parent, int is_main);
+static Obj *mod_cjs_cache_lookup(VM *vm, const char *filename);
+static Value mod_cjs_namespace(VM *vm, Obj *mod);
+static void module_run_cjs_main(VM *vm, const char *abs);
 static void mod_decl_attrs(Node *decl, char **atype, char **bad_key, char **bad_val) {
     *atype = NULL; *bad_key = NULL; *bad_val = NULL;
     if (!decl) return;
@@ -1074,6 +1084,184 @@ static void mod_throw_mod_err(VM *vm, const char *code, const char *msg) {
     if (vm->thrown.t == V_OBJ && vm->thrown.u.o && code)
         obj_set(vm->thrown.u.o, "code", v_str(code));
 }
+static void mod_cjs_throw(VM *vm, const char *name, const char *code, const char *msg) {
+    vm_throw_named(vm, name, msg);
+    if (vm->thrown.t == V_OBJ && vm->thrown.u.o && code)
+        obj_set(vm->thrown.u.o, "code", v_str(code));
+}
+static int mod_ast_has_esm(Node *n, int in_func) {
+    if (!n) return 0;
+    if (n->kind == N_IMPORT_DECL || n->kind == N_EXPORT_DECL || n->kind == N_IMPORT_META) return 1;
+    if (n->kind == N_UNARY && n->op == OP_AWAIT && !in_func) return 1;
+    int nf = in_func || n->kind == N_FUNC;
+    if (mod_ast_has_esm(n->a, nf) || mod_ast_has_esm(n->b, nf) || mod_ast_has_esm(n->c, nf) || mod_ast_has_esm(n->d, nf)) return 1;
+    for (int i = 0; i < n->list.len; i++) if (mod_ast_has_esm(n->list.items[i], nf)) return 1;
+    for (int i = 0; i < n->raw.len; i++) if (mod_ast_has_esm(n->raw.items[i], nf)) return 1;
+    return 0;
+}
+static int mod_source_looks_esm(const char *src) {
+    if (!src) return 0;
+    Parser p;
+    memset(&p, 0, sizeof(p));
+    p.src = src;
+    p.is_module = 1;
+    Node *prog = parse_program(&p);
+    if (p.failed || !prog) return 0;
+    return mod_ast_has_esm(prog, 0);
+}
+/* 0 = ESM, 1 = CommonJS, 2 = JSON; optionally returns source already read for ambiguous .js. */
+static int mod_file_format(VM *vm, const char *path, char **out_src) {
+    if (out_src) *out_src = NULL;
+    if (!path) return 0;
+    size_t n = strlen(path);
+    if (n >= 5 && !strcmp(path + n - 5, ".json")) return 2;
+    if (n >= 4 && !strcmp(path + n - 4, ".cjs")) return 1;
+    if (n >= 4 && !strcmp(path + n - 4, ".mjs")) return 0;
+    if (n >= 3 && !strcmp(path + n - 3, ".js")) {
+        char scope_dir[PATH_MAX], pkgfile[PATH_MAX];
+        Obj *pkg = NULL;
+        if (mod_find_pkg_scope(vm, path, scope_dir, pkgfile, &pkg) && pkg) {
+            Value tv = get_property(vm, v_obj(pkg), "type");
+            if (vm_stopped(vm)) return 0;
+            if (tv.t == V_STR && tv.u.s) {
+                if (!strcmp(tv.u.s, "module")) return 0;
+                if (!strcmp(tv.u.s, "commonjs")) return 1;
+            }
+        }
+        char *src = read_file(path);
+        if (out_src) *out_src = src;
+        if (!src) return 1;
+        return mod_source_looks_esm(src) ? 0 : 1;
+    }
+    return 0;
+}
+static Obj *mod_cjs_cache_get(VM *vm, int create) {
+    if (!vm->module_cache) {
+        if (!create) return NULL;
+        vm->module_cache = obj_new(OBJ_OBJECT);
+        vm->module_cache->proto = NULL;
+        vm->module_cache->proto_is_null_explicit = 1;
+    }
+    Value cv = get_property(vm, v_obj(vm->module_cache), "\001cjs_cache");
+    if (cv.t == V_OBJ && cv.u.o) return cv.u.o;
+    if (!create) return NULL;
+    Obj *c = obj_new(OBJ_OBJECT);
+    obj_set(vm->module_cache, "\001cjs_cache", v_obj(c));
+    return c;
+}
+static Obj *mod_cjs_cache_lookup(VM *vm, const char *filename) {
+    Obj *c = mod_cjs_cache_get(vm, 0);
+    if (!c) return NULL;
+    Value v = get_property(vm, v_obj(c), filename);
+    return (v.t == V_OBJ) ? v.u.o : NULL;
+}
+static Value mod_cjs_main_get(VM *vm) {
+    if (!vm->module_cache) return v_undef();
+    return get_property(vm, v_obj(vm->module_cache), "\001cjs_main");
+}
+static void mod_cjs_main_set(VM *vm, Obj *mod) {
+    mod_cjs_cache_get(vm, 1);
+    obj_set(vm->module_cache, "\001cjs_main", v_obj(mod));
+}
+static int mod_cjs_try_file(const char *cand, char out[PATH_MAX]) {
+    if (!cand || !*cand) return 0;
+    if (!mod_is_file(cand)) return 0;
+    return realpath(cand, out) != NULL;
+}
+static int mod_cjs_resolve_file(VM *vm, const char *candidate, char out[PATH_MAX], int depth) {
+    if (!candidate || !*candidate || depth > 12) return 0;
+    if (mod_cjs_try_file(candidate, out)) return 1;
+    static const char *exts[] = { ".js", ".json", ".cjs", ".mjs", NULL };
+    char tryp[PATH_MAX];
+    for (int i = 0; exts[i]; i++) {
+        if (snprintf(tryp, sizeof(tryp), "%s%s", candidate, exts[i]) >= (int)sizeof(tryp)) continue;
+        if (mod_cjs_try_file(tryp, out)) return 1;
+    }
+    if (mod_is_dir(candidate)) {
+        Obj *pkg = NULL;
+        if (mod_pkg_load(vm, candidate, &pkg) && pkg) {
+            Value mv = get_property(vm, v_obj(pkg), "main");
+            if (vm_stopped(vm)) return 0;
+            if (mv.t == V_STR && mv.u.s && *mv.u.s) {
+                char mp[PATH_MAX];
+                if (snprintf(mp, sizeof(mp), "%s/%s", candidate, mv.u.s) < (int)sizeof(mp)) {
+                    if (mod_cjs_resolve_file(vm, mp, out, depth + 1)) return 1;
+                }
+            }
+        }
+        static const char *idxs[] = { "index.js", "index.json", "index.cjs", "index.mjs", NULL };
+        char ip[PATH_MAX];
+        for (int i = 0; idxs[i]; i++) {
+            if (snprintf(ip, sizeof(ip), "%s/%s", candidate, idxs[i]) >= (int)sizeof(ip)) continue;
+            if (mod_cjs_try_file(ip, out)) return 1;
+        }
+    }
+    return 0;
+}
+static int mod_cjs_resolve(VM *vm, const char *spec, const char *from_file, char out[PATH_MAX],
+                           char *err, size_t errn, char *errcode, size_t ecn) {
+    if (err && errn) err[0] = 0;
+    if (errcode && ecn) errcode[0] = 0;
+    if (!spec || !*spec) {
+        mod_err_set(err, errn, errcode, ecn, "ERR_INVALID_ARG_VALUE", "The \"id\" argument must be a non-empty string");
+        return 0;
+    }
+    char pathpart[PATH_MAX], suffix[1024];
+    mod_split_suffix(spec, pathpart, sizeof(pathpart), suffix, sizeof(suffix));
+    char decoded[PATH_MAX];
+    snprintf(decoded, sizeof(decoded), "%s", pathpart);
+    if (!strncmp(decoded, "file://", 7)) {
+        memmove(decoded, decoded + 7, strlen(decoded + 7) + 1);
+        mod_url_decode_inplace(decoded);
+    }
+    const char *base_show = from_file ? from_file : ".";
+    if (decoded[0] == '/') {
+        if (mod_cjs_resolve_file(vm, decoded, out, 0)) return 1;
+        char msg[900];
+        snprintf(msg, sizeof(msg), "Cannot find module '%s' imported from %s", decoded, base_show);
+        mod_err_set(err, errn, errcode, ecn, "MODULE_NOT_FOUND", msg);
+        return 0;
+    }
+    if (decoded[0] == '.' && (decoded[1] == 0 || decoded[1] == '/' ||
+        (decoded[1] == '.' && (decoded[2] == 0 || decoded[2] == '/')))) {
+        char *dir = mod_path_dirname(from_file ? from_file : ".");
+        char cand[PATH_MAX];
+        snprintf(cand, sizeof(cand), "%s/%s", dir, decoded);
+        free(dir);
+        if (mod_cjs_resolve_file(vm, cand, out, 0)) return 1;
+        char msg[900];
+        snprintf(msg, sizeof(msg), "Cannot find module '%s' imported from %s", decoded, base_show);
+        mod_err_set(err, errn, errcode, ecn, "MODULE_NOT_FOUND", msg);
+        return 0;
+    }
+    mod_condition_mode = 1;
+    int ok = 0;
+    if (decoded[0] == '#') {
+        char *rp = mod_resolve_imports(vm, decoded, from_file, out, err, errn, errcode, ecn, 0);
+        ok = rp != NULL;
+    } else if (!strchr(decoded, ':')) {
+        char *rp = mod_resolve_bare(vm, decoded, from_file, out, err, errn, errcode, ecn);
+        ok = rp != NULL;
+    } else {
+        mod_err_set(err, errn, errcode, ecn, "ERR_UNSUPPORTED_ESM_URL_SCHEME",
+                    "Only URLs with a scheme in: file, data, and node are supported by the default loader");
+    }
+    mod_condition_mode = 0;
+    if (!ok && errcode && ecn && !strcmp(errcode, "ERR_MODULE_NOT_FOUND")) {
+        char msg[1200];
+        snprintf(msg, sizeof(msg), "Cannot find module '%s'\nRequire stack:\n- %s", decoded, base_show);
+        mod_err_set(err, errn, errcode, ecn, "MODULE_NOT_FOUND", msg);
+    }
+    return ok;
+}
+static void mod_cjs_throw_require(VM *vm, const char *spec, const char *from, const char *err, const char *code) {
+    char msg[1500];
+    if (code && code[0] && strcmp(code, "MODULE_NOT_FOUND") != 0)
+        snprintf(msg, sizeof(msg), "%s", (err && err[0]) ? err : "Cannot find module");
+    else
+        snprintf(msg, sizeof(msg), "Cannot find module '%s'\nRequire stack:\n- %s", spec ? spec : "", from ? from : ".");
+    mod_cjs_throw(vm, "Error", (code && code[0]) ? code : "MODULE_NOT_FOUND", msg);
+}
 static Value module_load_spec_full(VM *vm, const char *spec, const char *base_path, const char *attr_type,
                                    const char *bad_key, const char *bad_val) {
     char resolved[PATH_MAX];
@@ -1091,6 +1279,7 @@ static Value module_load_spec_full(VM *vm, const char *spec, const char *base_pa
     char *data_media = NULL;
     int data_json = 0;
     int resolved_ok = 0;
+    char *early_src = NULL;
     if (data_mode) {
         if (strlen(spec) >= 15000) {
             free(fallback_base);
@@ -1171,6 +1360,18 @@ static Value module_load_spec_full(VM *vm, const char *spec, const char *base_pa
         free(data_src); free(data_media);
         return v_undef();
     }
+    if (!data_mode && !json_mode) {
+        int fmt = mod_file_format(vm, resolved, &early_src);
+        if (fmt == 1) {
+            free(data_media);
+            Value exp = mod_cjs_load(vm, resolved, NULL, 0);
+            if (vm_stopped(vm)) { free(early_src); return v_undef(); }
+            Obj *mobj = mod_cjs_cache_lookup(vm, resolved);
+            Value ns = mobj ? mod_cjs_namespace(vm, mobj) : exp;
+            free(early_src);
+            return ns;
+        }
+    }
     char cache_key[PATH_MAX + 4400];
     if (data_mode) {
         if (json_mode) snprintf(cache_key, sizeof(cache_key), "data\001json%s", resolved);
@@ -1187,16 +1388,18 @@ static Value module_load_spec_full(VM *vm, const char *spec, const char *base_pa
     if (cached.t == V_OBJ && cached.u.o) {
         Obj *rec = cached.u.o;
         int st = mod_state_get(vm, rec);
-        if (st == 2 || st == 1) return mod_ns_from_record(vm, rec);
+        if (st == 2 || st == 1) { free(early_src); return mod_ns_from_record(vm, rec); }
         if (st < 0) {
             Value ev = get_property(vm, v_obj(rec), "__err");
             char *es = value_to_cstring(vm, ev);
             vm_throw_named(vm, "SyntaxError", (es && *es) ? es : "module parse error");
             free(es);
+            free(early_src);
             return v_undef();
         }
     }
-    char *src = data_mode ? data_src : read_file(resolved);
+    char *src = data_mode ? data_src : (early_src ? early_src : read_file(resolved));
+    early_src = NULL;
     if (!src) {
         char msg[512];
         snprintf(msg, sizeof(msg), "Cannot read module '%s'", resolved);
@@ -1400,6 +1603,272 @@ static Value module_load_spec_full(VM *vm, const char *spec, const char *base_pa
     }
     mod_state_set(rec, 2, NULL);
     return v_obj(ns);
+}
+
+static Obj *mod_cjs_new_module(VM *vm, const char *filename, Obj *parent, Obj **out_exports) {
+    Obj *exports = obj_new(OBJ_OBJECT);
+    Obj *mod = obj_new(OBJ_OBJECT);
+    obj_set(mod, "id", v_str(filename));
+    char *dir = mod_path_dirname(filename);
+    obj_set(mod, "path", v_str(dir));
+    obj_set(mod, "exports", v_obj(exports));
+    obj_set(mod, "filename", v_str(filename));
+    obj_set(mod, "loaded", v_bool(0));
+    obj_set(mod, "children", v_obj(obj_new(OBJ_ARRAY)));
+    Obj *paths = obj_new(OBJ_ARRAY);
+    char cur[PATH_MAX];
+    snprintf(cur, sizeof(cur), "%s", dir ? dir : ".");
+    for (int hops = 0; hops < 64; hops++) {
+        char nm[PATH_MAX];
+        if (snprintf(nm, sizeof(nm), "%s/node_modules", cur) < (int)sizeof(nm))
+            array_push_raw(paths, v_str(nm));
+        if (!strcmp(cur, "/") || !strcmp(cur, ".")) break;
+        char *par = mod_path_dirname(cur);
+        if (!par || !strcmp(par, cur)) { free(par); break; }
+        snprintf(cur, sizeof(cur), "%s", par);
+        free(par);
+    }
+    obj_set(mod, "paths", v_obj(paths));
+    if (parent) {
+        obj_set(mod, "parent", v_obj(parent));
+        Value chv = get_property(vm, v_obj(parent), "children");
+        if (chv.t == V_OBJ && chv.u.o) array_push_raw(chv.u.o, v_obj(mod));
+    } else {
+        obj_set(mod, "parent", v_null());
+    }
+    obj_set(mod, "isPreloading", v_bool(0));
+    Obj *cache = mod_cjs_cache_get(vm, 1);
+    obj_set(cache, filename, v_obj(mod));
+    free(dir);
+    if (out_exports) *out_exports = exports;
+    return mod;
+}
+static Value mod_cjs_make_require(VM *vm, Obj *mod) {
+    Value rfv = make_native_value(B_CJS_REQUIRE, "require");
+    Obj *rf = rfv.u.o;
+    rf->helper_items = v_obj(mod);
+    Obj *cache = mod_cjs_cache_get(vm, 1);
+    obj_set(rf, "cache", v_obj(cache));
+    obj_set(rf, "main", mod_cjs_main_get(vm));
+    Value resv = make_native_value(B_CJS_REQUIRE_RESOLVE, "resolve");
+    resv.u.o->helper_items = v_obj(mod);
+    obj_set(rf, "resolve", resv);
+    obj_set(mod, "require", rfv);
+    return rfv;
+}
+static const char *mod_cjs_strip_shebang(const char *src, char **owned) {
+    *owned = NULL;
+    if (src && src[0] == '#' && src[1] == '!') {
+        size_t n = strlen(src);
+        char *s = xmalloc(n + 1);
+        memcpy(s, src, n + 1);
+        for (size_t i = 0; i < n && s[i] != '\n' && s[i] != '\r'; i++) s[i] = ' ';
+        *owned = s;
+        return s;
+    }
+    return src;
+}
+static Value mod_cjs_load(VM *vm, const char *filename, Obj *parent, int is_main) {
+    Obj *cache = mod_cjs_cache_get(vm, 1);
+    Value cachedv = get_property(vm, v_obj(cache), filename);
+    if (cachedv.t == V_OBJ && cachedv.u.o) return get_property(vm, cachedv, "exports");
+    char *det_src = NULL;
+    int fmt = mod_file_format(vm, filename, &det_src);
+    if (vm_stopped(vm)) { free(det_src); return v_undef(); }
+    if (fmt == 0) {
+        free(det_src);
+        Obj *exports = NULL;
+        Obj *mod = mod_cjs_new_module(vm, filename, parent, &exports);
+        if (is_main) mod_cjs_main_set(vm, mod);
+        mod_cjs_make_require(vm, mod);
+        Value ns = module_load_spec_full(vm, filename, filename, NULL, NULL, NULL);
+        if (vm_stopped(vm)) {
+            delete_property_value(vm, v_obj(cache), filename);
+            return v_undef();
+        }
+        obj_set(mod, "exports", ns);
+        obj_set(mod, "loaded", v_bool(1));
+        return ns;
+    }
+    if (fmt == 2) {
+        char *src = read_file(filename);
+        if (!src) {
+            mod_cjs_throw(vm, "Error", "MODULE_NOT_FOUND", "Cannot find module");
+            return v_undef();
+        }
+        Obj *exports = NULL;
+        Obj *mod = mod_cjs_new_module(vm, filename, parent, &exports);
+        if (is_main) mod_cjs_main_set(vm, mod);
+        mod_cjs_make_require(vm, mod);
+        int ok = 0;
+        Value jv = json_parse_cstr(vm, src, &ok);
+        free(src);
+        if (!ok || vm_stopped(vm)) {
+            delete_property_value(vm, v_obj(cache), filename);
+            if (!vm_stopped(vm)) {
+                char msg[1200];
+                snprintf(msg, sizeof(msg), "Unexpected token in JSON in %s", filename);
+                mod_cjs_throw(vm, "SyntaxError", NULL, msg);
+            }
+            return v_undef();
+        }
+        obj_set(mod, "exports", jv);
+        obj_set(mod, "loaded", v_bool(1));
+        return jv;
+    }
+    /* CommonJS */
+    char *src = det_src ? det_src : read_file(filename);
+    if (!src) {
+        mod_cjs_throw(vm, "Error", "MODULE_NOT_FOUND", "Cannot find module");
+        return v_undef();
+    }
+    Obj *exports = NULL;
+    Obj *mod = mod_cjs_new_module(vm, filename, parent, &exports);
+    if (is_main) mod_cjs_main_set(vm, mod);
+    Value reqv = mod_cjs_make_require(vm, mod);
+    char *owned = NULL;
+    const char *body = mod_cjs_strip_shebang(src, &owned);
+    const char *pre = "(function (exports, require, module, __filename, __dirname) {\n";
+    const char *post = "\n})";
+    size_t blen = strlen(body);
+    size_t wlen = strlen(pre) + blen + strlen(post) + 1;
+    char *wrapped = xmalloc(wlen);
+    snprintf(wrapped, wlen, "%s%s%s", pre, body, post);
+    Parser p;
+    memset(&p, 0, sizeof(p));
+    p.src = wrapped;
+    p.is_module = 0;
+    Node *prog = parse_program(&p);
+    if (p.failed) {
+        delete_property_value(vm, v_obj(cache), filename);
+        char msg[1200];
+        snprintf(msg, sizeof(msg), "%s in %s", p.err[0] ? p.err : "SyntaxError", filename);
+        mod_cjs_throw(vm, "SyntaxError", NULL, msg);
+        free(wrapped); free(owned);
+        return v_undef();
+    }
+    Env *env = env_new(vm->global);
+    Obj *prec = obj_new(OBJ_OBJECT);
+    obj_set(prec, "__path", v_str(filename));
+    env_define(env, "@module", v_obj(prec));
+    Value fnv = eval_stmt(vm, env, prog);
+    if (vm_stopped(vm)) {
+        delete_property_value(vm, v_obj(cache), filename);
+        free(wrapped); free(owned);
+        return v_undef();
+    }
+    if (fnv.t != V_OBJ || !fnv.u.o || (fnv.u.o->type != OBJ_FUNC && fnv.u.o->type != OBJ_NATIVE)) {
+        delete_property_value(vm, v_obj(cache), filename);
+        mod_cjs_throw(vm, "TypeError", NULL, "CommonJS wrapper is not a function");
+        free(wrapped); free(owned);
+        return v_undef();
+    }
+    char *wdir = mod_path_dirname(filename);
+    Value args[5];
+    args[0] = v_obj(exports);
+    args[1] = reqv;
+    args[2] = v_obj(mod);
+    args[3] = v_str(filename);
+    args[4] = v_str(wdir ? wdir : ".");
+    free(wdir);
+    call_value(vm, fnv, v_obj(exports), 5, args);
+    free(wrapped); free(owned);
+    if (vm_stopped(vm)) {
+        delete_property_value(vm, v_obj(cache), filename);
+        return v_undef();
+    }
+    obj_set(mod, "loaded", v_bool(1));
+    return get_property(vm, v_obj(mod), "exports");
+}
+static Value mod_cjs_namespace(VM *vm, Obj *mod) {
+    if (!mod) return v_undef();
+    Value nv = get_property(vm, v_obj(mod), "\001ns");
+    if (nv.t == V_OBJ && nv.u.o) return nv;
+    Value ev = get_property(vm, v_obj(mod), "exports");
+    if (vm_stopped(vm)) return v_undef();
+    Obj *ns = obj_new(OBJ_OBJECT);
+    ns->proto = NULL;
+    ns->proto_is_null_explicit = 1;
+    ns->is_module_namespace = 1;
+    obj_define_data(ns, "Symbol.\037toStringTag", v_str("Module"), 0, 0, 0);
+    obj_define_data(ns, "default", ev, 0, 1, 0);
+    if (ev.t == V_OBJ && ev.u.o) {
+        for (Prop *pr = ev.u.o->props; pr; pr = pr->next) {
+            if (!pr->key || !pr->enumerable || !*pr->key) continue;
+            if (!strcmp(pr->key, "default") || !strncmp(pr->key, "Symbol.", 7)) continue;
+            if (obj_find_prop(ns, pr->key)) continue;
+            Value pv = pr->accessor ? get_property(vm, ev, pr->key) : pr->val;
+            if (vm_stopped(vm)) break;
+            obj_define_data(ns, pr->key, pv, 0, 1, 0);
+        }
+    }
+    ns->non_extensible = 1;
+    obj_set(mod, "\001ns", v_obj(ns));
+    return v_obj(ns);
+}
+static void module_run_cjs_main(VM *vm, const char *abs) {
+    mod_cjs_load(vm, abs, NULL, 1);
+}
+static Value mod_cjs_require_native(VM *vm, int argc, Value *argv) {
+    Obj *fn = vm->active_native;
+    Obj *mod = (fn && fn->helper_items.t == V_OBJ) ? fn->helper_items.u.o : NULL;
+    if (!mod) {
+        vm_throw_type(vm, "require is not available in this context");
+        return v_undef();
+    }
+    if (argc < 1) {
+        mod_cjs_throw(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"id\" argument must be of type string. Received undefined");
+        return v_undef();
+    }
+    Value sv = value_to_string(vm, argv[0]);
+    if (vm_stopped(vm)) return v_undef();
+    char *spec = value_to_cstring(vm, sv);
+    if (!spec) return v_undef();
+    Value fv = get_property(vm, v_obj(mod), "filename");
+    char *from = (fv.t == V_STR && fv.u.s) ? xstrdup(fv.u.s) : xstrdup(".");
+    char out[PATH_MAX], err[1024], code[64];
+    int ok = mod_cjs_resolve(vm, spec, from, out, err, sizeof(err), code, sizeof(code));
+    if (!ok || vm_stopped(vm)) {
+        if (!vm_stopped(vm)) mod_cjs_throw_require(vm, spec, from, err, code);
+        free(spec); free(from);
+        return v_undef();
+    }
+    char *det = NULL;
+    int fmt = mod_file_format(vm, out, &det);
+    free(det);
+    if (vm_stopped(vm)) { free(spec); free(from); return v_undef(); }
+    Value result;
+    if (fmt == 0) result = module_load_spec_full(vm, out, from, NULL, NULL, NULL);
+    else result = mod_cjs_load(vm, out, mod, 0);
+    free(spec); free(from);
+    return result;
+}
+static Value mod_cjs_require_resolve_native(VM *vm, int argc, Value *argv) {
+    Obj *fn = vm->active_native;
+    Obj *mod = (fn && fn->helper_items.t == V_OBJ) ? fn->helper_items.u.o : NULL;
+    if (!mod) {
+        vm_throw_type(vm, "require.resolve is not available in this context");
+        return v_undef();
+    }
+    if (argc < 1) {
+        mod_cjs_throw(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"id\" argument must be of type string. Received undefined");
+        return v_undef();
+    }
+    Value sv = value_to_string(vm, argv[0]);
+    if (vm_stopped(vm)) return v_undef();
+    char *spec = value_to_cstring(vm, sv);
+    if (!spec) return v_undef();
+    Value fv = get_property(vm, v_obj(mod), "filename");
+    char *from = (fv.t == V_STR && fv.u.s) ? xstrdup(fv.u.s) : xstrdup(".");
+    char out[PATH_MAX], err[1024], code[64];
+    int ok = mod_cjs_resolve(vm, spec, from, out, err, sizeof(err), code, sizeof(code));
+    if (!ok || vm_stopped(vm)) {
+        if (!vm_stopped(vm)) mod_cjs_throw_require(vm, spec, from, err, code);
+        free(spec); free(from);
+        return v_undef();
+    }
+    free(spec); free(from);
+    return v_str(out);
 }
 
 static Obj *module_record_from_env(VM *vm, Env *env) {

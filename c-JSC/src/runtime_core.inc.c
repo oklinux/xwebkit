@@ -2236,6 +2236,7 @@ static int native_name_arity(const char *name, int id) {
     case B_SUBTLE_ENC: case B_SUBTLE_DEC: case B_SUBTLE_SIGN: return 3;
     case B_FUNC_HASINSTANCE: return 1;
     case B_SUBTLE_VERIFY: return 4;
+    case B_CJS_REQUIRE: case B_CJS_REQUIRE_RESOLVE: return 1;
     case B_SUBTLE_GENKEY: case B_SUBTLE_DERIVE: return 3;
     case B_SUBTLE_IMPORT: case B_SUBTLE_DERIVEKEY: return 5;
     case B_SUBTLE_EXPORT: return 2;

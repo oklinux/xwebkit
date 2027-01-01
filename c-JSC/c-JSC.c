@@ -46,6 +46,8 @@
 #include "src/webapi_helpers.inc.c"
 #include "src/intl.inc.c"
 static Value module_meta_resolve(VM *vm, Obj *rec, Value spec);
+static Value mod_cjs_require_native(VM *vm, int argc, Value *argv);
+static Value mod_cjs_require_resolve_native(VM *vm, int argc, Value *argv);
 #include "src/native_dispatch.inc.c"
 #include "src/interpreter.inc.c"
 #include "src/builtins.inc.c"
@@ -86,13 +88,14 @@ int main(int argc, char **argv) {
     }
     size_t flen = strlen(file);
     int is_module = force_module || (flen >= 4 && !strcmp(file + flen - 4, ".mjs"));
+    int is_cjs = !is_module && flen >= 4 && !strcmp(file + flen - 4, ".cjs");
     char *src = read_file(file);
     if (!src) {
         fprintf(stderr, "c-JSC: cannot read %s: %s\n", file, strerror(errno));
         return 2;
     }
     Node *program = NULL;
-    if (!is_module) {
+    if (!is_module && !is_cjs) {
         Parser p;
         memset(&p, 0, sizeof(p));
         p.src = src;
@@ -110,13 +113,14 @@ int main(int argc, char **argv) {
         if (realpath(file, epath)) vm->entry_dir = mod_path_dirname(epath);
         else vm->entry_dir = xstrdup(".");
     }
-    if (is_module) {
+    if (is_module || is_cjs) {
         char abs[PATH_MAX];
         if (!realpath(file, abs)) {
             fprintf(stderr, "c-JSC: cannot resolve module %s: %s\n", file, strerror(errno));
             return 2;
         }
-        module_load_spec(vm, abs, NULL);
+        if (is_module) module_load_spec(vm, abs, NULL);
+        else module_run_cjs_main(vm, abs);
     } else eval_stmt(vm, vm->global, program);
     if (vm->gc_requested && !vm->throwing) gc_collect(vm);
     if (!vm->failed) promise_drain(vm);
