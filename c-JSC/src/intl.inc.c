@@ -1585,3 +1585,595 @@ static Value intl2_lf_resolved(VM *vm, Value thisv) {
     obj_set(r, "style", get_property(vm, thisv, "__style"));
     return v_obj(r);
 }
+
+/* ================= w222: locale-aware Collator / DisplayNames / RelativeTimeFormat ================= */
+
+/* ---------- Intl.Collator ---------- */
+static uint32_t i3_fold_accent(uint32_t c, int *accent) {
+    *accent = 0;
+    if (c >= 'A' && c <= 'Z') return (uint32_t)(c - 'A' + 'a');
+    if (c >= 'a' && c <= 'z') return c;
+    struct { uint32_t cp; uint32_t base; int acc; } tab[] = {
+        {0xE0,'a',1},{0xE1,'a',2},{0xE2,'a',3},{0xE3,'a',4},{0xE4,'a',5},{0xE5,'a',6},
+        {0xE7,'c',1},{0xE8,'e',1},{0xE9,'e',2},{0xEA,'e',3},{0xEB,'e',4},{0xEC,'i',1},{0xED,'i',2},{0xEE,'i',3},{0xEF,'i',4},
+        {0xF1,'n',1},{0xF2,'o',1},{0xF3,'o',2},{0xF4,'o',3},{0xF5,'o',4},{0xF6,'o',5},{0xF8,'o',6},
+        {0xF9,'u',1},{0xFA,'u',2},{0xFB,'u',3},{0xFC,'u',4},{0xFD,'y',1},{0xFF,'y',2},
+        {0xC0,'a',1},{0xC1,'a',2},{0xC2,'a',3},{0xC3,'a',4},{0xC4,'a',5},{0xC5,'a',6},
+        {0xC7,'c',1},{0xC8,'e',1},{0xC9,'e',2},{0xCA,'e',3},{0xCB,'e',4},{0xCC,'i',1},{0xCD,'i',2},{0xCE,'i',3},{0xCF,'i',4},
+        {0xD1,'n',1},{0xD2,'o',1},{0xD3,'o',2},{0xD4,'o',3},{0xD5,'o',4},{0xD6,'o',5},{0xD8,'o',6},
+        {0xD9,'u',1},{0xDA,'u',2},{0xDB,'u',3},{0xDC,'u',4},{0xDD,'y',1},{0xDF,'s',0},
+        {0x101,'a',1},{0x103,'a',2},{0x105,'a',3},{0x107,'c',2},{0x109,'c',3},{0x10B,'c',4},{0x10D,'c',5},
+        {0x113,'e',5},{0x115,'e',6},{0x117,'e',7},{0x119,'e',8},{0x11B,'e',9},{0x11F,'g',1},{0x121,'g',2},{0x123,'g',3},{0x125,'g',4},
+        {0x129,'i',5},{0x12B,'i',6},{0x12D,'i',7},{0x12F,'i',8},{0x131,'i',0},{0x135,'j',1},{0x137,'k',1},
+        {0x13A,'l',1},{0x13C,'l',2},{0x13E,'l',3},{0x142,'l',4},{0x144,'n',2},{0x146,'n',3},{0x148,'n',4},
+        {0x14D,'o',7},{0x14F,'o',8},{0x151,'o',9},{0x155,'r',1},{0x157,'r',2},{0x159,'r',3},
+        {0x15B,'s',1},{0x15D,'s',2},{0x15F,'s',3},{0x161,'s',4},{0x163,'t',1},{0x165,'t',2},
+        {0x16B,'u',5},{0x16D,'u',6},{0x16F,'u',7},{0x171,'u',8},{0x173,'u',9},{0x175,'w',1},{0x177,'y',3},
+        {0x17A,'z',1},{0x17C,'z',2},{0x17E,'z',3}
+    };
+    for (size_t i = 0; i < sizeof(tab)/sizeof(tab[0]); i++) if (tab[i].cp == c) { *accent = tab[i].acc; return tab[i].base; }
+    return c;
+}
+typedef struct { uint32_t base; int accent; int upper; char num[32]; int is_num; } CollElem;
+static int i3_coll_build(const char *s, int locale_de, int numeric, int ignore_punct, int skip_punct, CollElem *out, int cap) {
+    size_t len = strlen(s ? s : ""), i = 0; int n = 0;
+    while (i < len && n < cap) {
+        uint32_t cp; size_t step = i2_u8_dec(s, len, i, &cp); i += step;
+        int punct = 0;
+        if (cp < 0x80) punct = !isalnum((int)cp);
+        else if (cp >= 0x2000 && cp <= 0x206F) punct = 1;
+        else if (cp >= 0x3000 && cp <= 0x303F) punct = 1;
+        if (punct) { if (skip_punct || ignore_punct) continue; out[n].base = cp; out[n].accent = 0; out[n].upper = 0; out[n].is_num = 0; out[n].num[0] = 0; n++; continue; }
+        if (numeric && cp >= '0' && cp <= '9') {
+            char tmp[64]; int tl = 0; tmp[tl++] = (char)cp;
+            while (i < len && tl < 60) { uint32_t c2; size_t st2 = i2_u8_dec(s, len, i, &c2); if (c2 < '0' || c2 > '9') break; tmp[tl++] = (char)c2; i += st2; }
+            tmp[tl] = 0; int z = 0; while (tmp[z] == '0' && z < tl - 1) z++;
+            out[n].is_num = 1; out[n].base = 0; out[n].accent = 0; out[n].upper = 0;
+            snprintf(out[n].num, sizeof(out[n].num), "%s", tmp + z); n++; continue;
+        }
+        int acc = 0;
+        if (locale_de && cp == 0xDF) { /* ß expands to ss at base level */ 
+            if (n + 1 < cap) { out[n].base = (uint32_t)('s' * 2); out[n].accent = 0; out[n].upper = 0; out[n].is_num = 0; n++; out[n].base = (uint32_t)('s' * 2); out[n].accent = 0; out[n].upper = 0; out[n].is_num = 0; n++; }
+            continue;
+        }
+        int upper = (cp >= 'A' && cp <= 'Z') || (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7);
+        uint32_t b = i3_fold_accent(cp, &acc);
+        out[n].base = (cp == 0xDF && !locale_de) ? (uint32_t)('s' * 2 + 1) : (b * 2); out[n].accent = acc; out[n].upper = upper; out[n].is_num = 0; out[n].num[0] = 0; n++;
+    }
+    return n;
+}
+static int i3_coll_cmp(VM *vm, Value thisv, const char *sa, const char *sb) {
+    char sens[16] = "variant"; char cf[16] = "false"; int numeric = 0, ignore_punct = 0;
+    if (thisv.t == V_OBJ) {
+        char *t = value_to_cstring(vm, get_property(vm, thisv, "__sensitivity")); if (t && *t) snprintf(sens, sizeof(sens), "%s", t); free(t);
+        t = value_to_cstring(vm, get_property(vm, thisv, "__caseFirst")); if (t && *t) snprintf(cf, sizeof(cf), "%s", t); free(t);
+        numeric = value_to_bool(get_property(vm, thisv, "__numeric"));
+        ignore_punct = value_to_bool(get_property(vm, thisv, "__ignorePunctuation"));
+    }
+    int base_only = !strcmp(sens, "base"), accent_only = !strcmp(sens, "accent"), case_only = !strcmp(sens, "case");
+    int upper_first = !strcmp(cf, "upper");
+    CollElem a[256], b[256];
+    int expand_ss = base_only || case_only;
+    int na = i3_coll_build(sa, expand_ss, numeric, ignore_punct, ignore_punct, a, 256);
+    int nb = i3_coll_build(sb, expand_ss, numeric, ignore_punct, ignore_punct, b, 256);
+    int n = na < nb ? na : nb;
+    /* Primary (base) level across the whole string first, then accent, then case. */
+    for (int i = 0; i < n; i++) {
+        if (a[i].is_num && b[i].is_num) {
+            int la = (int)strlen(a[i].num), lb = (int)strlen(b[i].num);
+            if (la != lb) return la < lb ? -1 : 1;
+            int r = strcmp(a[i].num, b[i].num); if (r) return r < 0 ? -1 : 1; continue;
+        }
+        if (a[i].is_num != b[i].is_num) return a[i].is_num ? -1 : 1;
+        if (a[i].base != b[i].base) return a[i].base < b[i].base ? -1 : 1;
+    }
+    if (na != nb) return na < nb ? -1 : 1;
+    if (base_only) return 0;
+    if (!case_only) {
+        for (int i = 0; i < n; i++) if (a[i].accent != b[i].accent) return a[i].accent < b[i].accent ? -1 : 1;
+    }
+    if (!accent_only) {
+        for (int i = 0; i < n; i++) if (a[i].upper != b[i].upper) {
+            int up = a[i].upper ? 1 : 0, bp = b[i].upper ? 1 : 0;
+            return upper_first ? (up > bp ? -1 : 1) : (up < bp ? -1 : 1);
+        }
+    }
+    return 0;
+}
+static Value intl3_coll_new(VM *vm, int argc, Value *argv) {
+    char *loc = i2_locale_first(vm, argc, argv); if (!loc) return v_undef();
+    char usage[16] = "sort", sens[16] = "variant", cf[16] = "false", coll[32] = "default";
+    int numeric = 0, ignorep = 0;
+    Value opts = argc > 1 ? argv[1] : v_undef();
+    if (opts.t == V_OBJ) {
+        Value v = get_property(vm, opts, "usage");
+        if (v.t != V_UNDEF) { char *s = value_to_cstring(vm, v); if (strcmp(s,"sort") && strcmp(s,"search")) { free(s); free(loc); vm_throw_named(vm, "RangeError", "Value out of range for Intl.Collator options property usage"); return v_undef(); } snprintf(usage,sizeof(usage),"%s",s); free(s); }
+        v = get_property(vm, opts, "sensitivity");
+        if (v.t != V_UNDEF) { char *s = value_to_cstring(vm, v); if (strcmp(s,"base") && strcmp(s,"accent") && strcmp(s,"case") && strcmp(s,"variant")) { free(s); free(loc); vm_throw_named(vm, "RangeError", "Value out of range for Intl.Collator options property sensitivity"); return v_undef(); } snprintf(sens,sizeof(sens),"%s",s); free(s); }
+        v = get_property(vm, opts, "caseFirst");
+        if (v.t != V_UNDEF) { char *s = value_to_cstring(vm, v); if (strcmp(s,"upper") && strcmp(s,"lower") && strcmp(s,"false")) { free(s); free(loc); vm_throw_named(vm, "RangeError", "Value out of range for Intl.Collator options property caseFirst"); return v_undef(); } snprintf(cf,sizeof(cf),"%s",s); free(s); }
+        v = get_property(vm, opts, "numeric"); if (v.t != V_UNDEF) numeric = value_to_bool(v);
+        v = get_property(vm, opts, "ignorePunctuation"); if (v.t != V_UNDEF) ignorep = value_to_bool(v);
+        v = get_property(vm, opts, "collation");
+        if (v.t != V_UNDEF) { char *s = value_to_cstring(vm, v); if (s && *s && strcmp(s, "search")) snprintf(coll, sizeof(coll), "%s", s); free(s); }
+    }
+    Obj *o = obj_new(OBJ_OBJECT); o->proto = vm->intl_coll_proto ? vm->intl_coll_proto : vm->object_proto;
+    obj_set(o, "__locale", v_str(loc)); free(loc);
+    obj_set(o, "__usage", v_str(usage)); obj_set(o, "__sensitivity", v_str(sens)); obj_set(o, "__caseFirst", v_str(cf));
+    obj_set(o, "__numeric", v_bool(numeric)); obj_set(o, "__ignorePunctuation", v_bool(ignorep)); obj_set(o, "__collation", v_str(coll));
+    return v_obj(o);
+}
+static Value intl3_coll_compare(VM *vm, Value thisv, int argc, Value *argv) {
+    char *a = argc ? value_to_cstring(vm, argv[0]) : xstrdup("");
+    char *b = argc > 1 ? value_to_cstring(vm, argv[1]) : xstrdup("");
+    int r = i3_coll_cmp(vm, thisv, a, b); free(a); free(b);
+    return v_num(r < 0 ? -1 : (r > 0 ? 1 : 0));
+}
+static Value intl3_coll_resolved(VM *vm, Value thisv) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.Collator resolvedOptions called on incompatible receiver"); return v_undef(); }
+    Obj *r = obj_new(OBJ_OBJECT);
+    obj_set(r, "locale", get_property(vm, thisv, "__locale"));
+    obj_set(r, "usage", get_property(vm, thisv, "__usage")); obj_set(r, "sensitivity", get_property(vm, thisv, "__sensitivity"));
+    obj_set(r, "ignorePunctuation", get_property(vm, thisv, "__ignorePunctuation"));
+    obj_set(r, "collation", get_property(vm, thisv, "__collation"));
+    obj_set(r, "numeric", get_property(vm, thisv, "__numeric")); obj_set(r, "caseFirst", get_property(vm, thisv, "__caseFirst"));
+    return v_obj(r);
+}
+
+/* ---------- Intl.DisplayNames ---------- */
+typedef struct { const char *code, *en, *zhcn, *zhtw, *ja, *de, *fr; } DnRow;
+static const DnRow i3_dn_lang[] = {
+    {"en","English","英语","英文","英語","Englisch","anglais"},
+    {"zh","Chinese","中文","中文","中国語","Chinesisch","chinois"},
+    {"fr","French","法语","法文","フランス語","Französisch","français"},
+    {"de","German","德语","德文","ドイツ語","Deutsch","allemand"},
+    {"ja","Japanese","日语","日文","日本語","Japanisch","japonais"},
+    {"ko","Korean","韩语","韓文","韓国語","Koreanisch","coréen"},
+    {"ar","Arabic","阿拉伯语","阿拉伯文","アラビア語","Arabisch","arabe"},
+    {"es","Spanish","西班牙语","西班牙文","スペイン語","Spanisch","espagnol"},
+    {"ru","Russian","俄语","俄文","ロシア語","Russisch","russe"},
+    {"pt","Portuguese","葡萄牙语","葡萄牙文","ポルトガル語","Portugiesisch","portugais"},
+    {"it","Italian","意大利语","義大利文","イタリア語","Italienisch","italien"},
+    {"und","root","root","root","root","root","root"},
+    {"zh-Hans","Simplified Chinese","简体中文","簡體中文","簡体字中国語","Vereinfachtes Chinesisch","chinois simplifié"},
+    {"zh-Hant","Traditional Chinese","繁体中文","繁體中文","繁体字中国語","Traditionelles Chinesisch","chinois traditionnel"},
+    {"zh-CN","Chinese (China)","中文（中国）","中文（中國）","中国語 (中国)","Chinesisch (China)","chinois (Chine)"},
+    {"zh-TW","Chinese (Taiwan)","中文（台湾）","中文（台灣）","中国語 (台湾)","Chinesisch (Taiwan)","chinois (Taïwan)"},
+    {"nl","Dutch","荷兰语","荷蘭文","オランダ語","Niederländisch","néerlandais"},
+    {"sv","Swedish","瑞典语","瑞典文","スウェーデン語","Schwedisch","suédois"},
+    {"pl","Polish","波兰语","波蘭文","ポーランド語","Polnisch","polonais"},
+    {"tr","Turkish","土耳其语","土耳其文","トルコ語","Türkisch","turc"},
+    {"vi","Vietnamese","越南语","越南文","ベトナム語","Vietnamesisch","vietnamien"},
+    {"th","Thai","泰语","泰文","タイ語","Thailändisch","thaï"},
+    {"hi","Hindi","印地语","印地文","ヒンディー語","Hindi","hindi"},
+    {"uk","Ukrainian","乌克兰语","烏克蘭文","ウクライナ語","Ukrainisch","ukrainien"},
+    {"el","Greek","希腊语","希臘文","ギリシャ語","Griechisch","grec"},
+    {"cs","Czech","捷克语","捷克文","チェコ語","Tschechisch","tchèque"},
+    {"ro","Romanian","罗马尼亚语","羅馬尼亞文","ルーマニア語","Rumänisch","roumain"},
+    {"hu","Hungarian","匈牙利语","匈牙利文","ハンガリー語","Ungarisch","hongrois"},
+    {"id","Indonesian","印度尼西亚语","印尼文","インドネシア語","Indonesisch","indonésien"},
+    {"ms","Malay","马来语","馬來文","マレー語","Malaiisch","malais"},
+};
+static const DnRow i3_dn_region[] = {
+    {"US","United States","美国","美國","アメリカ合衆国","Vereinigte Staaten","États-Unis"},
+    {"CN","China","中国","中國","中国","China","Chine"},
+    {"GB","United Kingdom","英国","英國","イギリス","Vereinigtes Königreich","Royaume-Uni"},
+    {"JP","Japan","日本","日本","日本","Japan","Japon"},
+    {"DE","Germany","德国","德國","ドイツ","Deutschland","Allemagne"},
+    {"FR","France","法国","法國","フランス","Frankreich","France"},
+    {"TW","Taiwan","台湾","台灣","台湾","Taiwan","Taïwan"},
+    {"HK","Hong Kong SAR China","中国香港特别行政区","中國香港特別行政區","中華人民共和国香港特別行政区","Sonderverwaltungsregion Hongkong","R.A.S. chinoise de Hong Kong"},
+    {"KR","South Korea","韩国","南韓","韓国","Südkorea","Corée du Sud"},
+    {"SG","Singapore","新加坡","新加坡","シンガポール","Singapur","Singapour"},
+    {"IN","India","印度","印度","インド","Indien","Inde"},
+    {"RU","Russia","俄罗斯","俄羅斯","ロシア","Russland","Russie"},
+    {"ZZ","Unknown Region","未知地区","未知地區","不明な地域","Unbekannte Region","région inconnue"},
+    {"AU","Australia","澳大利亚","澳洲","オーストラリア","Australien","Australie"},
+    {"CA","Canada","加拿大","加拿大","カナダ","Kanada","Canada"},
+    {"BR","Brazil","巴西","巴西","ブラジル","Brasilien","Brésil"},
+    {"ES","Spain","西班牙","西班牙","スペイン","Spanien","Espagne"},
+    {"IT","Italy","意大利","義大利","イタリア","Italien","Italie"},
+    {"CH","Switzerland","瑞士","瑞士","スイス","Schweiz","Suisse"},
+    {"SE","Sweden","瑞典","瑞典","スウェーデン","Schweden","Suède"},
+    {"NL","Netherlands","荷兰","荷蘭","オランダ","Niederlande","Pays-Bas"},
+    {"PL","Poland","波兰","波蘭","ポーランド","Polen","Pologne"},
+    {"TR","Türkiye","土耳其","土耳其","トルコ","Türkei","Turquie"},
+    {"VN","Vietnam","越南","越南","ベトナム","Vietnam","Viêt Nam"},
+    {"TH","Thailand","泰国","泰國","タイ","Thailand","Thaïlande"},
+    {"ID","Indonesia","印度尼西亚","印尼","インドネシア","Indonesien","Indonésie"},
+    {"MY","Malaysia","马来西亚","馬來西亞","マレーシア","Malaysia","Malaisie"},
+    {"PH","Philippines","菲律宾","菲律賓","フィリピン","Philippinen","Philippines"},
+    {"MX","Mexico","墨西哥","墨西哥","メキシコ","Mexiko","Mexique"},
+    {"AE","United Arab Emirates","阿拉伯联合酋长国","阿拉伯聯合大公國","アラブ首長国連邦","Vereinigte Arabische Emirate","Émirats arabes unis"},
+    {"SA","Saudi Arabia","沙特阿拉伯","沙烏地阿拉伯","サウジアラビア","Saudi-Arabien","Arabie saoudite"},
+    {"ZA","South Africa","南非","南非","南アフリカ","Südafrika","Afrique du Sud"},
+    {"EG","Egypt","埃及","埃及","エジプト","Ägypten","Égypte"},
+    {"NZ","New Zealand","新西兰","紐西蘭","ニュージーランド","Neuseeland","Nouvelle-Zélande"},
+};
+static const DnRow i3_dn_script[] = {
+    {"Latn","Latin","拉丁文","拉丁字母","ラテン文字","Lateinisch","latin"},
+    {"Hans","Simplified","简体","簡體","簡体字","Vereinfacht","simplifié"},
+    {"Hant","Traditional","繁体","繁體","繁体字","Traditionell","traditionnel"},
+    {"Cyrl","Cyrillic","西里尔文","西里爾文字","キリル文字","Kyrillisch","cyrillique"},
+    {"Jpan","Japanese","日文","日文","日本語の文字","Japanisch","japonais"},
+    {"Arab","Arabic","阿拉伯文","阿拉伯字母","アラビア文字","Arabisch","arabe"},
+    {"Deva","Devanagari","天城文","天城文","デーバナーガリー文字","Devanagari","dévanagari"},
+    {"Grek","Greek","希腊文","希臘字母","ギリシャ文字","Griechisch","grec"},
+    {"Hebr","Hebrew","希伯来文","希伯來文","ヘブライ文字","Hebräisch","hébreu"},
+    {"Kore","Korean","韩文","韓文","韓国語の文字","Koreanisch","coréen"},
+    {"Thai","Thai","泰文","泰文","タイ文字","Thai","thaï"},
+};
+static const DnRow i3_dn_currency[] = {
+    {"USD","US Dollar","美元","美元","米ドル","US-Dollar","dollar des États-Unis"},
+    {"CNY","Chinese Yuan","人民币","人民幣","中国人民元","Renminbi Yuan","yuan renminbi chinois"},
+    {"EUR","Euro","欧元","歐元","ユーロ","Euro","euro"},
+    {"JPY","Japanese Yen","日元","日圓","日本円","Japanischer Yen","yen japonais"},
+    {"GBP","British Pound","英镑","英鎊","英国ポンド","Britisches Pfund","livre sterling"},
+    {"TWD","New Taiwan Dollar","新台币","新台幣","新台湾ドル","Neuer Taiwan-Dollar","nouveau dollar taïwanais"},
+    {"AUD","Australian Dollar","澳大利亚元","澳幣","オーストラリア ドル","Australischer Dollar","dollar australien"},
+    {"CAD","Canadian Dollar","加拿大元","加幣","カナダ ドル","Kanadischer Dollar","dollar canadien"},
+    {"CHF","Swiss Franc","瑞士法郎","瑞士法郎","スイス フラン","Schweizer Franken","franc suisse"},
+    {"HKD","Hong Kong Dollar","港元","港幣","香港ドル","Hongkong-Dollar","dollar de Hong Kong"},
+    {"KRW","South Korean Won","韩元","韓元","韓国ウォン","Südkoreanischer Won","won sud-coréen"},
+    {"INR","Indian Rupee","印度卢比","印度盧比","インド ルピー","Indische Rupie","roupie indienne"},
+    {"RUB","Russian Ruble","俄罗斯卢布","俄羅斯盧布","ロシア ルーブル","Russischer Rubel","rouble russe"},
+    {"SGD","Singapore Dollar","新加坡元","新加坡幣","シンガポール ドル","Singapur-Dollar","dollar de Singapour"},
+    {"NZD","New Zealand Dollar","新西兰元","紐西蘭幣","ニュージーランド ドル","Neuseeland-Dollar","dollar néo-zélandais"},
+    {"THB","Thai Baht","泰铢","泰銖","タイ バーツ","Thailändischer Baht","baht thaïlandais"},
+    {"VND","Vietnamese Dong","越南盾","越南盾","ベトナム ドン","Vietnamesischer Dong","dông vietnamien"},
+};
+static const DnRow i3_dn_calendar[] = {
+    {"gregory","Gregorian Calendar","公历","公曆","西暦(グレゴリオ暦)","Gregorianischer Kalender","calendrier grégorien"},
+    {"chinese","Chinese Calendar","农历","農曆","中国暦","Chinesischer Kalender","calendrier chinois"},
+    {"buddhist","Buddhist Calendar","佛历","佛曆","仏暦","Buddhistischer Kalender","calendrier bouddhiste"},
+    {"islamic","Hijri Calendar","伊斯兰历","伊斯蘭曆","イスラム暦","Hidschra-Kalender","calendrier hégirien"},
+};
+static const DnRow i3_dn_field[] = {
+    {"year","year","年","年","年","Jahr","année"},
+    {"month","month","月","月","月","Monat","mois"},
+    {"day","day","日","日","日","Tag","jour"},
+    {"weekday","day of the week","星期","星期","曜日","Wochentag","jour de la semaine"},
+    {"hour","hour","小时","小時","時","Stunde","heure"},
+    {"minute","minute","分钟","分鐘","分","Minute","minute"},
+    {"second","second","秒","秒","秒","Sekunde","seconde"},
+    {"era","era","纪元","紀元","時代","Epoche","ère"},
+    {"quarter","quarter","季度","季度","四半期","Quartal","trimestre"},
+    {"weekOfYear","week","周","週","週","Woche","semaine"},
+    {"dayPeriod","AM/PM","上午/下午","時段","午前/午後","Tageshälfte","cadran"},
+    {"timeZoneName","time zone","时区","時區","タイムゾーン","Zeitzone","fuseau horaire"},
+};
+static int i3_loc_idx(const char *loc) {
+    if (intl_is_zh(loc)) return (strstr(loc,"TW")||strstr(loc,"HK")||strstr(loc,"MO")||strstr(loc,"Hant")) ? 2 : 1;
+    if (intl_is_ja(loc)) return 3;
+    if (intl_is_de(loc)) return 4;
+    if (intl_is_fr(loc)) return 5;
+    return 0;
+}
+static const char *i3_dn_row(const DnRow *rows, size_t n, const char *code, int li) {
+    for (size_t i = 0; i < n; i++) if (!strcmp(rows[i].code, code)) {
+        switch (li) { case 1: return rows[i].zhcn; case 2: return rows[i].zhtw; case 3: return rows[i].ja; case 4: return rows[i].de; case 5: return rows[i].fr; default: return rows[i].en; }
+    }
+    return NULL;
+}
+static Value intl3_dn_new(VM *vm, int argc, Value *argv) {
+    if (argc < 2) { vm_throw_type(vm, "Intl.DisplayNames constructor requires options argument with type"); return v_undef(); }
+    char *loc = i2_locale_first(vm, argc, argv); if (!loc) return v_undef();
+    Value opts = argv[1];
+    if (opts.t != V_OBJ) { free(loc); vm_throw_type(vm, "Intl.DisplayNames options must be an object"); return v_undef(); }
+    Value tv = get_property(vm, opts, "type");
+    if (tv.t == V_UNDEF) { free(loc); vm_throw_type(vm, "Intl.DisplayNames options must have a type"); return v_undef(); }
+    char *type = value_to_cstring(vm, tv);
+    const char *types[] = {"language","region","script","currency","calendar","dateTimeField"};
+    int ok = 0; for (int i = 0; i < 6; i++) if (!strcmp(type, types[i])) ok = 1;
+    if (!ok) { vm_throw_named(vm, "RangeError", "Value out of range for Intl.DisplayNames options property type"); free(type); free(loc); return v_undef(); }
+    char style[16] = "long", fallback[16] = "code", ldisp[16] = "dialect";
+    Value v = get_property(vm, opts, "style");
+    if (v.t != V_UNDEF) { char *s = value_to_cstring(vm, v); if (strcmp(s,"long") && strcmp(s,"short") && strcmp(s,"narrow")) { free(s); free(type); free(loc); vm_throw_named(vm, "RangeError", "Value out of range for Intl.DisplayNames options property style"); return v_undef(); } snprintf(style,sizeof(style),"%s",s); free(s); }
+    v = get_property(vm, opts, "fallback");
+    if (v.t != V_UNDEF) { char *s = value_to_cstring(vm, v); if (strcmp(s,"code") && strcmp(s,"none")) { free(s); free(type); free(loc); vm_throw_named(vm, "RangeError", "Value out of range for Intl.DisplayNames options property fallback"); return v_undef(); } snprintf(fallback,sizeof(fallback),"%s",s); free(s); }
+    v = get_property(vm, opts, "languageDisplay");
+    if (v.t != V_UNDEF) { char *s = value_to_cstring(vm, v); if (strcmp(s,"dialect") && strcmp(s,"standard")) { free(s); free(type); free(loc); vm_throw_named(vm, "RangeError", "Value out of range for Intl.DisplayNames options property languageDisplay"); return v_undef(); } snprintf(ldisp,sizeof(ldisp),"%s",s); free(s); }
+    Obj *o = obj_new(OBJ_OBJECT); o->proto = vm->intl_dn_proto ? vm->intl_dn_proto : vm->object_proto;
+    obj_set(o, "__locale", v_str(loc)); obj_set(o, "__type", v_str(type)); obj_set(o, "__style", v_str(style));
+    obj_set(o, "__fallback", v_str(fallback)); obj_set(o, "__languageDisplay", v_str(ldisp));
+    free(loc); free(type); return v_obj(o);
+}
+static Value intl3_dn_of(VM *vm, Value thisv, Value codev) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.DisplayNames.prototype.of called on incompatible receiver"); return v_undef(); }
+    char *type = value_to_cstring(vm, get_property(vm, thisv, "__type"));
+    char *loc = value_to_cstring(vm, get_property(vm, thisv, "__locale"));
+    char *fb = value_to_cstring(vm, get_property(vm, thisv, "__fallback"));
+    char *ld = value_to_cstring(vm, get_property(vm, thisv, "__languageDisplay"));
+    int li = i3_loc_idx(loc), fallback_none = (fb && !strcmp(fb, "none"));
+    int lang_standard = (ld && !strcmp(ld, "standard"));
+    char *code = value_to_cstring(vm, codev);
+    if (!code) code = xstrdup("");
+    char norm[128] = ""; const char *res = NULL; char comb[256] = "";
+    if (!strcmp(type, "language")) {
+        char *c = intl_canon_one(vm, v_str(code));
+        if (vm_stopped(vm)) { free(code); free(type); free(loc); free(fb); return v_undef(); }
+        if (!c) c = xstrdup("");
+        if (!*c) c = xstrdup("und");
+        snprintf(norm, sizeof(norm), "%s", c); free(c);
+        res = i3_dn_row(i3_dn_lang, sizeof(i3_dn_lang)/sizeof(i3_dn_lang[0]), norm, li);
+        if (res && lang_standard) {
+            const char *dash0 = strchr(norm, '-');
+            if (dash0 && strlen(dash0 + 1) == 4) {
+                char prim[64]; size_t pl = (size_t)(dash0 - norm); if (pl >= sizeof(prim)) pl = sizeof(prim) - 1; memcpy(prim, norm, pl); prim[pl] = 0;
+                const char *ln0 = i3_dn_row(i3_dn_lang, sizeof(i3_dn_lang)/sizeof(i3_dn_lang[0]), prim, li);
+                char scr[16]; scr[0] = (char)toupper((unsigned char)dash0[1]); for (int k = 1; k < 4; k++) scr[k] = (char)tolower((unsigned char)dash0[1 + k]); scr[4] = 0;
+                const char *sn0 = i3_dn_row(i3_dn_script, sizeof(i3_dn_script)/sizeof(i3_dn_script[0]), scr, li);
+                if (ln0 && sn0) { snprintf(comb, sizeof(comb), "%s (%s)", ln0, sn0); res = comb; }
+            }
+        }
+        if (!res) {
+            char *dash = strchr(norm, '-');
+            if (dash) {
+                char prim[64]; size_t pl = (size_t)(dash - norm); if (pl >= sizeof(prim)) pl = sizeof(prim) - 1; memcpy(prim, norm, pl); prim[pl] = 0;
+                const char *ln = i3_dn_row(i3_dn_lang, sizeof(i3_dn_lang)/sizeof(i3_dn_lang[0]), prim, li);
+                const char *sub = dash + 1;
+                if (strlen(sub) == 4) {
+                    char scr[16]; scr[0] = (char)toupper((unsigned char)sub[0]); for (int k = 1; k < 4; k++) scr[k] = (char)tolower((unsigned char)sub[k]); scr[4] = 0;
+                    const char *sn = i3_dn_row(i3_dn_script, sizeof(i3_dn_script)/sizeof(i3_dn_script[0]), scr, li);
+                    if (ln && sn) { if (li == 1 || li == 2 || li == 3) snprintf(comb, sizeof(comb), "%s%s", sn, ln); else snprintf(comb, sizeof(comb), "%s %s", sn, ln); res = comb; }
+                } else if (strlen(sub) == 2) {
+                    char reg[8]; reg[0] = (char)toupper((unsigned char)sub[0]); reg[1] = (char)toupper((unsigned char)sub[1]); reg[2] = 0;
+                    const char *rn = i3_dn_row(i3_dn_region, sizeof(i3_dn_region)/sizeof(i3_dn_region[0]), reg, li);
+                    if (ln) { const char *rd = rn ? rn : reg; if (li==1||li==2||li==3) snprintf(comb,sizeof(comb),"%s（%s）",ln,rd); else snprintf(comb,sizeof(comb),"%s (%s)",ln,rd); res = comb; }
+                    else if (rn) res = rn;
+                }
+            }
+        }
+    } else if (!strcmp(type, "region")) {
+        for (const char *p = code; *p; p++) if (isalpha((unsigned char)*p)) { size_t idx = (size_t)(norm[0] ? strlen(norm) : 0); if (idx < sizeof(norm)-1) { norm[idx] = (char)toupper((unsigned char)*p); norm[idx+1] = 0; } }
+        res = i3_dn_row(i3_dn_region, sizeof(i3_dn_region)/sizeof(i3_dn_region[0]), norm, li);
+    } else if (!strcmp(type, "script")) {
+        snprintf(norm, sizeof(norm), "%s", code); if (norm[0]) norm[0] = (char)toupper((unsigned char)norm[0]);
+        for (size_t k = 1; norm[k]; k++) norm[k] = (char)tolower((unsigned char)norm[k]);
+        res = i3_dn_row(i3_dn_script, sizeof(i3_dn_script)/sizeof(i3_dn_script[0]), norm, li);
+    } else if (!strcmp(type, "currency")) {
+        size_t n = 0; for (const char *p = code; *p && n < sizeof(norm)-1; p++) if (isalpha((unsigned char)*p)) norm[n++] = (char)toupper((unsigned char)*p); norm[n] = 0;
+        res = i3_dn_row(i3_dn_currency, sizeof(i3_dn_currency)/sizeof(i3_dn_currency[0]), norm, li);
+    } else if (!strcmp(type, "calendar")) {
+        size_t n = 0; for (const char *p = code; *p && n < sizeof(norm)-1; p++) if (isalnum((unsigned char)*p)) norm[n++] = (char)tolower((unsigned char)*p); norm[n] = 0;
+        res = i3_dn_row(i3_dn_calendar, sizeof(i3_dn_calendar)/sizeof(i3_dn_calendar[0]), norm, li);
+    } else {
+        size_t n = 0; for (const char *p = code; *p && n < sizeof(norm)-1; p++) norm[n++] = *p; norm[n] = 0;
+        if (norm[0]) norm[0] = (char)tolower((unsigned char)norm[0]);
+        res = i3_dn_row(i3_dn_field, sizeof(i3_dn_field)/sizeof(i3_dn_field[0]), norm, li);
+    }
+    Value out;
+    if (res) out = v_str(res);
+    else if (fallback_none) out = v_undef();
+    else if (!strcmp(type, "language") && strchr(norm, '-')) {
+        const char *dash = strchr(norm, '-');
+        if ((int)strlen(dash + 1) == 2) snprintf(comb, sizeof(comb), "%.*s (%.2s)", (int)(dash - norm), norm, dash + 1), norm[0] = 0, snprintf(norm, sizeof(norm), "%s", comb);
+        out = norm[0] ? v_str(norm) : v_str(code);
+    }
+    else if (norm[0]) out = v_str(norm);
+    else out = v_str(code);
+    free(code); free(type); free(loc); free(fb); free(ld);
+    return out;
+}
+static Value intl3_dn_resolved(VM *vm, Value thisv) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.DisplayNames resolvedOptions called on incompatible receiver"); return v_undef(); }
+    Obj *r = obj_new(OBJ_OBJECT);
+    obj_set(r, "locale", get_property(vm, thisv, "__locale"));
+    obj_set(r, "style", get_property(vm, thisv, "__style"));
+    Value ty = get_property(vm, thisv, "__type");
+    obj_set(r, "type", ty);
+    obj_set(r, "fallback", get_property(vm, thisv, "__fallback"));
+    char *ts = value_to_cstring(vm, ty);
+    if (ts && !strcmp(ts, "language")) obj_set(r, "languageDisplay", get_property(vm, thisv, "__languageDisplay"));
+    free(ts);
+    return v_obj(r);
+}
+
+/* ---------- Intl.RelativeTimeFormat ---------- */
+static int i3_rtf_unit(const char *u) {
+    const char *names[] = {"year","quarter","month","week","day","hour","minute","second"};
+    for (int i = 0; i < 8; i++) {
+        size_t l = strlen(names[i]);
+        if (!strcmp(u, names[i]) || (!strncmp(u, names[i], l) && !strcmp(u + l, "s"))) return i;
+    }
+    return -1;
+}
+static const char *i3_rtf_word(int li, int style, int unit, int singular) {
+    static const char *en_l[] = {"year","quarter","month","week","day","hour","minute","second"};
+    static const char *en_lp[] = {"years","quarters","months","weeks","days","hours","minutes","seconds"};
+    static const char *en_s[] = {"yr.","qtr.","mo.","wk.","day","hr.","min.","sec."};
+    static const char *en_sp[] = {"yr.","qtrs.","mo.","wk.","days","hr.","min.","sec."};
+    static const char *en_n[] = {"y","q","mo","w","d","h","m","s"};
+    static const char *zh_l[] = {"年","个季度","个月","周","天","小时","分钟","秒钟"};
+    static const char *zh_s[] = {"年","个季度","个月","周","天","小时","分钟","秒"};
+    static const char *ja_w[] = {"年","四半期","か月","週間","日","時間","分","秒"};
+    static const char *de_l[] = {"Jahr","Quartal","Monat","Woche","Tag","Stunde","Minute","Sekunde"};
+    static const char *de_lp[] = {"Jahren","Quartalen","Monaten","Wochen","Tagen","Stunden","Minuten","Sekunden"};
+    static const char *de_s[] = {"Jahr","Quart.","Monat","Woche","Tag","Std.","Min.","Sek."};
+    static const char *de_sp[] = {"Jahren","Quart.","Monaten","Wochen","Tagen","Std.","Min.","Sek."};
+    static const char *de_n[] = {"Jahr","Q","Monat","Wo.","Tag","Std.","m","s"};
+    static const char *de_np[] = {"Jahren","Q","Monaten","Wo.","Tagen","Std.","m","s"};
+    static const char *fr_l[] = {"an","trimestre","mois","semaine","jour","heure","minute","seconde"};
+    static const char *fr_lp[] = {"ans","trimestres","mois","semaines","jours","heures","minutes","secondes"};
+    static const char *fr_s[] = {"a","trim.","m.","sem.","j","h","min","s"};
+    if (li == 0) { if (style == 0) return singular ? en_l[unit] : en_lp[unit]; if (style == 1) return singular ? en_s[unit] : en_sp[unit]; return en_n[unit]; }
+    if (li == 1) { if (style == 0 && unit == 7) return zh_l[7]; return zh_s[unit]; }
+    if (li == 2) return ja_w[unit];
+    if (li == 3) { if (style == 0) return singular ? de_l[unit] : de_lp[unit]; if (style == 1) return singular ? de_s[unit] : de_sp[unit]; return singular ? de_n[unit] : de_np[unit]; }
+    if (style >= 1) return fr_s[unit];
+    return singular ? fr_l[unit] : fr_lp[unit];
+}
+static void i3_lit(Obj *parts, Buf *b, const char *text) {
+    if (!text || !*text) return;
+    if (b) buf_append(b, text);
+    if (parts) {
+        if (parts->len > 0) {
+            Obj *last = parts->items[parts->len - 1].u.o;
+            Prop *tp = last ? obj_find_prop(last, "type") : NULL;
+            if (tp && tp->val.t == V_STR && tp->val.u.s && !strcmp(tp->val.u.s, "literal")) {
+                Prop *vp = obj_find_prop(last, "value");
+                if (vp && vp->val.t == V_STR && vp->val.u.s) {
+                    size_t l1 = strlen(vp->val.u.s), l2 = strlen(text);
+                    char *m = (char *)malloc(l1 + l2 + 1); memcpy(m, vp->val.u.s, l1); memcpy(m + l1, text, l2 + 1);
+                    vp->val = v_str(m); free(m); return;
+                }
+            }
+        }
+        Obj *p = obj_new(OBJ_OBJECT); obj_set(p, "type", v_str("literal")); obj_set(p, "value", v_str(text)); array_push_raw(parts, v_obj(p));
+    }
+}
+static void i3_num_piece(Obj *parts, Buf *b, const char *typ, const char *val, const char *unit) {
+    if (b) buf_append(b, val);
+    if (parts) { Obj *p = obj_new(OBJ_OBJECT); obj_set(p, "type", v_str(typ)); obj_set(p, "value", v_str(val)); obj_set(p, "unit", v_str(unit)); array_push_raw(parts, v_obj(p)); }
+}
+static void i3_rtf_number(VM *vm, const char *loc, double a, const char *unit, Obj *parts, Buf *b) {
+    char tmp[80]; snprintf(tmp, sizeof(tmp), "%.3f", a);
+    char *dot = strchr(tmp, '.'); if (dot) { char *e = tmp + strlen(tmp) - 1; while (e > dot && *e == '0') *e-- = 0; if (e == dot) *e = 0; }
+    char ip[80], fp[16] = ""; dot = strchr(tmp, '.');
+    if (dot) { size_t l = (size_t)(dot - tmp); memcpy(ip, tmp, l); ip[l] = 0; snprintf(fp, sizeof(fp), "%s", dot + 1); }
+    else snprintf(ip, sizeof(ip), "%s", tmp);
+    const char *gs = intl_is_fr(loc) ? "\xE2\x80\xAF" : intl_group_sep(loc);
+    const char *ds = intl_dec_sep(loc);
+    int il = (int)strlen(ip), first = il % 3; if (first == 0) first = 3;
+    for (int i = 0; i < il;) {
+        int cl = (i == 0) ? first : 3;
+        if (i > 0) i3_num_piece(parts, b, "group", gs, unit);
+        char chunk[8]; if (cl > 7) cl = 7; memcpy(chunk, ip + i, (size_t)cl); chunk[cl] = 0;
+        i3_num_piece(parts, b, "integer", chunk, unit); i += cl;
+    }
+    if (fp[0]) { i3_num_piece(parts, b, "decimal", ds, unit); i3_num_piece(parts, b, "fraction", fp, unit); }
+    (void)vm;
+}
+static Value intl3_rtf_new(VM *vm, int argc, Value *argv) {
+    char *loc = i2_locale_first(vm, argc, argv); if (!loc) return v_undef();
+    char style[16] = "long", numeric[16] = "always";
+    Value opts = argc > 1 ? argv[1] : v_undef();
+    if (opts.t == V_OBJ) {
+        Value v = get_property(vm, opts, "style");
+        if (v.t != V_UNDEF) { char *s = value_to_cstring(vm, v); if (strcmp(s,"long") && strcmp(s,"short") && strcmp(s,"narrow")) { free(s); free(loc); vm_throw_named(vm, "RangeError", "Value out of range for Intl.RelativeTimeFormat options property style"); return v_undef(); } snprintf(style,sizeof(style),"%s",s); free(s); }
+        v = get_property(vm, opts, "numeric");
+        if (v.t != V_UNDEF) { char *s = value_to_cstring(vm, v); if (strcmp(s,"always") && strcmp(s,"auto")) { free(s); free(loc); vm_throw_named(vm, "RangeError", "Value out of range for Intl.RelativeTimeFormat options property numeric"); return v_undef(); } snprintf(numeric,sizeof(numeric),"%s",s); free(s); }
+    }
+    Obj *o = obj_new(OBJ_OBJECT); o->proto = vm->intl_rtf_proto ? vm->intl_rtf_proto : vm->object_proto;
+    obj_set(o, "__locale", v_str(loc)); free(loc); obj_set(o, "__style", v_str(style)); obj_set(o, "__numeric", v_str(numeric));
+    return v_obj(o);
+}
+static Value intl3_rtf_result(VM *vm, Value thisv, double val, Value unitv, int parts_mode) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.RelativeTimeFormat method called on incompatible receiver"); return v_undef(); }
+    if (!isfinite(val)) { vm_throw_named(vm, "RangeError", "Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()"); return v_undef(); }
+    char *unit = value_to_cstring(vm, unitv); int ui = i3_rtf_unit(unit);
+    if (ui < 0) { free(unit); vm_throw_named(vm, "RangeError", "Invalid unit argument for Intl.RelativeTimeFormat.prototype.format()"); return v_undef(); }
+    static const char *canon[] = {"year","quarter","month","week","day","hour","minute","second"};
+    char *loc = value_to_cstring(vm, get_property(vm, thisv, "__locale"));
+    char *style = value_to_cstring(vm, get_property(vm, thisv, "__style"));
+    char *numeric = value_to_cstring(vm, get_property(vm, thisv, "__numeric"));
+    int li = intl_is_zh(loc) ? 1 : (intl_is_ja(loc) ? 2 : (intl_is_de(loc) ? 3 : (intl_is_fr(loc) ? 4 : 0)));
+    int st = !strcmp(style, "short") ? 1 : (!strcmp(style, "narrow") ? 2 : 0);
+    int auto_num = !strcmp(numeric, "auto");
+    Obj *parts = parts_mode ? obj_new(OBJ_ARRAY) : NULL;
+    Buf b; buf_init(&b);
+    int special = 0; const char *sp = NULL; char spbuf[128] = "";
+    if (auto_num) {
+        double n = val; int is_int = (n == (double)(long long)n);
+        long long iv = is_int ? (long long)n : 0;
+        if (ui == 0 && iv != 0 && iv == 1) { sp = (li==0) ? (st>=1 ? "next yr." : "next year") : (li==1 ? "明年" : (li==2 ? "来年" : (li==3 ? "nächstes Jahr" : (st==0 ? "l’année prochaine" : "l’an prochain")))); special = 1; }
+        else if (ui == 0 && iv == -1) { sp = (li==0) ? (st>=1 ? "last yr." : "last year") : (li==1 ? "去年" : (li==2 ? "昨年" : (li==3 ? "letztes Jahr" : (st==0 ? "l’année dernière" : "l’an dernier")))); special = 1; }
+        else if (ui == 0 && iv == 0) { sp = (li==0) ? (st>=1 ? "this yr." : "this year") : (li==1 ? "今年" : (li==2 ? "今年" : (li==3 ? "dieses Jahr" : "cette année"))); special = 1; }
+        else if (ui == 1 && iv == 1) { sp = (li==0) ? (st>=1 ? "next qtr." : "next quarter") : (li==1 ? "下季度" : (li==2 ? "翌四半期" : (li==3 ? "nächstes Quartal" : "le trimestre prochain"))); special = 1; }
+        else if (ui == 1 && iv == -1) { sp = (li==0) ? (st>=1 ? "last qtr." : "last quarter") : (li==1 ? "上季度" : (li==2 ? "前四半期" : (li==3 ? "letztes Quartal" : "le trimestre dernier"))); special = 1; }
+        else if (ui == 1 && iv == 0) { sp = (li==0) ? (st>=1 ? "this qtr." : "this quarter") : (li==1 ? "本季度" : (li==2 ? "今四半期" : (li==3 ? "dieses Quartal" : "ce trimestre"))); special = 1; }
+        else if (ui == 2 && iv == 1) { sp = (li==0) ? (st>=1 ? "next mo." : "next month") : (li==1 ? "下个月" : (li==2 ? "来月" : (li==3 ? "nächsten Monat" : "le mois prochain"))); special = 1; }
+        else if (ui == 2 && iv == -1) { sp = (li==0) ? (st>=1 ? "last mo." : "last month") : (li==1 ? "上个月" : (li==2 ? "先月" : (li==3 ? "letzten Monat" : "le mois dernier"))); special = 1; }
+        else if (ui == 2 && iv == 0) { sp = (li==0) ? (st>=1 ? "this mo." : "this month") : (li==1 ? "本月" : (li==2 ? "今月" : (li==3 ? "diesen Monat" : "ce mois-ci"))); special = 1; }
+        else if (ui == 3 && iv == 1) { sp = (li==0) ? (st>=1 ? "next wk." : "next week") : (li==1 ? "下周" : (li==2 ? "来週" : (li==3 ? "nächste Woche" : "la semaine prochaine"))); special = 1; }
+        else if (ui == 3 && iv == -1) { sp = (li==0) ? (st>=1 ? "last wk." : "last week") : (li==1 ? "上周" : (li==2 ? "先週" : (li==3 ? "letzte Woche" : "la semaine dernière"))); special = 1; }
+        else if (ui == 3 && iv == 0) { sp = (li==0) ? (st>=1 ? "this wk." : "this week") : (li==1 ? "本周" : (li==2 ? "今週" : (li==3 ? "diese Woche" : "cette semaine"))); special = 1; }
+        else if (ui == 4 && is_int && (iv == 1 || iv == -1 || iv == 0 || ((li >= 1) && (iv == 2 || iv == -2)))) {
+            if (li==0) sp = iv==1?"tomorrow":(iv==-1?"yesterday":"today");
+            else if (li==1) sp = iv==1?"明天":(iv==-1?"昨天":(iv==2?"后天":(iv==-2?"前天":"今天")));
+            else if (li==2) sp = iv==1?"明日":(iv==-1?"昨日":(iv==2?"明後日":(iv==-2?"一昨日":"今日")));
+            else if (li==3) sp = iv==1?"morgen":(iv==-1?"gestern":(iv==2?"übermorgen":(iv==-2?"vorgestern":"heute")));
+            else sp = iv==1?"demain":(iv==-1?"hier":(iv==2?"après-demain":(iv==-2?"avant-hier":"aujourd’hui")));
+            special = 1;
+        } else if (ui == 5 && iv == 0) { sp = li==0 ? "this hour" : (li==1 ? "这一时间 / 此时" : (li==2 ? "1 時間以内" : (li==3 ? "in dieser Stunde" : "cette heure-ci"))); special = 1; }
+        else if (ui == 6 && iv == 0) { sp = li==0 ? "this minute" : (li==1 ? "此刻" : (li==2 ? "1 分以内" : (li==3 ? "in dieser Minute" : "cette minute-ci"))); special = 1; }
+        else if (ui == 7 && iv == 0) { sp = li==0 ? "now" : (li==1 ? "现在" : (li==2 ? "今" : (li==3 ? "jetzt" : "maintenant"))); special = 1; }
+    }
+    if (special) {
+        i3_lit(parts, &b, sp);
+    } else {
+        double a = fabs(val); const char *u = canon[ui];
+        double rv = floor(a * 1000.0 + 0.5) / 1000.0;
+        int singular = (li == 1 || li == 2) ? 1 : ((li == 4) ? (rv < 2) : (rv == 1));
+        const char *w = i3_rtf_word(li, st, ui, singular);
+        int past = val < 0 || (val == 0 && signbit(val));
+        if (li == 0) {
+            if (past) { i3_rtf_number(vm, loc, a, u, parts, &b); if (st == 2) i3_lit(parts, &b, w); else { i3_lit(parts, &b, " "); i3_lit(parts, &b, w); } i3_lit(parts, &b, " ago"); }
+            else { i3_lit(parts, &b, "in "); i3_rtf_number(vm, loc, a, u, parts, &b); if (st == 2) i3_lit(parts, &b, w); else { i3_lit(parts, &b, " "); i3_lit(parts, &b, w); } }
+        } else if (li == 1) {
+            i3_rtf_number(vm, loc, a, u, parts, &b); i3_lit(parts, &b, w); i3_lit(parts, &b, past ? "前" : "后");
+        } else if (li == 2) {
+            i3_rtf_number(vm, loc, a, u, parts, &b); if (st != 2) i3_lit(parts, &b, " "); i3_lit(parts, &b, w); i3_lit(parts, &b, past ? "前" : "後");
+        } else if (li == 3) {
+            if (past) i3_lit(parts, &b, "vor "); else i3_lit(parts, &b, "in ");
+            i3_rtf_number(vm, loc, a, u, parts, &b);
+            int nb = (ui == 2 && past && ((st == 1 && !singular) || (st == 2 && singular)));
+            i3_lit(parts, &b, nb ? "\xC2\xA0" : " "); i3_lit(parts, &b, w);
+        } else {
+            if (st == 2) { i3_lit(parts, &b, past ? "-" : "+"); i3_rtf_number(vm, loc, a, u, parts, &b); i3_lit(parts, &b, " "); i3_lit(parts, &b, w); }
+            else {
+                if (past) i3_lit(parts, &b, "il y a "); else i3_lit(parts, &b, "dans ");
+                i3_rtf_number(vm, loc, a, u, parts, &b);
+                i3_lit(parts, &b, (st == 1 && ui >= 4) ? "\xC2\xA0" : " "); i3_lit(parts, &b, w);
+            }
+        }
+    }
+    Value out;
+    if (parts_mode) { out = v_obj(parts); free(b.data); }
+    else out = v_str_take(buf_take(&b));
+    free(unit); free(loc); free(style); free(numeric);
+    return out;
+}
+static Value intl3_rtf_format(VM *vm, Value thisv, int argc, Value *argv) {
+    double val = argc ? value_to_number(argv[0]) : NAN;
+    Value uv = argc > 1 ? argv[1] : v_undef();
+    return intl3_rtf_result(vm, thisv, val, uv, 0);
+}
+static Value intl3_rtf_parts(VM *vm, Value thisv, int argc, Value *argv) {
+    double val = argc ? value_to_number(argv[0]) : NAN;
+    Value uv = argc > 1 ? argv[1] : v_undef();
+    return intl3_rtf_result(vm, thisv, val, uv, 1);
+}
+static Value intl3_rtf_resolved(VM *vm, Value thisv) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.RelativeTimeFormat resolvedOptions called on incompatible receiver"); return v_undef(); }
+    Obj *r = obj_new(OBJ_OBJECT);
+    obj_set(r, "locale", get_property(vm, thisv, "__locale"));
+    obj_set(r, "style", get_property(vm, thisv, "__style"));
+    obj_set(r, "numeric", get_property(vm, thisv, "__numeric"));
+    obj_set(r, "numberingSystem", v_str("latn"));
+    return v_obj(r);
+}
+
+static Value intl3_supported_locales(VM *vm, int argc, Value *argv) {
+    Obj *out = obj_new(OBJ_ARRAY);
+    if (argc < 1 || argv[0].t == V_UNDEF) return v_obj(out);
+    Obj *arr = NULL; if (argv[0].t == V_OBJ && argv[0].u.o && argv[0].u.o->type == OBJ_ARRAY) arr = argv[0].u.o;
+    if (arr) {
+        for (int i = 0; i < arr->len; i++) {
+            char *l = intl_canon_one(vm, arr->items[i]); if (!l) return v_undef();
+            char prim[16]; int k = 0; for (const char *q = l; *q && *q != '-' && k < 15; q++) prim[k++] = (char)tolower((unsigned char)*q); prim[k] = 0;
+            static const char *known[] = {"en","zh","ja","de","fr","ko","ar","es","ru","pt","it","nl","sv","da","nb","no","fi","pl","tr","vi","th","id","hi","he","uk","cs","el","ro","hu"};
+            int ok = 0; for (size_t j = 0; j < sizeof(known)/sizeof(known[0]); j++) if (!strcmp(prim, known[j])) ok = 1;
+            if (ok) array_push_raw(out, v_str(l));
+            free(l);
+        }
+    } else {
+        char *l = intl_canon_one(vm, argv[0]); if (!l) return v_undef();
+        char prim[16]; int k = 0; for (const char *q = l; *q && *q != '-' && k < 15; q++) prim[k++] = (char)tolower((unsigned char)*q); prim[k] = 0;
+        static const char *known[] = {"en","zh","ja","de","fr","ko","ar","es","ru","pt","it","nl","sv","da","nb","no","fi","pl","tr","vi","th","id","hi","he","uk","cs","el","ro","hu"};
+        int ok = 0; for (size_t j = 0; j < sizeof(known)/sizeof(known[0]); j++) if (!strcmp(prim, known[j])) ok = 1;
+        if (ok) array_push_raw(out, v_str(l));
+        free(l);
+    }
+    return v_obj(out);
+}

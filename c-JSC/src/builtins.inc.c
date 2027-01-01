@@ -858,6 +858,13 @@ static void init_builtins(VM *vm) {
     obj_set(intl, "Segmenter", get_property(vm, v_obj(intl), "Segmenter"));
     obj_set(intl, "Locale", get_property(vm, v_obj(intl), "Locale"));
     obj_set(intl, "DurationFormat", get_property(vm, v_obj(intl), "DurationFormat"));
+    {
+        const char *scn[] = {"NumberFormat","DateTimeFormat","Collator","PluralRules","ListFormat","DisplayNames","RelativeTimeFormat","Segmenter","DurationFormat"};
+        for (int si = 0; si < 9; si++) {
+            Value cv = get_property(vm, v_obj(intl), scn[si]);
+            if (cv.t == V_OBJ && cv.u.o) def_native(cv.u.o, "supportedLocalesOf", B_INTL_SUP_LOCALES);
+        }
+    }
 #undef XCJS_INTL_CTOR
     Obj *sup_fn = obj_new(OBJ_NATIVE); sup_fn->native_id = B_INTL_SUPPORTED; sup_fn->name = xstrdup("supportedValuesOf");
     obj_set(intl, "supportedValuesOf", v_obj(sup_fn));

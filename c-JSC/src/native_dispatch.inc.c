@@ -14581,12 +14581,12 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
     case B_NF_RESOLVED: return (thisv.t == V_OBJ && thisv.u.o->proto == vm->intl_nf_proto) ? intl_nf_resolved(vm, thisv) : nf_resolved(vm, thisv);
     case B_DTF_RESOLVED: return (thisv.t == V_OBJ && thisv.u.o->proto == vm->intl_dtf_proto) ? intl_dtf_resolved(vm, thisv) : dtf_resolved(vm, thisv);
     case B_NF_PARTS: return (thisv.t == V_OBJ && thisv.u.o->proto == vm->intl_nf_proto) ? intl_nf_parts(vm, thisv, argc ? value_to_number(argv[0]) : NAN) : nf_parts(vm, thisv, argc ? value_to_number(argv[0]) : NAN);
-    case B_INTL_DISPLAYNAMES: return intl_display_new(vm, argc, argv);
-    case B_DN_OF: return dn_of(vm, thisv, argc ? argv[0] : v_undef());
-    case B_INTL_RELTIME: return intl_reltime_new(vm, argc, argv);
-    case B_RTF_FORMAT: return rtf_format(vm, thisv, argc ? value_to_number(argv[0]) : 0, argc > 1 ? argv[1] : v_str("day"));
-    case B_RTF_PARTS: return rtf_parts(vm, thisv, argc ? value_to_number(argv[0]) : 0, argc > 1 ? argv[1] : v_str("day"));
-    case B_RTF_RESOLVED: return rtf_resolved(vm, thisv);
+    case B_INTL_DISPLAYNAMES: return intl3_dn_new(vm, argc, argv);
+    case B_DN_OF: return intl3_dn_of(vm, thisv, argc ? argv[0] : v_undef());
+    case B_INTL_RELTIME: return intl3_rtf_new(vm, argc, argv);
+    case B_RTF_FORMAT: return intl3_rtf_format(vm, thisv, argc, argv);
+    case B_RTF_PARTS: return intl3_rtf_parts(vm, thisv, argc, argv);
+    case B_RTF_RESOLVED: return intl3_rtf_resolved(vm, thisv);
     case B_INTL_PLURALRULES: return intl2_pr_new(vm, argc, argv);
     case B_INTL_LISTFORMAT: return intl2_lf_new(vm, argc, argv);
     case B_PR_SELECT: return intl2_pr_select(vm, thisv, argc ? value_to_number(argv[0]) : 0);
@@ -14609,7 +14609,7 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
     case B_DF_PARTS: return intl2_dur_format_val(vm, thisv, argc ? argv[0] : v_undef(), 1);
     case B_INTL_NF: return intl2_nf_new(vm, argc, argv);
     case B_INTL_DTF: return intl2_dtf_new(vm, argc, argv);
-    case B_INTL_COLLATOR: return intl_collator_new(vm, argc, argv);
+    case B_INTL_COLLATOR: return intl3_coll_new(vm, argc, argv);
     case B_NF_FORMAT: return (thisv.t == V_OBJ && thisv.u.o->proto == vm->intl_nf_proto) ? intl_nf_format(vm, thisv, argc ? value_to_number(argv[0]) : NAN) : nf_format(vm, thisv, argc ? value_to_number(argv[0]) : NAN);
     case B_DTF_PARTS: return intl_dtf_parts(vm, thisv, argc ? argv[0] : v_undef());
     case B_DTF_RANGE: return intl_dtf_range(vm, thisv, argc, argv, 0);
@@ -14620,22 +14620,18 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
     case B_DTF_FORMAT_GET: return intl_dtf_get_format(vm, thisv);
     case B_DTF_RANGE_PARTS: return intl_dtf_range(vm, thisv, argc, argv, 1);
     case B_COLL_COMPARE_GET: return intl_coll_compare_get(vm, thisv);
-    case B_COLL_RESOLVED: return intl_coll_resolved(vm, thisv);
+    case B_COLL_RESOLVED: return intl3_coll_resolved(vm, thisv);
     case B_LF_PARTS: return intl2_lf_result(vm, thisv, argc ? argv[0] : v_undef(), 1);
     case B_LF_RESOLVED: return intl2_lf_resolved(vm, thisv);
     case B_PR_RANGE: return intl2_pr_range(vm, thisv, argc > 0 ? value_to_number(argv[0]) : 0, argc > 1 ? value_to_number(argv[1]) : 0);
-    case B_DN_RESOLVED: return intl_dn_resolved(vm, thisv);
+    case B_DN_RESOLVED: return intl3_dn_resolved(vm, thisv);
     case B_DF_RESOLVED: return intl2_df_resolved(vm, thisv);
     case B_INTL_CANON: return intl_canon_locales(vm, argc, argv);
+    case B_INTL_SUP_LOCALES: return intl3_supported_locales(vm, argc, argv);
     case B_LOCALE_MAX: return intl2_locale_maxmin(vm, thisv, 1);
     case B_LOCALE_MIN: return intl2_locale_maxmin(vm, thisv, 0);
     case B_LOCALE_GET: return intl2_locale_get(vm, thisv);
-    case B_COLL_COMPARE: {
-        char *a = argc ? value_to_cstring(vm, argv[0]) : xstrdup("");
-        char *b = argc > 1 ? value_to_cstring(vm, argv[1]) : xstrdup("");
-        int r = strcmp(a, b); free(a); free(b);
-        return v_num(r < 0 ? -1 : (r > 0 ? 1 : 0));
-    }
+    case B_COLL_COMPARE: return intl3_coll_compare(vm, thisv, argc, argv);
     case B_FETCH: {
         char *url = argc ? value_to_cstring(vm, argv[0]) : xstrdup("");
         Obj *p = promise_new(vm);
