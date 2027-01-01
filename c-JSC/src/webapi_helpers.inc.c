@@ -1379,6 +1379,49 @@ static int kt_hash(int is256, const unsigned char *msg, size_t mlen, const unsig
     ks_sponge_xof(rate, 12, 0x06, FN, fi, out, olen);
     free(FN); free(S); return 1;
 }
+
+static int ks_left_enc_len(size_t x) { int n = 0; do { n++; x >>= 8; } while (x); return 1 + n; }
+static int ks_right_enc_len(size_t x) { int n = 0; do { n++; x >>= 8; } while (x); return 1 + n; }
+static int ks_left_enc(size_t x, unsigned char *out) {
+    int n = 0; size_t t = x;
+    do { n++; t >>= 8; } while (t);
+    out[0] = (unsigned char)n;
+    for (int i = 0; i < n; i++) out[1 + i] = (unsigned char)((x >> (8 * (n - 1 - i))) & 0xFF);
+    return 1 + n;
+}
+static int ks_right_enc(size_t x, unsigned char *out) {
+    int n = 0; size_t t = x;
+    do { n++; t >>= 8; } while (t);
+    for (int i = 0; i < n; i++) out[i] = (unsigned char)((x >> (8 * (n - 1 - i))) & 0xFF);
+    out[n] = (unsigned char)n;
+    return 1 + n;
+}
+static void ks_kmac_hash(int is256, const unsigned char *key, size_t klen, const unsigned char *msg, size_t mlen,
+                         const unsigned char *cust, size_t clen, unsigned int outbits, unsigned char *out) {
+    size_t rate = is256 ? 136 : 168;
+    size_t raw_ns = (size_t)ks_left_enc_len(32) + 4 + (size_t)ks_left_enc_len(clen * 8) + clen;
+    size_t pad_ns = ((ks_left_enc_len(rate) + raw_ns + rate - 1) / rate) * rate;
+    size_t raw_k = (size_t)ks_left_enc_len(klen * 8) + klen;
+    size_t pad_k = ((ks_left_enc_len(rate) + raw_k + rate - 1) / rate) * rate;
+    size_t total = pad_ns + pad_k + mlen + (size_t)ks_right_enc_len(outbits);
+    unsigned char *buf = (unsigned char *)malloc(total ? total : 1);
+    if (!buf) return;
+    size_t pos = 0;
+    pos += (size_t)ks_left_enc(rate, buf + pos);
+    pos += (size_t)ks_left_enc(32, buf + pos);
+    memcpy(buf + pos, "KMAC", 4); pos += 4;
+    pos += (size_t)ks_left_enc(clen * 8, buf + pos);
+    if (clen) { memcpy(buf + pos, cust, clen); pos += clen; }
+    while (pos % rate) buf[pos++] = 0;
+    pos += (size_t)ks_left_enc(rate, buf + pos);
+    pos += (size_t)ks_left_enc(klen * 8, buf + pos);
+    if (klen) { memcpy(buf + pos, key, klen); pos += klen; }
+    while (pos % rate) buf[pos++] = 0;
+    if (mlen) { memcpy(buf + pos, msg, mlen); pos += mlen; }
+    pos += (size_t)ks_right_enc(outbits, buf + pos);
+    ks_sponge_xof((int)rate, 24, 0x04, buf, pos, out, (size_t)(outbits / 8));
+    free(buf);
+}
 static void hmac_hash(int which, const unsigned char *key, size_t klen, const unsigned char *msg, size_t mlen, unsigned char *out, size_t *olen) {
     size_t block = (which == 2 || which == 3) ? 128 : which == 4 ? 136 : which == 5 ? 104 : which == 6 ? 72 : 64;
     size_t dlen = which == 0 ? 20 : which == 1 ? 32 : which == 2 ? 48 : which == 3 ? 64 : which == 4 ? 32 : which == 5 ? 48 : 64;
@@ -5345,6 +5388,232 @@ static int chacha_import_jwk(VM *vm, Obj *p, int argc, Value *argv, char *alg) {
     promise_settle(vm, p, 1, v_obj(k));
     return 1;
 }
+
+/* ---------- w232: cSHAKE128/256 digest + KMAC128/256 (SP 800-185, pure C) ---------- */
+static const char *const crypto_kmac_usage[] = { "sign", "verify", NULL };
+static Value kmac_order_usages(VM *vm, Value usages) {
+    (void)vm;
+    Obj *a = obj_new(OBJ_ARRAY);
+    if (usages.t == V_OBJ && usages.u.o && usages.u.o->type == OBJ_ARRAY) {
+        for (int i = 0; crypto_kmac_usage[i]; i++) {
+            for (int j = 0; j < usages.u.o->len; j++) {
+                Value u = usages.u.o->items[j];
+                if (u.t == V_STR && u.u.s && !strcmp(u.u.s, crypto_kmac_usage[i])) { array_push_raw(a, u); break; }
+            }
+        }
+    }
+    return v_obj(a);
+}
+static int cshake_digest_op(VM *vm, Obj *p, int argc, Value *argv, int is256) {
+    (void)argc;
+    Value olv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "outputLength") : v_undef();
+    if (olv.t == V_UNDEF)
+        return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: passed algorithm cannot be converted to 'CShakeParams' because 'outputLength' is required in 'CShakeParams'."), 1;
+    double ld = value_to_number(olv);
+    if (ld != ld || (ld - ld) != 0)
+        return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: outputLength in passed algorithm is not a finite number."), 1;
+    if (ld < 0 || ld > 4294967295.0)
+        return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: outputLength in passed algorithm is outside the expected range of 0 to 4294967295."), 1;
+    unsigned int ol = (unsigned int)ld;
+    if (ol != 0 && (ol % 8) != 0)
+        return crypto_reject(vm, p, "NotSupportedError", "Invalid CShakeParams outputLength"), 1;
+    unsigned char *cust = NULL; size_t cn = 0;
+    Value cv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "customization") : v_undef();
+    if (cv.t != V_UNDEF) {
+        cust = crypto_bs_copy(cv, &cn);
+        if (!cust) return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: customization in passed algorithm is not instance of ArrayBuffer, Buffer, TypedArray, or DataView."), 1;
+        if (cn > 0) { free(cust); return crypto_reject(vm, p, "NotSupportedError", "Unsupported CShakeParams customization"), 1; }
+    }
+    size_t dn = 0; unsigned char *data = crypto_bs_copy(argv[1], &dn);
+    if (!data) { free(cust); return crypto_reject(vm, p, "TypeError", "Failed to execute 'digest' on 'SubtleCrypto': 2nd argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView."), 1; }
+    size_t obytes = (size_t)(ol / 8);
+    unsigned char *ob = (unsigned char *)malloc(obytes ? obytes : 1);
+    if (!ob) { free(data); free(cust); return crypto_reject(vm, p, "OperationError", "The operation failed for an operation-specific reason"), 1; }
+    ks_sponge_xof(is256 ? 136 : 168, 24, 0x1F, data, dn, ob, obytes);
+    free(data); free(cust);
+    Value out = ab_from_bytes(vm, (const char *)ob, (int)obytes);
+    free(ob);
+    promise_settle(vm, p, 1, out);
+    return 1;
+}
+static int kmac_generate_key(VM *vm, Obj *p, int argc, Value *argv, const char *name, int is256) {
+    (void)argc;
+    if (argv[2].t != V_OBJ || !argv[2].u.o || argv[2].u.o->type != OBJ_ARRAY)
+        return crypto_reject(vm, p, "TypeError", "Failed to execute 'generateKey' on 'SubtleCrypto': 3rd argument cannot be converted to sequence."), 1;
+    double ld = is256 ? 256.0 : 128.0;
+    if (argv[0].t == V_OBJ) {
+        Value lv = get_property(vm, argv[0], "length");
+        if (lv.t != V_UNDEF) {
+            ld = value_to_number(lv);
+            if (ld != ld || (ld - ld) != 0)
+                return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: length in passed algorithm is not a finite number."), 1;
+            if (ld < 0 || ld > 4294967295.0)
+                return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: length in passed algorithm is outside the expected range of 0 to 4294967295."), 1;
+        }
+    }
+    unsigned int ub = (unsigned int)ld;
+    if (ub < 32 || (ub % 8) != 0)
+        return crypto_reject(vm, p, "NotSupportedError", "Invalid key length"), 1;
+    if (ub > 134217728u)
+        return crypto_reject(vm, p, "OperationError", "Out of memory"), 1;
+    int bits = (int)ub;
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!crypto_parse_usages_label(vm, argv[2], crypto_kmac_usage, name, 0, &usages, &ename, &emsg))
+        return crypto_reject(vm, p, ename, emsg), 1;
+    usages = kmac_order_usages(vm, usages);
+    size_t n = (size_t)(bits / 8);
+    unsigned char *rnd = (unsigned char *)malloc(n ? n : 1);
+    if (!rnd) return crypto_reject(vm, p, "OperationError", "Out of memory"), 1;
+    crypto_random_bytes(rnd, n);
+    Obj *k = crypto_new_key(vm, "secret", name, -1, bits, rnd, n, value_to_bool(argv[1]), usages);
+    free(rnd);
+    promise_settle(vm, p, 1, v_obj(k));
+    return 1;
+}
+static int kmac_export_jwk(VM *vm, Obj *p, Value keyv, const char *name, int is256) {
+    (void)name;
+    if (!crypto_key_valid(keyv)) return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey"), 1;
+    if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    size_t n = 0; unsigned char *raw = crypto_key_raw_copy(keyv, &n);
+    if (!raw || n == 0) { free(raw); return crypto_reject(vm, p, "OperationError", "Invalid KMAC key"), 1; }
+    Obj *jwk = obj_new(OBJ_OBJECT);
+    obj_set(jwk, "key_ops", get_property(vm, keyv, "usages"));
+    obj_set(jwk, "ext", v_bool(1));
+    obj_set(jwk, "alg", v_str(is256 ? "K256" : "K128"));
+    obj_set(jwk, "kty", v_str("oct"));
+    char *b = rsa_b64url_enc(raw, n);
+    obj_set(jwk, "k", v_str(b));
+    free(b); free(raw);
+    promise_settle(vm, p, 1, v_obj(jwk));
+    return 1;
+}
+static int kmac_import_jwk(VM *vm, Obj *p, int argc, Value *argv, const char *name, int is256) {
+    (void)argc;
+    Value jv = argv[1];
+    if (jv.t == V_NULL) return crypto_reject(vm, p, "DataError", "Invalid keyData"), 1;
+    if (jv.t != V_OBJ || !jv.u.o) return crypto_reject(vm, p, "TypeError", "Failed to execute 'importKey' on 'SubtleCrypto': 2nd argument cannot be converted to a dictionary"), 1;
+    Value kty = get_property(vm, jv, "kty");
+    if (kty.t == V_UNDEF) return crypto_reject(vm, p, "DataError", "Invalid keyData"), 1;
+    char *ktys = value_to_cstring(vm, kty);
+    if (!ktys || strcmp(ktys, "oct")) { free(ktys); return crypto_reject(vm, p, "DataError", "Invalid JWK \"kty\" Parameter"), 1; }
+    free(ktys);
+    Value kv = get_property(vm, jv, "k");
+    if (kv.t == V_UNDEF) return crypto_reject(vm, p, "DataError", "Invalid keyData"), 1;
+    size_t n = 0; unsigned char *raw = NULL;
+    if (kv.t == V_STR && kv.u.s) raw = rsa_b64url_dec(kv.u.s, &n);
+    if (!raw || n < 4) { free(raw); return crypto_reject(vm, p, "NotSupportedError", "Invalid key length"), 1; }
+    if (argv[2].t == V_OBJ) {
+        Value lv = get_property(vm, argv[2], "length");
+        if (lv.t != V_UNDEF) {
+            double ld = value_to_number(lv);
+            if (ld != ld || (ld - ld) != 0) { free(raw); return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: length in passed algorithm is not a finite number."), 1; }
+            if (ld < 0 || ld > 4294967295.0) { free(raw); return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: length in passed algorithm is outside the expected range of 0 to 4294967295."), 1; }
+            unsigned int ub = (unsigned int)ld;
+            if (ub < 32 || (ub % 8) != 0) { free(raw); return crypto_reject(vm, p, "NotSupportedError", "Invalid key length"), 1; }
+            if ((double)ub != (double)(n * 8)) { free(raw); return crypto_reject(vm, p, "DataError", "Invalid key length"), 1; }
+        }
+    }
+    const char *wantalg = is256 ? "K256" : "K128";
+    Value av = get_property(vm, jv, "alg");
+    if (av.t != V_UNDEF) {
+        char *as = value_to_cstring(vm, av);
+        if (!as || strcmp(as, wantalg)) { free(as); free(raw); return crypto_reject(vm, p, "DataError", "JWK \"alg\" does not match the requested algorithm"), 1; }
+        free(as);
+    }
+    Value uv = get_property(vm, jv, "use");
+    if (uv.t != V_UNDEF) {
+        if (uv.t != V_STR || !uv.u.s || strcmp(uv.u.s, "sig")) { free(raw); return crypto_reject(vm, p, "DataError", "Invalid JWK \"use\" Parameter"), 1; }
+    }
+    int extractable = value_to_bool(argv[3]);
+    Value ev = get_property(vm, jv, "ext");
+    if (ev.t != V_UNDEF && !value_to_bool(ev) && extractable) { free(raw); return crypto_reject(vm, p, "DataError", "JWK \"ext\" Parameter and extractable mismatch"), 1; }
+    Value opsv = get_property(vm, jv, "key_ops");
+    if (opsv.t != V_UNDEF && (opsv.t != V_OBJ || !opsv.u.o || opsv.u.o->type != OBJ_ARRAY)) {
+        free(raw); return crypto_reject(vm, p, "TypeError", "Failed to execute 'importKey' on 'SubtleCrypto': key_ops in 2nd argument cannot be converted to sequence."), 1;
+    }
+    if (argv[4].t != V_OBJ || !argv[4].u.o || argv[4].u.o->type != OBJ_ARRAY) {
+        free(raw); return crypto_reject(vm, p, "TypeError", "Failed to execute 'importKey' on 'SubtleCrypto': 5th argument cannot be converted to sequence."), 1;
+    }
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!crypto_parse_usages_label(vm, argv[4], crypto_kmac_usage, name, 1, &usages, &ename, &emsg)) { free(raw); return crypto_reject(vm, p, ename, emsg), 1; }
+    usages = kmac_order_usages(vm, usages);
+    if (opsv.t == V_OBJ && opsv.u.o) {
+        for (int i = 0; i < usages.u.o->len; i++) {
+            Value u = usages.u.o->items[i];
+            int found = 0;
+            for (int j = 0; j < opsv.u.o->len; j++) {
+                char *o = value_to_cstring(vm, opsv.u.o->items[j]);
+                int eq = o && u.t == V_STR && !strcmp(o, u.u.s);
+                free(o);
+                if (eq) { found = 1; break; }
+            }
+            if (!found) { free(raw); return crypto_reject(vm, p, "DataError", "Key operations and usage mismatch"), 1; }
+        }
+    }
+    Obj *k = crypto_new_key(vm, "secret", name, -1, (int)(n * 8), raw, n, extractable, usages);
+    obj_set(k, "__fmt", v_str("jwk"));
+    obj_set(k, "__ext", argv[3]);
+    free(raw);
+    promise_settle(vm, p, 1, v_obj(k));
+    return 1;
+}
+static int kmac_sign_verify(VM *vm, Obj *p, int isverify, int argc, Value *argv, const char *name, int is256) {
+    (void)argc;
+    Value olv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "outputLength") : v_undef();
+    if (olv.t == V_UNDEF)
+        return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: passed algorithm cannot be converted to 'KmacParams' because 'outputLength' is required in 'KmacParams'."), 1;
+    double ld = value_to_number(olv);
+    if (ld != ld || (ld - ld) != 0)
+        return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: outputLength in passed algorithm is not a finite number."), 1;
+    if (ld < 0 || ld > 4294967295.0)
+        return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: outputLength in passed algorithm is outside the expected range of 0 to 4294967295."), 1;
+    unsigned int ol = (unsigned int)ld;
+    if (ol != 0 && (ol % 8) != 0)
+        return crypto_reject(vm, p, "NotSupportedError", "Invalid KmacParams outputLength"), 1;
+    unsigned char *cust = NULL; size_t cn = 0;
+    Value cv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "customization") : v_undef();
+    if (cv.t != V_UNDEF) {
+        cust = crypto_bs_copy(cv, &cn);
+        if (!cust) return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: customization in passed algorithm is not instance of ArrayBuffer, Buffer, TypedArray, or DataView."), 1;
+        if (cn > 512) { free(cust); return crypto_reject(vm, p, "OperationError", "The operation failed for an operation-specific reason"), 1; }
+    }
+    const char *opname = isverify ? "verify" : "sign";
+    if (!crypto_key_valid(argv[1])) {
+        static char kbuf[160]; snprintf(kbuf, sizeof(kbuf), "Failed to execute '%s' on 'SubtleCrypto': 2nd argument is not of type CryptoKey.", opname);
+        free(cust); return crypto_reject(vm, p, "TypeError", kbuf), 1;
+    }
+    if (!crypto_key_alg(vm, argv[1], name)) { free(cust); return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"), 1; }
+    if (!crypto_key_has_usage(vm, argv[1], isverify ? "verify" : "sign")) { free(cust); return crypto_reject(vm, p, "InvalidAccessError", isverify ? "Unable to use this key to verify" : "Unable to use this key to sign"), 1; }
+    size_t kn = 0; unsigned char *key = crypto_key_raw_copy(argv[1], &kn);
+    if (!key || kn < 4) { free(key); free(cust); return crypto_reject(vm, p, "NotSupportedError", "Invalid key length"), 1; }
+    if (kn > 512) { free(key); free(cust); return crypto_reject(vm, p, "OperationError", "The operation failed for an operation-specific reason"), 1; }
+    unsigned char *sigbuf = NULL; size_t sn = 0;
+    if (isverify) {
+        sigbuf = crypto_bs_copy(argv[2], &sn);
+        if (!sigbuf) { free(key); free(cust); return crypto_reject(vm, p, "TypeError", "Failed to execute 'verify' on 'SubtleCrypto': 3rd argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView."), 1; }
+    }
+    Value datav = isverify ? argv[3] : argv[2];
+    size_t dn = 0; unsigned char *data = crypto_bs_copy(datav, &dn);
+    if (!data) {
+        free(sigbuf); free(key); free(cust);
+        if (isverify) return crypto_reject(vm, p, "TypeError", "Failed to execute 'verify' on 'SubtleCrypto': 4th argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView."), 1;
+        return crypto_reject(vm, p, "TypeError", "Failed to execute 'sign' on 'SubtleCrypto': 3rd argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView."), 1;
+    }
+    size_t obytes = (size_t)(ol / 8);
+    unsigned char *mac = (unsigned char *)malloc(obytes ? obytes : 1);
+    if (!mac) { free(sigbuf); free(key); free(data); free(cust); return crypto_reject(vm, p, "OperationError", "The operation failed for an operation-specific reason"), 1; }
+    ks_kmac_hash(is256, key, kn, data, dn, cust, cn, ol, mac);
+    free(key); free(data); free(cust);
+    if (!isverify) {
+        Value out = ab_from_bytes(vm, (const char *)mac, (int)obytes);
+        free(mac); promise_settle(vm, p, 1, out); return 1;
+    }
+    int ok = (sn == obytes);
+    if (ok) { unsigned char diff = 0; for (size_t i = 0; i < obytes; i++) diff |= (unsigned char)(mac[i] ^ sigbuf[i]); ok = (diff == 0); }
+    free(mac); free(sigbuf);
+    promise_settle(vm, p, 1, v_bool(ok));
+    return 1;
+}
 static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
     Obj *p = promise_new(vm);
     if (!(thisv.t == V_OBJ && thisv.u.o && thisv.u.o->is_subtle)) return crypto_reject(vm, p, "TypeError", "Illegal invocation");
@@ -5353,7 +5622,15 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
     static const char *const derive_usage[] = { "deriveBits", "deriveKey", NULL };
     if (id == B_SUBTLE_DIGEST) {
         if (argc < 2) return crypto_reject(vm, p, "TypeError", "Failed to execute 'digest' on 'SubtleCrypto': 2 arguments required");
+        if (argv[0].t == V_OBJ && get_property(vm, argv[0], "name").t == V_UNDEF)
+            return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: passed algorithm cannot be converted to 'Algorithm' because 'name' is required in 'Algorithm'.");
         char *up = crypto_alg_upper(vm, argv[0]);
+        if (!strcmp(up, "CSHAKE128") || !strcmp(up, "CSHAKE256")) {
+            int is256_ = !strcmp(up, "CSHAKE256");
+            free(up);
+            cshake_digest_op(vm, p, argc, argv, is256_);
+            return v_obj(p);
+        }
         if (!strcmp(up, "KT128") || !strcmp(up, "KT256")) {
             int is256 = !strcmp(up, "KT256");
             free(up);
@@ -5402,9 +5679,16 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
     }
     if (id == B_SUBTLE_GENKEY) {
         if (argc < 3) return crypto_reject(vm, p, "TypeError", "Failed to execute 'generateKey' on 'SubtleCrypto': 3 arguments required");
+        if (argv[0].t == V_OBJ && get_property(vm, argv[0], "name").t == V_UNDEF)
+            return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: passed algorithm cannot be converted to 'Algorithm' because 'name' is required in 'Algorithm'.");
         char *alg = crypto_alg_upper(vm, argv[0]);
         int extractable = value_to_bool(argv[1]);
         const char *ename = NULL, *emsg = NULL;
+        if (!strcmp(alg, "KMAC128") || !strcmp(alg, "KMAC256")) {
+            int is256_ = !strcmp(alg, "KMAC256");
+            kmac_generate_key(vm, p, argc, argv, is256_ ? "KMAC256" : "KMAC128", is256_);
+            free(alg); return v_obj(p);
+        }
         if (!strcmp(alg, "CHACHA20-POLY1305")) {
             if (argv[2].t != V_OBJ || !argv[2].u.o || argv[2].u.o->type != OBJ_ARRAY) { free(alg); return crypto_reject(vm, p, "TypeError", "Failed to execute 'generateKey' on 'SubtleCrypto': 3rd argument cannot be converted to sequence."); }
             Value usages = v_undef();
@@ -5480,6 +5764,8 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
     }
     if (id == B_SUBTLE_IMPORT) {
         if (argc < 5) return crypto_reject(vm, p, "TypeError", "Failed to execute 'importKey' on 'SubtleCrypto': 5 arguments required");
+        if (argv[2].t == V_OBJ && get_property(vm, argv[2], "name").t == V_UNDEF)
+            return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: passed algorithm cannot be converted to 'Algorithm' because 'name' is required in 'Algorithm'.");
         char *fmt = value_to_cstring(vm, argv[0]);
         char *alg = crypto_alg_upper(vm, argv[2]);
         int extractable = value_to_bool(argv[3]);
@@ -5496,6 +5782,20 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
             }
             static char cbuf[128]; snprintf(cbuf, sizeof(cbuf), "Unable to import ChaCha20-Poly1305 using %s format", fmt);
             free(fmt); free(alg); return crypto_reject(vm, p, "NotSupportedError", cbuf);
+        }
+        if (!strcmp(alg, "KMAC128") || !strcmp(alg, "KMAC256")) {
+            int is256_ = !strcmp(alg, "KMAC256");
+            const char *kname = is256_ ? "KMAC256" : "KMAC128";
+            if (!strcmp(fmt, "jwk")) { kmac_import_jwk(vm, p, argc, argv, kname, is256_); free(fmt); free(alg); return v_obj(p); }
+            if (argv[4].t != V_OBJ || !argv[4].u.o || argv[4].u.o->type != OBJ_ARRAY) { free(fmt); free(alg); return crypto_reject(vm, p, "TypeError", "Failed to execute 'importKey' on 'SubtleCrypto': 5th argument cannot be converted to sequence."); }
+            for (int ui = 0; ui < argv[4].u.o->len; ui++) {
+                char *u0 = value_to_cstring(vm, argv[4].u.o->items[ui]);
+                int ok0 = u0 && crypto_usage_allowed(u0, crypto_kmac_usage);
+                free(u0);
+                if (!ok0) { static char ubuf[128]; snprintf(ubuf, sizeof(ubuf), "Unsupported key usage for %s key", kname); free(fmt); free(alg); return crypto_reject(vm, p, "SyntaxError", ubuf); }
+            }
+            static char kbuf[128]; snprintf(kbuf, sizeof(kbuf), "Unable to import %s using %s format", kname, fmt);
+            free(fmt); free(alg); return crypto_reject(vm, p, "NotSupportedError", kbuf);
         }
         if (!strcmp(fmt, "jwk") && !strcmp(alg, "AES-KW")) { aeskw_import_jwk(vm, p, argc, argv, alg); return v_obj(p); }
         if (!strcmp(fmt, "jwk") && (!strcmp(alg, "AES-GCM") || !strcmp(alg, "AES-CBC") || !strcmp(alg, "AES-CTR") || !strcmp(alg, "HMAC"))) { secret_import_jwk(vm, p, argc, argv, fmt, alg); return v_obj(p); }
@@ -5550,6 +5850,14 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         char *fmt = value_to_cstring(vm, argv[0]);
         int fk = crypto_format_kind(fmt);
         if (fk == 0) { free(fmt); return crypto_reject(vm, p, "TypeError", "Invalid KeyFormat enum value"); }
+        if (crypto_key_valid(argv[1]) && (crypto_key_alg(vm, argv[1], "KMAC128") || crypto_key_alg(vm, argv[1], "KMAC256"))) {
+            int is256_ = crypto_key_alg(vm, argv[1], "KMAC256");
+            const char *kname = is256_ ? "KMAC256" : "KMAC128";
+            if (!value_to_bool(get_property(vm, argv[1], "extractable"))) { free(fmt); return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"); }
+            if (!strcmp(fmt, "jwk")) { kmac_export_jwk(vm, p, argv[1], kname, is256_); free(fmt); return v_obj(p); }
+            static char mbuf[128]; snprintf(mbuf, sizeof(mbuf), "Unable to export %s secret key using %s format", kname, fmt);
+            free(fmt); return crypto_reject(vm, p, "NotSupportedError", mbuf);
+        }
         if (crypto_key_valid(argv[1]) && crypto_key_alg(vm, argv[1], "CHACHA20-POLY1305")) {
             if (!value_to_bool(get_property(vm, argv[1], "extractable"))) { free(fmt); return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"); }
             if (!strcmp(fmt, "jwk")) { if (chacha_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); }
@@ -5578,11 +5886,24 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
     if (id == B_SUBTLE_SIGN || id == B_SUBTLE_VERIFY) {
         int isverify = id == B_SUBTLE_VERIFY;
         if (argc < (isverify ? 4 : 3)) return crypto_reject(vm, p, "TypeError", isverify ? "Failed to execute 'verify' on 'SubtleCrypto': 4 arguments required" : "Failed to execute 'sign' on 'SubtleCrypto': 3 arguments required");
+        int no_name_ = (argv[0].t == V_OBJ && get_property(vm, argv[0], "name").t == V_UNDEF);
         char *alg = crypto_alg_upper(vm, argv[0]);
+        if (no_name_) {
+            if (!crypto_key_valid(argv[1])) {
+                static char nb[160]; snprintf(nb, sizeof(nb), "Failed to execute '%s' on 'SubtleCrypto': 2nd argument is not of type CryptoKey.", isverify ? "verify" : "sign");
+                free(alg); return crypto_reject(vm, p, "TypeError", nb);
+            }
+            free(alg); return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: passed algorithm cannot be converted to 'Algorithm' because 'name' is required in 'Algorithm'.");
+        }
         if (!strcmp(alg, "ED25519")) { if (ed_sign_verify_op(vm, p, isverify, argc, argv, alg)) return v_obj(p); }
         if (!strcmp(alg, "ED448")) { if (ed448_sign_verify_op(vm, p, isverify, argc, argv, alg)) return v_obj(p); }
         if (!strcmp(alg, "ECDSA")) { if (ec_ecdsa_sign_verify(vm, p, isverify, argc, argv, alg)) return v_obj(p); }
         if (rsa_alg_kind_upper(alg) >= 0) { if (rsa_sign_verify_op(vm, p, isverify, argc, argv, alg)) return v_obj(p); }
+        if (!strcmp(alg, "KMAC128") || !strcmp(alg, "KMAC256")) {
+            int is256_ = !strcmp(alg, "KMAC256");
+            kmac_sign_verify(vm, p, isverify, argc, argv, is256_ ? "KMAC256" : "KMAC128", is256_);
+            free(alg); return v_obj(p);
+        }
         if (strcmp(alg, "HMAC")) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported signing algorithm"); }
         free(alg);
         if (!crypto_key_alg(vm, argv[1], "HMAC")) return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch");
