@@ -890,14 +890,12 @@ static Value modhttp_native(VM *vm, Value thisv, int argc, Value *argv, double m
                 Value bv = get_property(vm, thisv, "\001body");
                 if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
                 if (argc > 0 && bv.t == V_OBJ && bv.u.o) {
-                    Obj *body = obj_new(OBJ_OBJECT);
                     Buf b; buf_init(&b);
                     Value dv = get_property(vm, bv, "\001data");
                     if (dv.t == V_OBJ) { unsigned char *p = NULL; int n = 0; if (modb_get_ta_bytes(vm, dv, &p, &n)) { if (n > 0) buf_append_n(&b, (const char *)p, (size_t)n); free(p); } }
                     http_bytes(vm, argv[0], &b);
                     Value bufv = http_buf_val(vm, b.data ? b.data : "", (int)b.len);
-                    obj_set(body, "\001data", bufv); obj_set(body, "\001len", v_num((double)b.len));
-                    obj_set(thisv.u.o, "\001body", v_obj(body));
+                    obj_set(bv.u.o, "\001data", bufv); obj_set(bv.u.o, "\001len", v_num((double)b.len));
                     free(b.data);
                 }
                 for (int i = 1; i < argc; i++) if (value_is_callable_value(argv[i])) {
@@ -998,12 +996,15 @@ static Value modhttp_native(VM *vm, Value thisv, int argc, Value *argv, double m
             if (!strcmp(nm, "write")) {
                 if (argc > 0) {
                     Value bv = get_property(vm, thisv, "\001body");
-                    Obj *body = obj_new(OBJ_OBJECT); Buf b; buf_init(&b);
-                    if (bv.t == V_OBJ) { Value dv = get_property(vm, bv, "\001data"); if (dv.t == V_OBJ) { unsigned char *p = NULL; int n = 0; if (modb_get_ta_bytes(vm, dv, &p, &n)) { if (n > 0) buf_append_n(&b, (const char *)p, (size_t)n); free(p); } } }
-                    http_bytes(vm, argv[0], &b);
-                    Value bufv = http_buf_val(vm, b.data ? b.data : "", (int)b.len);
-                    obj_set(body, "\001data", bufv); obj_set(body, "\001len", v_num((double)b.len));
-                    obj_set(thisv.u.o, "\001body", v_obj(body)); free(b.data);
+                    if (bv.t == V_OBJ && bv.u.o) {
+                        Buf b; buf_init(&b);
+                        Value dv = get_property(vm, bv, "\001data");
+                        if (dv.t == V_OBJ) { unsigned char *p = NULL; int n = 0; if (modb_get_ta_bytes(vm, dv, &p, &n)) { if (n > 0) buf_append_n(&b, (const char *)p, (size_t)n); free(p); } }
+                        http_bytes(vm, argv[0], &b);
+                        Value bufv = http_buf_val(vm, b.data ? b.data : "", (int)b.len);
+                        obj_set(bv.u.o, "\001data", bufv); obj_set(bv.u.o, "\001len", v_num((double)b.len));
+                        free(b.data);
+                    }
                 }
                 for (int i = 1; i < argc; i++) if (value_is_callable_value(argv[i])) { Value z = v_null(); call_value(vm, argv[i], v_undef(), 1, &z); }
                 return v_bool(1);

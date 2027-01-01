@@ -7,13 +7,17 @@ static int ws_has_open(VM *vm);
 static void modnet_pump(VM *vm);
 static int modnet_wait(VM *vm);
 static int modnet_has_open(void);
+static void moddg_pump(VM *vm);
+static int moddg_wait(VM *vm);
+static int moddg_has_open(void);
 static void run_tasks(VM *vm) {
     int guard = 0;
-    while ((vm->task_count > 0 || ws_has_open(vm) || modnet_has_open()) && !vm->failed && ++guard < 200000) {
+    while ((vm->task_count > 0 || ws_has_open(vm) || modnet_has_open() || moddg_has_open()) && !vm->failed && ++guard < 200000) {
         if (vm->task_count == 0) {
             int did = 0;
             if (ws_has_open(vm)) { if (ws_wait(vm)) did = 1; }
             if (modnet_has_open()) { if (modnet_wait(vm)) did = 1; }
+            if (moddg_has_open()) { if (moddg_wait(vm)) did = 1; }
             if (!did) break;
             promise_drain(vm);
             continue;
@@ -26,6 +30,7 @@ static void run_tasks(VM *vm) {
         promise_drain(vm);
         ws_pump(vm);
         modnet_pump(vm);
+        moddg_pump(vm);
         promise_drain(vm);
         int cleared = 0;
         for (int ci = 0; ci < vm->cleared_count; ci++) if (vm->cleared_ids[ci] == t.id) { cleared = 1; break; }
