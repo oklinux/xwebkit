@@ -2,6 +2,32 @@
  * ES module graph, static import/export declarations, live export getters,
  * import.meta and dynamic import(). Pure C99, no external dependencies. */
 
+static char **mod_conditions = NULL;
+static int mod_condition_count = 0;
+static int mod_condition_cap = 0;
+static void mod_add_condition(const char *name) {
+    if (!name || !*name) return;
+    for (int i = 0; i < mod_condition_count; i++)
+        if (!strcmp(mod_conditions[i], name)) return;
+    if (mod_condition_count >= mod_condition_cap) {
+        mod_condition_cap = mod_condition_cap ? mod_condition_cap * 2 : 4;
+        mod_conditions = (char **)xrealloc(mod_conditions, sizeof(char *) * (size_t)mod_condition_cap);
+    }
+    mod_conditions[mod_condition_count++] = xstrdup(name);
+}
+static int mod_condition_is_active(const char *name) {
+    if (!name || !*name) return 0;
+    if (!strcmp(name, "import") || !strcmp(name, "node") || !strcmp(name, "default")) return 1;
+    if (!strcmp(name, "require")) return 0;
+    for (int i = 0; i < mod_condition_count; i++)
+        if (!strcmp(mod_conditions[i], name)) return 1;
+    return 0;
+}
+static void mod_err_set(char *err, size_t errn, char *errcode, size_t ecn, const char *code, const char *msg) {
+    if (err && errn) snprintf(err, errn, "%s", msg ? msg : "");
+    if (errcode && ecn) snprintf(errcode, ecn, "%s", code ? code : "");
+}
+
 static void mod_name_add(char ***arr, int *n, int *cap, const char *name) {
     if (!name) return;
     for (int i = 0; i < *n; i++) if (!strcmp((*arr)[i], name)) return;
@@ -87,7 +113,7 @@ static int mod_is_dir(const char *path) {
 }
 static void mod_split_suffix(const char *spec, char *pathbuf, size_t pn, char *suffix, size_t sn) {
     const char *q = spec ? spec : "";
-    const char *s = strpbrk(q, "?#");
+    const char *s = strpbrk(q[0] == '#' ? q + 1 : q, "?#");
     size_t pl = s ? (size_t)(s - q) : strlen(q);
     if (pl >= pn) pl = pn - 1;
     memcpy(pathbuf, q, pl); pathbuf[pl] = 0;
@@ -121,6 +147,74 @@ static char *mod_url_encode_path(const char *path) {
     out[oi] = 0;
     return out;
 }
+static void mod_str_lower_inplace(char *s) {
+    if (!s) return;
+    for (; *s; s++) if (*s >= 'A' && *s <= 'Z') *s = (char)(*s - 'A' + 'a');
+}
+/* Parse a data: URL. Returns 0 on success, -1 for malformed URL, -2 for unknown media type.
+ * On success *out_media is lowercased media type, *out_src the decoded module source. */
+static int mod_data_url_parse(const char *spec, char **out_media, char **out_src, int *out_json) {
+    *out_media = NULL; *out_src = NULL; if (out_json) *out_json = 0;
+    if (!spec || strncmp(spec, "data:", 5) != 0) return -1;
+    const char *p = spec + 5;
+    const char *comma = strchr(p, ',');
+    if (!comma) return -1;
+    size_t mlen = (size_t)(comma - p);
+    char *meta = (char *)xmalloc(mlen + 1);
+    memcpy(meta, p, mlen); meta[mlen] = 0;
+    mod_str_lower_inplace(meta);
+    char *media = NULL;
+    int is_b64 = 0;
+    char *tok = meta;
+    int first = 1;
+    while (tok) {
+        char *semi = strchr(tok, ';');
+        if (semi) *semi = 0;
+        if (first) {
+            first = 0;
+            if (*tok) media = xstrdup(tok);
+        } else {
+            if (!strcmp(tok, "base64")) is_b64 = 1;
+        }
+        tok = semi ? semi + 1 : NULL;
+    }
+    free(meta);
+    if (!media) media = xstrdup("text/plain");
+    const char *payload = comma + 1;
+    char *src = NULL;
+    if (is_b64) {
+        Buf bytes; buf_init(&bytes);
+        size_t read = 0;
+        char *ps = xstrdup(payload);
+        int ok = b64_from_base64_core(ps, 0, 2, (size_t)-1, &bytes, &read);
+        free(ps);
+        if (!ok) { free(bytes.data); free(media); return -1; }
+        src = bytes.data ? buf_take(&bytes) : xstrdup("");
+    } else {
+        Buf b; buf_init(&b);
+        for (const char *q = payload; *q; q++) {
+            if (*q == '%' && isxdigit((unsigned char)q[1]) && isxdigit((unsigned char)q[2])) {
+                buf_putc(&b, (char)((hexval(q[1]) << 4) | hexval(q[2])));
+                q += 2;
+            } else {
+                buf_putc(&b, *q);
+            }
+        }
+        src = buf_take(&b);
+    }
+    int is_json = !strcmp(media, "application/json");
+    int is_js = !strcmp(media, "text/javascript") || !strcmp(media, "application/javascript")
+             || !strcmp(media, "text/ecmascript") || !strcmp(media, "application/ecmascript");
+    if (!is_json && !is_js) {
+        free(src);
+        *out_media = media;
+        return -2;
+    }
+    *out_media = media;
+    *out_src = src;
+    if (out_json) *out_json = is_json;
+    return 0;
+}
 static char *mod_resolve_candidate(VM *vm, const char *candidate, char out[PATH_MAX], int allow_ext, int depth);
 static int mod_pkg_load(VM *vm, const char *pkgdir, Obj **out_pkg) {
     *out_pkg = NULL;
@@ -137,8 +231,9 @@ static int mod_pkg_load(VM *vm, const char *pkgdir, Obj **out_pkg) {
     *out_pkg = v.u.o;
     return 1;
 }
-static char *mod_export_target_pick(VM *vm, Value v, const char *star, int depth) {
+static char *mod_target_pick(VM *vm, Value v, const char *star, int depth, int *blocked) {
     if (depth > 12 || vm_stopped(vm)) return NULL;
+    if (v.t == V_NULL) { if (blocked) *blocked = 1; return NULL; }
     if (v.t == V_STR) {
         const char *ts = v.u.s ? v.u.s : "";
         if (!star) return xstrdup(ts);
@@ -160,23 +255,29 @@ static char *mod_export_target_pick(VM *vm, Value v, const char *star, int depth
             char key[32]; snprintf(key, sizeof(key), "%d", i);
             Value iv = get_property(vm, v, key);
             if (vm_stopped(vm)) return NULL;
-            char *t = mod_export_target_pick(vm, iv, star, depth + 1);
+            int b = 0;
+            char *t = mod_target_pick(vm, iv, star, depth + 1, &b);
             if (t) return t;
+            if (b) { if (blocked) *blocked = 1; return NULL; }
         }
         return NULL;
     }
-    static const char *conds[] = { "import", "node", "default", "require", NULL };
-    for (int ci = 0; conds[ci]; ci++) {
-        Prop *pr = obj_find_prop(o, conds[ci]);
-        if (!pr || !pr->enumerable) continue;
-        Value cv = get_property(vm, v, conds[ci]);
+    for (Prop *pr = o->props; pr; pr = pr->next) {
+        if (!pr->key || !mod_condition_is_active(pr->key)) continue;
+        Value cv = get_property(vm, v, pr->key);
         if (vm_stopped(vm)) return NULL;
-        if (cv.t == V_STR || cv.t == V_OBJ) {
-            char *t = mod_export_target_pick(vm, cv, star, depth + 1);
+        if (cv.t == V_STR || cv.t == V_OBJ || cv.t == V_NULL) {
+            int b = 0;
+            char *t = mod_target_pick(vm, cv, star, depth + 1, &b);
             if (t) return t;
+            if (b) { if (blocked) *blocked = 1; return NULL; }
         }
     }
     return NULL;
+}
+static char *mod_export_target_pick(VM *vm, Value v, const char *star, int depth) {
+    int blocked = 0;
+    return mod_target_pick(vm, v, star, depth, &blocked);
 }
 /* returns: 0 = no exports field, 1 = matched (target out), -1 = exports present but path not exported */
 static int mod_exports_resolve(VM *vm, Obj *pkg, const char *subpath, char **out_target) {
@@ -285,16 +386,82 @@ static char *mod_resolve_candidate(VM *vm, const char *candidate, char out[PATH_
     }
     return NULL;
 }
-static char *mod_resolve_bare(VM *vm, const char *spec, const char *base_path, char out[PATH_MAX], char *err, size_t errn) {
+static int mod_find_pkg_scope(VM *vm, const char *base_path, char scope_dir[PATH_MAX], char pkgfile[PATH_MAX], Obj **out_pkg) {
+    *out_pkg = NULL;
+    if (scope_dir && PATH_MAX) scope_dir[0] = 0;
+    if (pkgfile && PATH_MAX) pkgfile[0] = 0;
+    char *dir = mod_path_dirname(base_path ? base_path : ".");
+    for (int hops = 0; hops < 64 && dir; hops++) {
+        char pj[PATH_MAX];
+        snprintf(pj, sizeof(pj), "%s/package.json", dir[0] == '/' ? dir : ".");
+        if (mod_is_file(pj)) {
+            snprintf(scope_dir, PATH_MAX, "%s", dir);
+            snprintf(pkgfile, PATH_MAX, "%s", pj);
+            Obj *pkg = NULL;
+            mod_pkg_load(vm, dir, &pkg);
+            if (vm_stopped(vm)) { free(dir); return 0; }
+            *out_pkg = pkg;
+            free(dir);
+            return 1;
+        }
+        if (!strcmp(dir, "/") || !strcmp(dir, ".")) break;
+        char *parent = mod_path_dirname(dir);
+        if (!parent || !strcmp(parent, dir)) { free(parent); break; }
+        free(dir); dir = parent;
+    }
+    free(dir);
+    return 0;
+}
+static int mod_obj_has_key(Obj *o, const char *key) {
+    if (!o || !key) return 0;
+    for (Prop *pr = o->props; pr; pr = pr->next) if (pr->key && !strcmp(pr->key, key)) return 1;
+    return 0;
+}
+static char *mod_resolve_bare(VM *vm, const char *spec, const char *base_path, char out[PATH_MAX], char *err, size_t errn, char *errcode, size_t ecn) {
+    const char *base_show = base_path ? base_path : ".";
     const char *slash = strchr(spec, '/');
     if (spec[0] == '@' && slash) slash = strchr(slash + 1, '/');
     size_t pn = slash ? (size_t)(slash - spec) : strlen(spec);
-    if (pn == 0) return NULL;
+    if (pn == 0) {
+        char msg[800];
+        snprintf(msg, sizeof(msg), "Cannot find package '%s' imported from %s", spec, base_show);
+        mod_err_set(err, errn, errcode, ecn, "ERR_MODULE_NOT_FOUND", msg);
+        return NULL;
+    }
     char pkgname[512]; if (pn >= sizeof(pkgname)) pn = sizeof(pkgname) - 1;
     memcpy(pkgname, spec, pn); pkgname[pn] = 0;
     char subpath[1024];
     if (slash && slash[1]) snprintf(subpath, sizeof(subpath), "./%s", slash + 1);
     else snprintf(subpath, sizeof(subpath), ".");
+    /* Package self-reference: nearest package scope with matching name and exports. */
+    {
+        char scope_dir[PATH_MAX], pkgfile[PATH_MAX];
+        Obj *spkg = NULL;
+        if (mod_find_pkg_scope(vm, base_path, scope_dir, pkgfile, &spkg) && spkg) {
+            Value nv = get_property(vm, v_obj(spkg), "name");
+            if (vm_stopped(vm)) return NULL;
+            if (nv.t == V_STR && nv.u.s && !strcmp(nv.u.s, pkgname) && mod_obj_has_key(spkg, "exports")) {
+                char *target = NULL;
+                int er = mod_exports_resolve(vm, spkg, subpath, &target);
+                if (vm_stopped(vm)) { free(target); return NULL; }
+                if (er > 0 && target) {
+                    char cand[PATH_MAX];
+                    snprintf(cand, sizeof(cand), "%s/%s", scope_dir, target + 2);
+                    free(target);
+                    if (mod_resolve_candidate(vm, cand, out, 1, 0)) return out;
+                    char msg[800];
+                    snprintf(msg, sizeof(msg), "Cannot find module '%s' imported from %s", cand, base_show);
+                    mod_err_set(err, errn, errcode, ecn, "ERR_MODULE_NOT_FOUND", msg);
+                    return NULL;
+                }
+                free(target);
+                char msg[900];
+                snprintf(msg, sizeof(msg), "Package subpath '%s' is not defined by \"exports\" in %s imported from %s", subpath, pkgfile, base_show);
+                mod_err_set(err, errn, errcode, ecn, "ERR_PACKAGE_PATH_NOT_EXPORTED", msg);
+                return NULL;
+            }
+        }
+    }
     char *dir = mod_path_dirname(base_path ? base_path : ".");
     for (int hops = 0; hops < 64 && dir; hops++) {
         char pkgdir[PATH_MAX], nm[PATH_MAX];
@@ -308,7 +475,9 @@ static char *mod_resolve_bare(VM *vm, const char *spec, const char *base_path, c
             int er = has_pkg ? mod_exports_resolve(vm, pkg, subpath, &target) : 0;
             if (vm_stopped(vm)) { free(dir); free(target); return NULL; }
             if (er < 0) {
-                if (err && errn) snprintf(err, errn, "Package subpath '%s' is not defined by \"exports\" in %s/package.json", subpath, pkgdir);
+                char msg[900];
+                snprintf(msg, sizeof(msg), "Package subpath '%s' is not defined by \"exports\" in %s/package.json imported from %s", subpath, pkgdir, base_show);
+                mod_err_set(err, errn, errcode, ecn, "ERR_PACKAGE_PATH_NOT_EXPORTED", msg);
                 free(dir); return NULL;
             }
             if (er > 0 && target) {
@@ -316,14 +485,18 @@ static char *mod_resolve_bare(VM *vm, const char *spec, const char *base_path, c
                 snprintf(cand, sizeof(cand), "%s/%s", pkgdir, target + 2);
                 free(target);
                 if (mod_resolve_candidate(vm, cand, out, 1, 0)) { free(dir); return out; }
-                if (err && errn) snprintf(err, errn, "Cannot find module '%s'", spec);
+                char msg[800];
+                snprintf(msg, sizeof(msg), "Cannot find module '%s' imported from %s", cand, base_show);
+                mod_err_set(err, errn, errcode, ecn, "ERR_MODULE_NOT_FOUND", msg);
                 free(dir); return NULL;
             }
             if (strcmp(subpath, ".") != 0) {
                 char cand[PATH_MAX];
                 snprintf(cand, sizeof(cand), "%s/%s", pkgdir, subpath + 2);
                 if (mod_resolve_candidate(vm, cand, out, 1, 0)) { free(dir); return out; }
-                if (err && errn) snprintf(err, errn, "Cannot find module '%s'", spec);
+                char msg[800];
+                snprintf(msg, sizeof(msg), "Cannot find module '%s' imported from %s", cand, base_show);
+                mod_err_set(err, errn, errcode, ecn, "ERR_MODULE_NOT_FOUND", msg);
                 free(dir); return NULL;
             }
             if (has_pkg && pkg) {
@@ -336,7 +509,9 @@ static char *mod_resolve_bare(VM *vm, const char *spec, const char *base_path, c
                 }
             }
             if (mod_resolve_candidate(vm, pkgdir, out, 0, 0)) { free(dir); return out; }
-            if (err && errn) snprintf(err, errn, "Cannot find module '%s'", spec);
+            char msg[800];
+            snprintf(msg, sizeof(msg), "Cannot find module '%s' imported from %s", pkgdir, base_show);
+            mod_err_set(err, errn, errcode, ecn, "ERR_MODULE_NOT_FOUND", msg);
             free(dir); return NULL;
         }
         if (!strcmp(dir, "/") || !strcmp(dir, ".")) break;
@@ -345,13 +520,111 @@ static char *mod_resolve_bare(VM *vm, const char *spec, const char *base_path, c
         free(dir); dir = parent;
     }
     free(dir);
-    if (err && errn) snprintf(err, errn, "Cannot find package '%s'", spec);
+    {
+        char msg[800];
+        snprintf(msg, sizeof(msg), "Cannot find package '%s' imported from %s", spec, base_show);
+        mod_err_set(err, errn, errcode, ecn, "ERR_MODULE_NOT_FOUND", msg);
+    }
     return NULL;
 }
-static char *mod_resolve_spec(VM *vm, const char *spec, const char *base_path, char out[PATH_MAX], char suffix[1024], char *err, size_t errn) {
+static char *mod_resolve_imports(VM *vm, const char *spec, const char *base_path, char out[PATH_MAX], char *err, size_t errn, char *errcode, size_t ecn, int depth) {
+    const char *base_show = base_path ? base_path : ".";
+    if (depth > 8) {
+        char msg[800];
+        snprintf(msg, sizeof(msg), "Invalid package import target for '%s' imported from %s", spec, base_show);
+        mod_err_set(err, errn, errcode, ecn, "ERR_INVALID_PACKAGE_TARGET", msg);
+        return NULL;
+    }
+    char scope_dir[PATH_MAX], pkgfile[PATH_MAX];
+    Obj *pkg = NULL;
+    int has_scope = mod_find_pkg_scope(vm, base_path, scope_dir, pkgfile, &pkg);
+    if (vm_stopped(vm)) return NULL;
+    Value iv = v_undef();
+    if (has_scope && pkg) iv = get_property(vm, v_obj(pkg), "imports");
+    if (vm_stopped(vm)) return NULL;
+    if (iv.t != V_OBJ || !iv.u.o) {
+        char msg[900];
+        if (has_scope && pkg)
+            snprintf(msg, sizeof(msg), "Package import specifier \"%s\" is not defined in package %s imported from %s", spec, pkgfile, base_show);
+        else
+            snprintf(msg, sizeof(msg), "Package import specifier \"%s\" is not defined imported from %s", spec, base_show);
+        mod_err_set(err, errn, errcode, ecn, "ERR_PACKAGE_IMPORT_NOT_DEFINED", msg);
+        return NULL;
+    }
+    Obj *io = iv.u.o;
+    Prop *hit = NULL;
+    for (Prop *pr = io->props; pr; pr = pr->next) {
+        if (!pr->key || pr->key[0] != '#') continue;
+        if (!strcmp(pr->key, spec)) { hit = pr; break; }
+    }
+    char *starval = NULL;
+    const char *best_key = NULL;
+    size_t best_pre = 0;
+    if (!hit) {
+        for (Prop *pr = io->props; pr; pr = pr->next) {
+            if (!pr->key || pr->key[0] != '#') continue;
+            const char *star = strchr(pr->key, '*');
+            if (!star || strchr(star + 1, '*')) continue;
+            size_t pre = (size_t)(star - pr->key), suf = strlen(star + 1);
+            if (strlen(spec) < pre + suf) continue;
+            if (strncmp(spec, pr->key, pre) != 0) continue;
+            if (strcmp(spec + strlen(spec) - suf, star + 1) != 0) continue;
+            if (!best_key || pre > best_pre) {
+                free(starval); starval = NULL;
+                size_t sl = strlen(spec) - pre - suf;
+                starval = (char *)xmalloc(sl + 1);
+                memcpy(starval, spec + pre, sl); starval[sl] = 0;
+                best_key = pr->key; best_pre = pre;
+            }
+        }
+    }
+    const char *key = hit ? hit->key : best_key;
+    if (!key) {
+        free(starval);
+        char msg[900];
+        snprintf(msg, sizeof(msg), "Package import specifier \"%s\" is not defined in package %s imported from %s", spec, pkgfile, base_show);
+        mod_err_set(err, errn, errcode, ecn, "ERR_PACKAGE_IMPORT_NOT_DEFINED", msg);
+        return NULL;
+    }
+    Value tv = get_property(vm, v_obj(io), key);
+    if (vm_stopped(vm)) { free(starval); return NULL; }
+    char *target = mod_export_target_pick(vm, tv, starval, 0);
+    free(starval);
+    if (!target || !*target) {
+        free(target);
+        char msg[900];
+        snprintf(msg, sizeof(msg), "Package import specifier \"%s\" is not defined in package %s imported from %s", spec, pkgfile, base_show);
+        mod_err_set(err, errn, errcode, ecn, "ERR_PACKAGE_IMPORT_NOT_DEFINED", msg);
+        return NULL;
+    }
+    if (target[0] == '.' && target[1] == '/') {
+        char cand[PATH_MAX];
+        snprintf(cand, sizeof(cand), "%s/%s", scope_dir, target + 2);
+        free(target);
+        if (mod_resolve_candidate(vm, cand, out, 1, 0)) return out;
+        char msg[800];
+        snprintf(msg, sizeof(msg), "Cannot find module '%s' imported from %s", cand, base_show);
+        mod_err_set(err, errn, errcode, ecn, "ERR_MODULE_NOT_FOUND", msg);
+        return NULL;
+    }
+    if (target[0] == '/' || (target[0] == '.' && target[1] == '.')) {
+        char msg[900];
+        snprintf(msg, sizeof(msg), "Invalid package target \"%s\" for import \"%s\" imported from %s", target, spec, base_show);
+        mod_err_set(err, errn, errcode, ecn, "ERR_INVALID_PACKAGE_TARGET", msg);
+        free(target);
+        return NULL;
+    }
+    /* External package target: resolve relative to the package scope. */
+    char *rp = mod_resolve_bare(vm, target, has_scope ? pkgfile : base_path, out, err, errn, errcode, ecn);
+    free(target);
+    return rp;
+}
+static char *mod_resolve_spec(VM *vm, const char *spec, const char *base_path, char out[PATH_MAX], char suffix[1024], char *err, size_t errn, char *errcode, size_t ecn) {
     if (suffix) suffix[0] = 0;
     if (err && errn) err[0] = 0;
+    if (errcode && ecn) errcode[0] = 0;
     if (!spec || !*spec) return NULL;
+    const char *base_show = base_path ? base_path : ".";
     char pathpart[PATH_MAX];
     char local_suffix[1024];
     mod_split_suffix(spec, pathpart, sizeof(pathpart), local_suffix, sizeof(local_suffix));
@@ -361,16 +634,36 @@ static char *mod_resolve_spec(VM *vm, const char *spec, const char *base_path, c
     int is_file_url = 0;
     if (!strncmp(decoded, "file://", 7)) { memmove(decoded, decoded + 7, strlen(decoded + 7) + 1); mod_url_decode_inplace(decoded); is_file_url = 1; }
     if (is_file_url || decoded[0] == '/') {
-        return mod_resolve_candidate(vm, decoded, out, 1, 0);
+        if (mod_resolve_candidate(vm, decoded, out, 1, 0)) return out;
+        char msg[800];
+        snprintf(msg, sizeof(msg), "Cannot find module '%s' imported from %s", decoded, base_show);
+        mod_err_set(err, errn, errcode, ecn, "ERR_MODULE_NOT_FOUND", msg);
+        return NULL;
+    }
+    if (base_path && !strncmp(base_path, "data:", 5)) {
+        char msg[900];
+        snprintf(msg, sizeof(msg), "Failed to resolve module specifier \"%s\" from \"%s\": Invalid relative URL or base scheme is not hierarchical.", spec, base_path);
+        mod_err_set(err, errn, errcode, ecn, "ERR_UNSUPPORTED_RESOLVE_REQUEST", msg);
+        return NULL;
     }
     if (decoded[0] == '.' && (decoded[1] == 0 || decoded[1] == '/' || (decoded[1] == '.' && (decoded[2] == 0 || decoded[2] == '/')))) {
         char *dir = mod_path_dirname(base_path ? base_path : ".");
         char cand[PATH_MAX];
         snprintf(cand, sizeof(cand), "%s/%s", dir, decoded);
         free(dir);
-        return mod_resolve_candidate(vm, cand, out, 1, 0);
+        if (mod_resolve_candidate(vm, cand, out, 1, 0)) return out;
+        char msg[800];
+        snprintf(msg, sizeof(msg), "Cannot find module '%s' imported from %s", cand, base_show);
+        mod_err_set(err, errn, errcode, ecn, "ERR_MODULE_NOT_FOUND", msg);
+        return NULL;
     }
-    if (!strchr(decoded, ':')) return mod_resolve_bare(vm, decoded, base_path, out, err, errn);
+    if (decoded[0] == '#') return mod_resolve_imports(vm, decoded, base_path, out, err, errn, errcode, ecn, 0);
+    if (!strchr(decoded, ':')) return mod_resolve_bare(vm, decoded, base_path, out, err, errn, errcode, ecn);
+    {
+        char msg[800];
+        snprintf(msg, sizeof(msg), "Only URLs with a scheme in: file, data, and node are supported by the default ESM loader. Received protocol '%s:'", decoded);
+        mod_err_set(err, errn, errcode, ecn, "ERR_UNSUPPORTED_ESM_URL_SCHEME", msg);
+    }
     return NULL;
 }
 
@@ -444,6 +737,13 @@ static Value module_meta_resolve(VM *vm, Obj *rec, Value spec) {
         size_t bl = strlen(vm->entry_dir) + 3;
         if (bl < sizeof(base)) { snprintf(base, sizeof(base), "%s/_", vm->entry_dir); have_base = 1; }
     }
+    if (have_base && !strncmp(base, "data:", 5) && sp[0] != '/' && !strchr(sp, ':')) {
+        char msg[1000];
+        snprintf(msg, sizeof(msg), "Failed to resolve module specifier \"%s\" from \"%s\": Invalid relative URL or base scheme is not hierarchical.", sp, base);
+        mod_throw_mod_err(vm, "ERR_UNSUPPORTED_RESOLVE_REQUEST", msg);
+        free(sp);
+        return v_undef();
+    }
     if (!strncmp(sp, "file://", 7)) {
         char pathpart[PATH_MAX], suffix[1024];
         mod_split_suffix(sp + 7, pathpart, sizeof(pathpart), suffix, sizeof(suffix));
@@ -482,8 +782,8 @@ static Value module_meta_resolve(VM *vm, Obj *rec, Value spec) {
         out = v_str(sp);
     } else {
         /* bare package specifier: resolve package if visible */
-        char resolved[PATH_MAX], suffix[1024], rerr[512];
-        char *rp = mod_resolve_spec(vm, sp, have_base ? base : NULL, resolved, suffix, rerr, sizeof(rerr));
+        char resolved[PATH_MAX], suffix[1024], rerr[1024], rcode[64];
+        char *rp = mod_resolve_spec(vm, sp, have_base ? base : NULL, resolved, suffix, rerr, sizeof(rerr), rcode, sizeof(rcode));
         if (rp) {
             char *enc = mod_url_encode_path(rp);
             size_t bl = strlen(enc) + strlen(suffix) + 8;
@@ -492,10 +792,10 @@ static Value module_meta_resolve(VM *vm, Obj *rec, Value spec) {
             out = v_str(u);
             free(u); free(enc);
         } else {
-            char msg[700];
+            char msg[1000];
             if (rerr[0]) snprintf(msg, sizeof(msg), "%s", rerr);
-            else snprintf(msg, sizeof(msg), "Cannot find package '%s' imported from %s", sp, have_base ? base : ".");
-            mod_throw_mod_err(vm, strstr(rerr, "\"exports\"") ? "ERR_PACKAGE_PATH_NOT_EXPORTED" : "ERR_MODULE_NOT_FOUND", msg);
+            else snprintf(msg, sizeof(msg), "Cannot find module '%s' imported from %s", sp, have_base ? base : ".");
+            mod_throw_mod_err(vm, rcode[0] ? rcode : "ERR_MODULE_NOT_FOUND", msg);
             out = v_undef();
         }
     }
@@ -769,7 +1069,8 @@ static Value module_load_spec_ex(VM *vm, const char *spec, const char *base_path
     return module_load_spec_full(vm, spec, base_path, attr_type, NULL, NULL);
 }
 static void mod_throw_mod_err(VM *vm, const char *code, const char *msg) {
-    vm_throw_named(vm, "Error", msg);
+    if (code && !strcmp(code, "ERR_UNSUPPORTED_RESOLVE_REQUEST")) vm_throw_type(vm, msg);
+    else vm_throw_named(vm, "Error", msg);
     if (vm->thrown.t == V_OBJ && vm->thrown.u.o && code)
         obj_set(vm->thrown.u.o, "code", v_str(code));
 }
@@ -777,7 +1078,7 @@ static Value module_load_spec_full(VM *vm, const char *spec, const char *base_pa
                                    const char *bad_key, const char *bad_val) {
     char resolved[PATH_MAX];
     char suffix[1024];
-    char rerr[512];
+    char rerr[1024], rcode[64];
     char *fallback_base = NULL;
     if (!base_path && vm && vm->entry_dir) {
         size_t bl = strlen(vm->entry_dir) + 3;
@@ -785,47 +1086,98 @@ static Value module_load_spec_full(VM *vm, const char *spec, const char *base_pa
         snprintf(fallback_base, bl, "%s/_", vm->entry_dir);
         base_path = fallback_base;
     }
-    int resolved_ok = mod_resolve_spec(vm, spec, base_path, resolved, suffix, rerr, sizeof(rerr)) != NULL;
-    free(fallback_base);
-    if (vm_stopped(vm)) return v_undef();
-    if (!resolved_ok) {
-        char msg[800];
-        if (rerr[0]) snprintf(msg, sizeof(msg), "%s", rerr);
-        else snprintf(msg, sizeof(msg), "Cannot find module '%s'", spec ? spec : "");
-        mod_throw_mod_err(vm, strstr(rerr, "\"exports\"") ? "ERR_PACKAGE_PATH_NOT_EXPORTED" : "ERR_MODULE_NOT_FOUND", msg);
-        return v_undef();
+    int data_mode = spec && !strncmp(spec, "data:", 5);
+    char *data_src = NULL;
+    char *data_media = NULL;
+    int data_json = 0;
+    int resolved_ok = 0;
+    if (data_mode) {
+        if (strlen(spec) >= 15000) {
+            free(fallback_base);
+            vm_throw_named(vm, "RangeError", "data URL module is too long");
+            return v_undef();
+        }
+        int dp = mod_data_url_parse(spec, &data_media, &data_src, &data_json);
+        if (dp == -1) {
+            free(fallback_base);
+            vm_throw_type(vm, "Invalid URL");
+            if (vm->thrown.t == V_OBJ && vm->thrown.u.o) obj_set(vm->thrown.u.o, "code", v_str("ERR_INVALID_URL"));
+            return v_undef();
+        }
+        if (dp == -2) {
+            free(fallback_base);
+            char msg[900];
+            snprintf(msg, sizeof(msg), "Unknown module format: %s for URL %s", data_media ? data_media : "null", spec);
+            vm_throw_named(vm, "RangeError", msg);
+            if (vm->thrown.t == V_OBJ && vm->thrown.u.o) obj_set(vm->thrown.u.o, "code", v_str("ERR_UNKNOWN_MODULE_FORMAT"));
+            free(data_media);
+            return v_undef();
+        }
+        snprintf(resolved, sizeof(resolved), "%s", spec);
+        suffix[0] = 0;
+        resolved_ok = 1;
+    } else {
+        resolved_ok = mod_resolve_spec(vm, spec, base_path, resolved, suffix, rerr, sizeof(rerr), rcode, sizeof(rcode)) != NULL;
+        if (!resolved_ok) {
+            char msg[1000];
+            if (rerr[0]) snprintf(msg, sizeof(msg), "%s", rerr);
+            else snprintf(msg, sizeof(msg), "Cannot find module '%s' imported from %s", spec ? spec : "", base_path ? base_path : ".");
+            mod_throw_mod_err(vm, rcode[0] ? rcode : "ERR_MODULE_NOT_FOUND", msg);
+        }
     }
+    free(fallback_base);
+    if (vm_stopped(vm)) { free(data_src); free(data_media); return v_undef(); }
+    if (!resolved_ok) { free(data_src); free(data_media); return v_undef(); }
     if (bad_key) {
-        char msg[700];
-        snprintf(msg, sizeof(msg), "Import attribute \"%s\" with value \"%s\" is not supported in file://%s",
-                 bad_key, bad_val ? bad_val : "", resolved);
+        char msg[800];
+        if (data_mode)
+            snprintf(msg, sizeof(msg), "Import attribute \"%s\" with value \"%s\" is not supported in %s",
+                     bad_key, bad_val ? bad_val : "", resolved);
+        else
+            snprintf(msg, sizeof(msg), "Import attribute \"%s\" with value \"%s\" is not supported in file://%s",
+                     bad_key, bad_val ? bad_val : "", resolved);
         vm_throw_type(vm, msg);
+        free(data_src); free(data_media);
         return v_undef();
     }
     size_t rl = strlen(resolved);
-    int is_json_path = rl >= 5 && !strcmp(resolved + rl - 5, ".json");
+    int is_json_path = data_mode ? data_json : (rl >= 5 && !strcmp(resolved + rl - 5, ".json"));
     if (attr_type && strcmp(attr_type, "json") != 0) {
         mod_throw_attr_unsupported(vm, attr_type, resolved);
+        free(data_src); free(data_media);
         return v_undef();
     }
     int json_mode = attr_type && !strcmp(attr_type, "json");
     if (is_json_path && !json_mode) {
-        char msg[700];
-        snprintf(msg, sizeof(msg), "Module \"file://%s\" needs an import attribute of type \"json\"", resolved);
-        vm_throw_type(vm, msg);
+        char msg[800];
+        if (data_mode) {
+            snprintf(msg, sizeof(msg), "Module \"%s\" needs an import attribute of \"type: json\"", resolved);
+            vm_throw_type(vm, msg);
+            if (vm->thrown.t == V_OBJ && vm->thrown.u.o) obj_set(vm->thrown.u.o, "code", v_str("ERR_IMPORT_ATTRIBUTE_MISSING"));
+        } else {
+            snprintf(msg, sizeof(msg), "Module \"file://%s\" needs an import attribute of type \"json\"", resolved);
+            vm_throw_type(vm, msg);
+        }
+        free(data_src); free(data_media);
         return v_undef();
     }
     if (json_mode && !is_json_path) {
-        char msg[700];
-        snprintf(msg, sizeof(msg), "Module \"file://%s\" is not of type \"json\" and cannot be imported with this type", resolved);
+        char msg[800];
+        if (data_mode) snprintf(msg, sizeof(msg), "Module \"%s\" is not of type \"json\" and cannot be imported with this type", resolved);
+        else snprintf(msg, sizeof(msg), "Module \"file://%s\" is not of type \"json\" and cannot be imported with this type", resolved);
         vm_throw_type(vm, msg);
         if (vm->thrown.t == V_OBJ && vm->thrown.u.o)
             obj_set(vm->thrown.u.o, "code", v_str("ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE"));
+        free(data_src); free(data_media);
         return v_undef();
     }
-    char cache_key[PATH_MAX + 2200];
-    if (json_mode) snprintf(cache_key, sizeof(cache_key), "%s\001json%s", resolved, suffix);
+    char cache_key[PATH_MAX + 4400];
+    if (data_mode) {
+        if (json_mode) snprintf(cache_key, sizeof(cache_key), "data\001json%s", resolved);
+        else snprintf(cache_key, sizeof(cache_key), "data\001js%s", resolved);
+    } else if (json_mode) snprintf(cache_key, sizeof(cache_key), "%s\001json%s", resolved, suffix);
     else snprintf(cache_key, sizeof(cache_key), "%s\001js%s", resolved, suffix);
+    free(data_media);
     if (!vm->module_cache) {
         vm->module_cache = obj_new(OBJ_OBJECT);
         vm->module_cache->proto = NULL;
@@ -844,7 +1196,7 @@ static Value module_load_spec_full(VM *vm, const char *spec, const char *base_pa
             return v_undef();
         }
     }
-    char *src = read_file(resolved);
+    char *src = data_mode ? data_src : read_file(resolved);
     if (!src) {
         char msg[512];
         snprintf(msg, sizeof(msg), "Cannot read module '%s'", resolved);
@@ -1069,17 +1421,30 @@ static Value module_import_meta(VM *vm, Env *env) {
     Value pv = get_property(vm, v_obj(rec), "__path");
     char *path = value_to_cstring(vm, pv);
     Value sv = get_property(vm, v_obj(rec), "__suffix");
-    char *suf = value_to_cstring(vm, sv);
-    char *encpath = mod_url_encode_path(path ? path : "");
-    size_t n = strlen(encpath) + strlen(suf ? suf : "") + 16;
-    char *url = xmalloc(n);
-    snprintf(url, n, "file://%s%s", encpath, suf ? suf : "");
-    free(encpath); free(suf);
+    char *suf = (sv.t == V_STR && sv.u.s) ? xstrdup(sv.u.s) : xstrdup("");
+    char *url;
+    if (path && !strncmp(path, "data:", 5)) {
+        size_t n = strlen(path) + strlen(suf ? suf : "") + 2;
+        url = xmalloc(n);
+        snprintf(url, n, "%s%s", path, suf ? suf : "");
+        free(suf);
+    } else {
+        char *encpath = mod_url_encode_path(path ? path : "");
+        size_t n = strlen(encpath) + strlen(suf ? suf : "") + 16;
+        url = xmalloc(n);
+        snprintf(url, n, "file://%s%s", encpath, suf ? suf : "");
+        free(encpath); free(suf);
+    }
     obj_set(meta, "url", v_str(url));
-    char *dirp = mod_path_dirname(path ? path : "");
-    obj_set(meta, "dirname", v_str(dirp));
-    free(dirp);
-    obj_set(meta, "filename", v_str(path ? path : ""));
+    if (path && !strncmp(path, "data:", 5)) {
+        obj_set(meta, "dirname", v_undef());
+        obj_set(meta, "filename", v_undef());
+    } else {
+        char *dirp = mod_path_dirname(path ? path : "");
+        obj_set(meta, "dirname", v_str(dirp));
+        free(dirp);
+        obj_set(meta, "filename", v_str(path ? path : ""));
+    }
     free(url); free(path);
     Value rv = make_native_value(B_MODULE_RESOLVE, "resolve");
     if (rv.t == V_OBJ && rv.u.o) rv.u.o->helper_items = v_obj(rec);

@@ -52,15 +52,37 @@ static Value module_meta_resolve(VM *vm, Obj *rec, Value spec);
 #include "src/modules.inc.c"
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s [--module] <script.js|script.mjs>\n", argv[0]);
+        fprintf(stderr, "usage: %s [--module] [--conditions=<name>|-C <name>] <script.js|script.mjs>\n", argv[0]);
         return 2;
     }
-    const char *file = argv[1];
+    const char *file = NULL;
     int force_module = 0;
-    if (!strcmp(argv[1], "--module")) {
-        if (argc < 3) { fprintf(stderr, "usage: %s --module <script.mjs>\n", argv[0]); return 2; }
-        force_module = 1;
-        file = argv[2];
+    for (int ai = 1; ai < argc; ai++) {
+        const char *arg = argv[ai];
+        if (!strcmp(arg, "--module")) { force_module = 1; continue; }
+        if (!strcmp(arg, "--conditions") || !strcmp(arg, "-C")) {
+            if (ai + 1 >= argc) {
+                fprintf(stderr, "c-JSC: missing condition name after %s\n", arg);
+                return 2;
+            }
+            mod_add_condition(argv[++ai]);
+            continue;
+        }
+        if (!strncmp(arg, "--conditions=", 13)) { mod_add_condition(arg + 13); continue; }
+        if (!strncmp(arg, "-C", 2) && arg[2]) { mod_add_condition(arg + 2); continue; }
+        if (!strcmp(arg, "--")) {
+            if (ai + 1 < argc) file = argv[++ai];
+            break;
+        }
+        if (arg[0] == '-' && arg[1]) {
+            fprintf(stderr, "c-JSC: unknown option %s\n", arg);
+            return 2;
+        }
+        if (!file) file = arg;
+    }
+    if (!file) {
+        fprintf(stderr, "usage: %s [--module] [--conditions=<name>|-C <name>] <script.js|script.mjs>\n", argv[0]);
+        return 2;
     }
     size_t flen = strlen(file);
     int is_module = force_module || (flen >= 4 && !strcmp(file + flen - 4, ".mjs"));
