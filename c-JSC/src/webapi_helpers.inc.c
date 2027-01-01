@@ -2991,6 +2991,420 @@ static int ec_ecdh_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, char *al
     promise_settle(vm, p, 1, v_obj(nk)); return 1;
 }
 
+/* ---------- w225: WebCrypto Ed25519 (Edwards25519, RFC 8032) ---------- */
+typedef struct {
+    RBig p, d, sqrtm1, L, bx, by;
+    RBig pm2, p58, lm2, one;
+    uint32_t inv, linv;
+    RBig r2, rmont, lr2, lmont;
+    RBig dm, d2m, bxm, bym, sm;
+} EdCtx;
+typedef struct { RBig X, Y, Z, T; } EdPoint;
+
+static void rb_from_le(RBig *out, const unsigned char *p, size_t len) {
+    rb_zero(out);
+    for (size_t i = 0; i < len; i++) {
+        int limb = (int)(i / 4), sh = (int)((i % 4) * 8);
+        if (limb < RB_MAX) out->d[limb] |= ((uint32_t)p[i]) << sh;
+    }
+    for (int i = 0; i < RB_MAX; i++) if (out->d[i]) out->n = i + 1;
+}
+static void rb_to_le(const RBig *a, unsigned char *out, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        int limb = (int)(i / 4), sh = (int)((i % 4) * 8);
+        out[i] = limb < a->n ? (unsigned char)((a->d[limb] >> sh) & 0xFFu) : 0;
+    }
+}
+static void ed_fmul(EdCtx *c, const RBig *a, const RBig *b, RBig *out) { rb_mont_mul(a, b, &c->p, c->inv, out); }
+static void ed_fadd(EdCtx *c, const RBig *a, const RBig *b, RBig *out) {
+    RBig t = *a; rb_add(&t, b); if (rb_cmp(&t, &c->p) >= 0) rb_sub(&t, &c->p); *out = t;
+}
+static void ed_fsub(EdCtx *c, const RBig *a, const RBig *b, RBig *out) {
+    RBig t = *a;
+    if (rb_cmp(&t, b) >= 0) rb_sub(&t, b);
+    else { rb_add(&t, &c->p); rb_sub(&t, b); }
+    *out = t;
+}
+static void ed_fneg(EdCtx *c, const RBig *a, RBig *out) {
+    if (a->n == 0) { rb_zero(out); } else { RBig t = c->p; rb_sub(&t, a); *out = t; }
+}
+static void ed_to_mont(EdCtx *c, const RBig *a, RBig *out) { rb_mont_mul(a, &c->r2, &c->p, c->inv, out); }
+static void ed_from_mont(EdCtx *c, const RBig *a, RBig *out) { rb_mont_mul(a, &c->one, &c->p, c->inv, out); }
+static void ed_fpow(EdCtx *c, const RBig *base, const RBig *exp, RBig *out) {
+    RBig acc = c->rmont, b = *base;
+    int bl = rb_bitlen(exp);
+    for (int i = bl - 1; i >= 0; i--) {
+        ed_fmul(c, &acc, &acc, &acc);
+        if (rb_getbit(exp, i)) ed_fmul(c, &acc, &b, &acc);
+    }
+    *out = acc;
+}
+static void ed_finv(EdCtx *c, const RBig *a, RBig *out) { ed_fpow(c, a, &c->pm2, out); }
+static void ed_smul(EdCtx *c, const RBig *a, const RBig *b, RBig *out) { rb_mont_mul(a, b, &c->L, c->linv, out); }
+static void ed_stom(EdCtx *c, const RBig *a, RBig *out) { rb_mont_mul(a, &c->lr2, &c->L, c->linv, out); }
+static void ed_sfrom(EdCtx *c, const RBig *a, RBig *out) { rb_mont_mul(a, &c->one, &c->L, c->linv, out); }
+static void ed_sadd(EdCtx *c, const RBig *a, const RBig *b, RBig *out) {
+    RBig t = *a; rb_add(&t, b); if (rb_cmp(&t, &c->L) >= 0) rb_sub(&t, &c->L); *out = t;
+}
+static void ed_ctx_init(EdCtx *c) {
+    memset(c, 0, sizeof(*c));
+    rb_from_hex(&c->p, "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed");
+    rb_from_hex(&c->d, "52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3");
+    rb_from_hex(&c->sqrtm1, "2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0");
+    rb_from_hex(&c->L, "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed");
+    rb_from_hex(&c->bx, "216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a");
+    rb_from_hex(&c->by, "6666666666666666666666666666666666666666666666666666666666666658");
+    c->pm2 = c->p; rb_sub_small(&c->pm2, 2);
+    c->p58 = c->p; rb_sub_small(&c->p58, 5); rb_div_small(&c->p58, 8);
+    c->lm2 = c->L; rb_sub_small(&c->lm2, 2);
+    rb_from_u32(&c->one, 1);
+    c->inv = ec_mont_inv32(c->p.d[0]); c->linv = ec_mont_inv32(c->L.d[0]);
+    rb_pow2mod(&c->rmont, 32 * c->p.n, &c->p); rb_pow2mod(&c->r2, 64 * c->p.n, &c->p);
+    rb_pow2mod(&c->lmont, 32 * c->L.n, &c->L); rb_pow2mod(&c->lr2, 64 * c->L.n, &c->L);
+    ed_to_mont(c, &c->d, &c->dm);
+    ed_fadd(c, &c->dm, &c->dm, &c->d2m);
+    ed_to_mont(c, &c->bx, &c->bxm); ed_to_mont(c, &c->by, &c->bym);
+    ed_to_mont(c, &c->sqrtm1, &c->sm);
+}
+static void ed_identity(EdCtx *c, EdPoint *P) {
+    rb_zero(&P->X); P->Y = c->rmont; P->Z = c->rmont; rb_zero(&P->T);
+}
+static void ed_basepoint(EdCtx *c, EdPoint *P) {
+    P->X = c->bxm; P->Y = c->bym; P->Z = c->rmont; ed_fmul(c, &c->bxm, &c->bym, &P->T);
+}
+static void ed_padd(EdCtx *c, const EdPoint *P, const EdPoint *Q, EdPoint *out) {
+    RBig t1, t2, A, B, C, D, E, F, G, H, X3, Y3, Z3, T3;
+    ed_fsub(c, &P->Y, &P->X, &t1); ed_fsub(c, &Q->Y, &Q->X, &t2); ed_fmul(c, &t1, &t2, &A);
+    ed_fadd(c, &P->Y, &P->X, &t1); ed_fadd(c, &Q->Y, &Q->X, &t2); ed_fmul(c, &t1, &t2, &B);
+    ed_fmul(c, &P->T, &Q->T, &t1); ed_fmul(c, &t1, &c->d2m, &C);
+    ed_fmul(c, &P->Z, &Q->Z, &t1); ed_fadd(c, &t1, &t1, &D);
+    ed_fsub(c, &B, &A, &E); ed_fsub(c, &D, &C, &F); ed_fadd(c, &D, &C, &G); ed_fadd(c, &B, &A, &H);
+    ed_fmul(c, &E, &F, &X3); ed_fmul(c, &G, &H, &Y3); ed_fmul(c, &E, &H, &T3); ed_fmul(c, &F, &G, &Z3);
+    out->X = X3; out->Y = Y3; out->Z = Z3; out->T = T3;
+}
+static void ed_pneg(EdCtx *c, const EdPoint *P, EdPoint *out) {
+    EdPoint R = *P; ed_fneg(c, &P->X, &R.X); ed_fneg(c, &P->T, &R.T); *out = R;
+}
+static void ed_pmul(EdCtx *c, const EdPoint *P, const RBig *k, EdPoint *out) {
+    EdPoint R, T; ed_identity(c, &R);
+    int bl = rb_bitlen(k);
+    for (int i = bl - 1; i >= 0; i--) {
+        ed_padd(c, &R, &R, &T); R = T;
+        if (rb_getbit(k, i)) { ed_padd(c, &R, P, &T); R = T; }
+    }
+    *out = R;
+}
+static int ed_encode(EdCtx *c, const EdPoint *P, unsigned char out[32]) {
+    RBig zi, xm, ym, xs, ys;
+    ed_finv(c, &P->Z, &zi);
+    ed_fmul(c, &P->X, &zi, &xm); ed_fmul(c, &P->Y, &zi, &ym);
+    ed_from_mont(c, &xm, &xs); ed_from_mont(c, &ym, &ys);
+    if (rb_cmp(&ys, &c->p) >= 0) return 0;
+    rb_to_le(&ys, out, 32);
+    out[31] &= 0x7f;
+    if ((xs.d[0] & 1u) != 0) out[31] |= 0x80;
+    return 1;
+}
+static void ed_reduce_le(EdCtx *c, const unsigned char *bytes, size_t len, RBig *out) {
+    RBig r; rb_zero(&r);
+    for (size_t i = len; i > 0; i--) {
+        unsigned char b = bytes[i - 1];
+        for (int j = 7; j >= 0; j--) {
+            rb_shl1(&r);
+            if ((b >> j) & 1u) rb_add_small(&r, 1);
+            if (rb_cmp(&r, &c->L) >= 0) rb_sub(&r, &c->L);
+        }
+    }
+    *out = r;
+}
+static int ed_decode(EdCtx *c, const unsigned char in[32], EdPoint *P) {
+    unsigned char buf[32]; memcpy(buf, in, 32);
+    int sign = (buf[31] >> 7) & 1; buf[31] &= 0x7f;
+    RBig y; rb_from_le(&y, buf, 32);
+    if (rb_cmp(&y, &c->p) >= 0) return 0;
+    RBig yM, y2M, uM, vM, v3, v7, uv7, pwr, xM, x2, vx2, t, uNeg, xs;
+    ed_to_mont(c, &y, &yM);
+    ed_fmul(c, &yM, &yM, &y2M);
+    ed_fsub(c, &y2M, &c->rmont, &uM);
+    ed_fmul(c, &c->dm, &y2M, &t); ed_fadd(c, &t, &c->rmont, &vM);
+    ed_fmul(c, &vM, &vM, &t); ed_fmul(c, &t, &vM, &v3);
+    ed_fmul(c, &v3, &v3, &t); ed_fmul(c, &t, &vM, &v7);
+    ed_fmul(c, &uM, &v7, &uv7);
+    ed_fpow(c, &uv7, &c->p58, &pwr);
+    ed_fmul(c, &uM, &v3, &t); ed_fmul(c, &t, &pwr, &xM);
+    ed_fmul(c, &xM, &xM, &x2); ed_fmul(c, &x2, &vM, &vx2);
+    if (!rb_eq(&vx2, &uM)) {
+        ed_fneg(c, &uM, &uNeg);
+        if (!rb_eq(&vx2, &uNeg)) return 0;
+        ed_fmul(c, &xM, &c->sm, &xM);
+        ed_fmul(c, &xM, &xM, &t); ed_fmul(c, &t, &vM, &vx2);
+        if (!rb_eq(&vx2, &uM)) return 0;
+    }
+    ed_from_mont(c, &xM, &xs);
+    if (xs.n == 0 && sign) return 0;
+    if ((int)(xs.d[0] & 1u) != sign) { ed_fneg(c, &xM, &xM); }
+    P->X = xM; P->Y = yM; P->Z = c->rmont; ed_fmul(c, &xM, &yM, &P->T);
+    return 1;
+}
+static void ed_expand_seed(EdCtx *c, const unsigned char seed[32], RBig *a_reduced, unsigned char prefix[32], unsigned char pub[32]) {
+    unsigned char h[64]; size_t hl = 0;
+    crypto_hash_bytes(3, seed, 32, h, &hl);
+    h[0] &= 248; h[31] &= 127; h[31] |= 64;
+    ed_reduce_le(c, h, 32, a_reduced);
+    memcpy(prefix, h + 32, 32);
+    EdPoint B, A; ed_basepoint(c, &B); ed_pmul(c, &B, a_reduced, &A); ed_encode(c, &A, pub);
+}
+static void ed_sign_core(EdCtx *c, const unsigned char seed[32], const unsigned char pub[32], const unsigned char *msg, size_t mlen, unsigned char sig[64]) {
+    RBig a, r, k, ka, prod, S;
+    unsigned char prefix[32], pub2[32], *buf, h1[64], h2[64], Rbytes[32]; size_t hl = 0;
+    ed_expand_seed(c, seed, &a, prefix, pub2);
+    buf = (unsigned char *)malloc(64 + mlen + 1); memcpy(buf, prefix, 32); if (mlen) memcpy(buf + 32, msg, mlen);
+    crypto_hash_bytes(3, buf, 32 + mlen, h1, &hl);
+    ed_reduce_le(c, h1, 64, &r);
+    EdPoint B, R; ed_basepoint(c, &B); ed_pmul(c, &B, &r, &R); ed_encode(c, &R, Rbytes);
+    memcpy(buf, Rbytes, 32); memcpy(buf + 32, pub, 32); if (mlen) memcpy(buf + 64, msg, mlen);
+    crypto_hash_bytes(3, buf, 64 + mlen, h2, &hl); free(buf);
+    ed_reduce_le(c, h2, 64, &k);
+    {
+        RBig kM, aM, t;
+        ed_stom(c, &k, &kM); ed_stom(c, &a, &aM); ed_smul(c, &kM, &aM, &t); ed_sfrom(c, &t, &ka);
+        ed_sadd(c, &r, &ka, &S);
+    }
+    (void)ka; (void)prod;
+    memcpy(sig, Rbytes, 32); rb_to_le(&S, sig + 32, 32);
+}
+static int ed_verify_core(EdCtx *c, const unsigned char pub[32], const unsigned char *msg, size_t mlen, const unsigned char sig[64]) {
+    EdPoint A, R, B, SA, kA, rhs;
+    if (!ed_decode(c, pub, &A)) return 0;
+    if (!ed_decode(c, sig, &R)) return 0;
+    RBig S; rb_from_le(&S, sig + 32, 32);
+    if (rb_cmp(&S, &c->L) >= 0) return 0;
+    unsigned char *buf = (unsigned char *)malloc(64 + mlen + 1);
+    memcpy(buf, sig, 32); memcpy(buf + 32, pub, 32); if (mlen) memcpy(buf + 64, msg, mlen);
+    unsigned char h[64]; size_t hl = 0; crypto_hash_bytes(3, buf, 64 + mlen, h, &hl); free(buf);
+    RBig k; ed_reduce_le(c, h, 64, &k);
+    ed_basepoint(c, &B);
+    ed_pmul(c, &B, &S, &SA);
+    ed_pmul(c, &A, &k, &kA);
+    ed_padd(c, &R, &kA, &rhs);
+    unsigned char e1[32], e2[32];
+    ed_encode(c, &SA, e1); ed_encode(c, &rhs, e2);
+    return memcmp(e1, e2, 32) == 0;
+}
+static int ed_key_info(VM *vm, Value key, int *is_priv) {
+    if (!crypto_key_valid(key)) return 0;
+    Value av = get_property(vm, key, "algorithm");
+    if (av.t != V_OBJ) return 0;
+    char *nm = value_to_cstring(vm, get_property(vm, av, "name"));
+    if (!nm) return 0;
+    ec_upper(nm); int ok = !strcmp(nm, "ED25519"); free(nm);
+    if (!ok) return 0;
+    char *tp = value_to_cstring(vm, obj_get(key.u.o, "type"));
+    *is_priv = tp && !strcmp(tp, "private");
+    free(tp);
+    return 1;
+}
+static Obj *ed_make_key(VM *vm, int is_priv, int extractable, Value usages, const unsigned char *seed, const unsigned char *pub) {
+    Obj *k = crypto_new_key(vm, is_priv ? "private" : "public", "Ed25519", -1, -1, pub, 32, extractable, usages);
+    char *xs = rsa_b64url_enc(pub, 32); obj_set(k, "__ed_x", v_str(xs)); free(xs);
+    if (seed) { char *ds = rsa_b64url_enc(seed, 32); obj_set(k, "__ed_d", v_str(ds)); free(ds); }
+    return k;
+}
+static int ed_generate_key(VM *vm, Obj *p, int argc, Value *argv, char *alg) {
+    free(alg);
+    static const char *const ed_use[] = {"sign", "verify", NULL};
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!crypto_parse_usages(vm, argv[2], ed_use, 0, &usages, &ename, &emsg)) return crypto_reject(vm, p, ename, emsg), 1;
+    Value priv_use = ec_usages_filter(vm, usages, "sign", NULL);
+    Value pub_use = ec_usages_filter(vm, usages, "verify", NULL);
+    if (priv_use.t == V_OBJ && priv_use.u.o->len == 0) return crypto_reject(vm, p, "SyntaxError", "Usages cannot be empty when creating a key."), 1;
+    EdCtx c; ed_ctx_init(&c);
+    unsigned char seed[32], prefix[32], pub[32]; RBig a;
+    crypto_random_bytes(seed, 32);
+    ed_expand_seed(&c, seed, &a, prefix, pub);
+    int ext = value_to_bool(argv[1]);
+    Obj *pubk = ed_make_key(vm, 0, 1, pub_use, NULL, pub);
+    Obj *privk = ed_make_key(vm, 1, ext, priv_use, seed, pub);
+    Obj *pair = obj_new(OBJ_OBJECT);
+    obj_set(pair, "publicKey", v_obj(pubk)); obj_set(pair, "privateKey", v_obj(privk));
+    promise_settle(vm, p, 1, v_obj(pair)); return 1;
+}
+static int ed_b64_exact(Obj *o, const char *name, unsigned char out[32]) {
+    Value v = obj_get(o, name); if (v.t != V_STR || !v.u.s) return 0;
+    size_t n = 0; unsigned char *b = rsa_b64url_dec(v.u.s, &n);
+    if (!b || n != 32) { free(b); return 0; }
+    memcpy(out, b, 32); free(b); return 1;
+}
+static int ed_jwk_meta_ok(VM *vm, Obj *jwk, int extractable, Value usages) {
+    Value extv = get_property(vm, v_obj(jwk), "ext");
+    if (extv.t != V_UNDEF && extv.t != V_NULL && !value_to_bool(extv) && extractable) return 0;
+    Value kov = get_property(vm, v_obj(jwk), "key_ops");
+    if (kov.t != V_UNDEF && kov.t != V_NULL) {
+        if (kov.t != V_OBJ || !kov.u.o || kov.u.o->type != OBJ_ARRAY) return -1;
+        if (usages.t == V_OBJ && usages.u.o && usages.u.o->type == OBJ_ARRAY) {
+            for (int i = 0; i < usages.u.o->len; i++) {
+                char *u = value_to_cstring(vm, usages.u.o->items[i]); if (!u) return 0;
+                int found = 0;
+                for (int j = 0; j < kov.u.o->len; j++) {
+                    char *v = value_to_cstring(vm, kov.u.o->items[j]);
+                    if (v && !strcmp(u, v)) found = 1;
+                    free(v);
+                }
+                free(u);
+                if (!found) return 0;
+            }
+        }
+    }
+    return 1;
+}
+static int ed_import_jwk(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char *alg) {
+    free(fmt); free(alg);
+    if (argv[1].t != V_OBJ) return crypto_reject(vm, p, "TypeError", "JWK keyData must be an object"), 1;
+    Obj *jwk = argv[1].u.o;
+    char *kty = rsa_prop_str(vm, jwk, "kty"), *crv = rsa_prop_str(vm, jwk, "crv");
+    int meta_ok = kty && !strcmp(kty, "OKP") && crv && !strcmp(crv, "Ed25519");
+    free(kty); free(crv);
+    if (!meta_ok) return crypto_reject(vm, p, "DataError", "Invalid Ed25519 JWK"), 1;
+    { Value av_ = get_property(vm, v_obj(jwk), "alg");
+      if (av_.t != V_UNDEF && av_.t != V_NULL && (av_.t != V_STR || (strcmp(av_.u.s, "Ed25519") && strcmp(av_.u.s, "EdDSA"))))
+          return crypto_reject(vm, p, "DataError", "JWK \"alg\" does not match the requested algorithm"), 1;
+      Value uv_ = get_property(vm, v_obj(jwk), "use");
+      if (uv_.t != V_UNDEF && uv_.t != V_NULL && (uv_.t != V_STR || strcmp(uv_.u.s, "sig")))
+          return crypto_reject(vm, p, "DataError", "Invalid JWK \"use\" Parameter"), 1;
+    }
+    unsigned char pub[32], seed[32]; int has_d = obj_get(jwk, "d").t != V_UNDEF;
+    if (!ed_b64_exact(jwk, "x", pub)) return crypto_reject(vm, p, "DataError", "Invalid JWK x"), 1;
+    EdCtx c; ed_ctx_init(&c);
+    if (has_d) {
+        if (!ed_b64_exact(jwk, "d", seed)) return crypto_reject(vm, p, "DataError", "Invalid JWK d"), 1;
+        unsigned char prefix[32], pub2[32]; RBig a;
+        ed_expand_seed(&c, seed, &a, prefix, pub2);
+        if (memcmp(pub2, pub, 32) != 0) return crypto_reject(vm, p, "DataError", "JWK d does not match public key"), 1;
+    }
+    static const char *const ed_pub[] = {"verify", NULL}, *const ed_priv[] = {"sign", NULL};
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!crypto_parse_usages(vm, argv[4], has_d ? ed_priv : ed_pub, has_d ? 0 : 1, &usages, &ename, &emsg)) return crypto_reject(vm, p, ename, emsg), 1;
+    int ext = value_to_bool(argv[3]);
+    { int mo_ = ed_jwk_meta_ok(vm, jwk, ext, usages);
+      if (mo_ < 0) return crypto_reject(vm, p, "TypeError", "Failed to execute 'importKey' on 'SubtleCrypto': key_ops in 2nd argument cannot be converted to sequence."), 1;
+      if (mo_ == 0) return crypto_reject(vm, p, "DataError", "JWK metadata mismatch"), 1;
+    }
+    Obj *k = ed_make_key(vm, has_d, ext, usages, has_d ? seed : NULL, pub);
+    promise_settle(vm, p, 1, v_obj(k)); return 1;
+}
+static const unsigned char ed_spki_prefix[] = {0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00};
+static const unsigned char ed_pkcs8_prefix[] = {0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20};
+static int ed_import_der(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char *alg) {
+    int is_priv = !strcmp(fmt, "pkcs8"); free(fmt); free(alg);
+    size_t dn = 0; unsigned char *der = crypto_bs_copy(argv[1], &dn);
+    if (!der) return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'"), 1;
+    EdCtx c; ed_ctx_init(&c);
+    unsigned char pub[32], seed[32];
+    if (!is_priv) {
+        if (dn != sizeof(ed_spki_prefix) + 32 || memcmp(der, ed_spki_prefix, sizeof(ed_spki_prefix)) != 0) { free(der); return crypto_reject(vm, p, "DataError", "Invalid Ed25519 SPKI"), 1; }
+        memcpy(pub, der + sizeof(ed_spki_prefix), 32);
+    } else {
+        if (dn != sizeof(ed_pkcs8_prefix) + 32 || memcmp(der, ed_pkcs8_prefix, sizeof(ed_pkcs8_prefix)) != 0) { free(der); return crypto_reject(vm, p, "DataError", "Invalid Ed25519 PKCS8"), 1; }
+        memcpy(seed, der + sizeof(ed_pkcs8_prefix), 32);
+        unsigned char prefix[32]; RBig a; ed_expand_seed(&c, seed, &a, prefix, pub);
+    }
+    free(der);
+    static const char *const ed_pub[] = {"verify", NULL}, *const ed_priv[] = {"sign", NULL};
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!crypto_parse_usages(vm, argv[4], is_priv ? ed_priv : ed_pub, is_priv ? 0 : 1, &usages, &ename, &emsg)) return crypto_reject(vm, p, ename, emsg), 1;
+    Obj *k = ed_make_key(vm, is_priv, value_to_bool(argv[3]), usages, is_priv ? seed : NULL, pub);
+    promise_settle(vm, p, 1, v_obj(k)); return 1;
+}
+static int ed_import_raw(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char *alg) {
+    free(fmt); free(alg);
+    size_t dn = 0; unsigned char *raw = crypto_bs_copy(argv[1], &dn);
+    if (!raw) return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'"), 1;
+    if (dn != 32) { free(raw); return crypto_reject(vm, p, "DataError", "Invalid Ed25519 public key length"), 1; }
+    unsigned char pub[32]; memcpy(pub, raw, 32); free(raw);
+    static const char *const ed_pub[] = {"verify", NULL};
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!crypto_parse_usages(vm, argv[4], ed_pub, 1, &usages, &ename, &emsg)) return crypto_reject(vm, p, ename, emsg), 1;
+    Obj *k = ed_make_key(vm, 0, value_to_bool(argv[3]), usages, NULL, pub);
+    promise_settle(vm, p, 1, v_obj(k)); return 1;
+}
+static int ed_import_any(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char *alg) {
+    if (!strcmp(fmt, "jwk")) return ed_import_jwk(vm, p, argc, argv, fmt, alg);
+    if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8")) return ed_import_der(vm, p, argc, argv, fmt, alg);
+    return ed_import_raw(vm, p, argc, argv, fmt, alg);
+}
+static int ed_export_jwk(VM *vm, Obj *p, Value keyv, char *fmt) {
+    free(fmt);
+    if (!crypto_key_valid(keyv)) return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey"), 1;
+    int is_priv; if (!ed_key_info(vm, keyv, &is_priv)) return crypto_reject(vm, p, "NotSupportedError", "Unsupported key export algorithm"), 1;
+    if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    Obj *jwk = obj_new(OBJ_OBJECT);
+    obj_set(jwk, "key_ops", get_property(vm, keyv, "usages"));
+    obj_set(jwk, "ext", v_bool(1));
+    obj_set(jwk, "alg", v_str("Ed25519"));
+    obj_set(jwk, "kty", v_str("OKP"));
+    obj_set(jwk, "crv", v_str("Ed25519"));
+    Value xv = obj_get(keyv.u.o, "__ed_x"); if (xv.t == V_STR) obj_set(jwk, "x", v_str(xv.u.s));
+    if (is_priv) { Value dv = obj_get(keyv.u.o, "__ed_d"); if (dv.t == V_STR) obj_set(jwk, "d", v_str(dv.u.s)); }
+    promise_settle(vm, p, 1, v_obj(jwk)); return 1;
+}
+static int ed_export_der(VM *vm, Obj *p, Value keyv, char *fmt) {
+    int is_priv = !strcmp(fmt, "pkcs8"); free(fmt);
+    if (!crypto_key_valid(keyv)) return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey"), 1;
+    int is_priv_key; if (!ed_key_info(vm, keyv, &is_priv_key)) return crypto_reject(vm, p, "NotSupportedError", "Unsupported key export algorithm"), 1;
+    if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    if (is_priv != is_priv_key) return crypto_reject(vm, p, "InvalidAccessError", "Key type does not match key format"), 1;
+    unsigned char der[64]; size_t n = 0;
+    if (!is_priv) {
+        n = sizeof(ed_spki_prefix) + 32; memcpy(der, ed_spki_prefix, sizeof(ed_spki_prefix));
+        Value xv = obj_get(keyv.u.o, "__ed_x"); size_t xn = 0; unsigned char *xb = rsa_b64url_dec(xv.t == V_STR ? xv.u.s : "", &xn);
+        if (!xb || xn != 32) { free(xb); return crypto_reject(vm, p, "OperationError", "Invalid Ed25519 key"), 1; }
+        memcpy(der + sizeof(ed_spki_prefix), xb, 32); free(xb);
+    } else {
+        n = sizeof(ed_pkcs8_prefix) + 32; memcpy(der, ed_pkcs8_prefix, sizeof(ed_pkcs8_prefix));
+        Value dv = obj_get(keyv.u.o, "__ed_d"); size_t dn = 0; unsigned char *db = rsa_b64url_dec(dv.t == V_STR ? dv.u.s : "", &dn);
+        if (!db || dn != 32) { free(db); return crypto_reject(vm, p, "OperationError", "Invalid Ed25519 key"), 1; }
+        memcpy(der + sizeof(ed_pkcs8_prefix), db, 32); free(db);
+    }
+    Value res = ab_from_bytes(vm, (const char *)der, (int)n);
+    promise_settle(vm, p, 1, res); return 1;
+}
+static int ed_export_raw(VM *vm, Obj *p, Value keyv, char *fmt) {
+    free(fmt);
+    int is_priv;
+    if (!crypto_key_valid(keyv) || !ed_key_info(vm, keyv, &is_priv)) return 0;
+    if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    if (is_priv) return crypto_reject(vm, p, "InvalidAccessError", "Key must be a public key"), 1;
+    size_t n = 0; unsigned char *raw = crypto_key_raw_copy(keyv, &n);
+    if (!raw) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    Value res = ab_from_bytes(vm, (const char *)raw, (int)n); free(raw);
+    promise_settle(vm, p, 1, res); return 1;
+}
+static int ed_sign_verify_op(VM *vm, Obj *p, int isverify, int argc, Value *argv, char *alg) {
+    free(alg);
+    int is_priv; if (!ed_key_info(vm, argv[1], &is_priv)) return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"), 1;
+    if (!crypto_key_has_usage(vm, argv[1], isverify ? "verify" : "sign")) return crypto_reject(vm, p, "InvalidAccessError", isverify ? "Unable to use this key to verify" : "Unable to use this key to sign"), 1;
+    if ((!isverify && !is_priv) || (isverify && is_priv)) return crypto_reject(vm, p, "InvalidAccessError", "Key type mismatch"), 1;
+    Value datav = isverify ? argv[3] : argv[2];
+    size_t mn = 0; unsigned char *msg = crypto_bs_copy(datav, &mn);
+    if (!msg) return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'"), 1;
+    EdCtx c; ed_ctx_init(&c);
+    unsigned char pub[32]; size_t pn = 0; unsigned char *raw = crypto_key_raw_copy(argv[1], &pn);
+    if (!raw || pn != 32) { free(raw); free(msg); return crypto_reject(vm, p, "OperationError", "Invalid Ed25519 public key"), 1; }
+    memcpy(pub, raw, 32); free(raw);
+    if (!isverify) {
+        Value dv = obj_get(argv[1].u.o, "__ed_d"); size_t dn = 0; unsigned char *seed = rsa_b64url_dec(dv.t == V_STR ? dv.u.s : "", &dn);
+        if (!seed || dn != 32) { free(seed); free(msg); return crypto_reject(vm, p, "OperationError", "Invalid Ed25519 private key"), 1; }
+        unsigned char sig[64]; ed_sign_core(&c, seed, pub, msg, mn, sig); free(seed); free(msg);
+        Value res = ab_from_bytes(vm, (const char *)sig, 64);
+        promise_settle(vm, p, 1, res); return 1;
+    }
+    size_t sn = 0; unsigned char *sig = crypto_bs_copy(argv[2], &sn);
+    if (!sig) { free(msg); return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'"), 1; }
+    int ok = sn == 64 && ed_verify_core(&c, pub, msg, mn, sig);
+    free(sig); free(msg);
+    promise_settle(vm, p, 1, v_bool(ok)); return 1;
+}
+
 static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
     Obj *p = promise_new(vm);
     if (!(thisv.t == V_OBJ && thisv.u.o && thisv.u.o->is_subtle)) return crypto_reject(vm, p, "TypeError", "Illegal invocation");
@@ -3056,6 +3470,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
             promise_settle(vm, p, 1, v_obj(k));
             return v_obj(p);
         }
+        if (!strcmp(alg, "ED25519")) { if (ed_generate_key(vm, p, argc, argv, alg)) return v_obj(p); }
         if (!strcmp(alg, "ECDSA") || !strcmp(alg, "ECDH")) { if (ec_generate_key(vm, p, argc, argv, alg)) return v_obj(p); }
         if (rsa_alg_kind_upper(alg) >= 0) { if (rsa_generate_key(vm, p, argc, argv, alg)) return v_obj(p); }
         free(alg);
@@ -3068,6 +3483,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         int extractable = value_to_bool(argv[3]);
         int fk = crypto_format_kind(fmt);
         if (fk == 0) { free(fmt); free(alg); return crypto_reject(vm, p, "TypeError", "Invalid KeyFormat enum value"); }
+        if (!strcmp(alg, "ED25519")) { if (ed_import_any(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
         if (!strcmp(alg, "ECDSA") || !strcmp(alg, "ECDH")) { if (ec_import_any(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
         if (!strcmp(fmt, "jwk")) { if (rsa_import_jwk(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
         if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8")) { if (rsa_import_der(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
@@ -3112,10 +3528,11 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         char *fmt = value_to_cstring(vm, argv[0]);
         int fk = crypto_format_kind(fmt);
         if (fk == 0) { free(fmt); return crypto_reject(vm, p, "TypeError", "Invalid KeyFormat enum value"); }
-        { int ek_, ec_, ep_; int isec_ = crypto_key_valid(argv[1]) && ec_key_info(vm, argv[1], &ek_, &ec_, &ep_);
-          if (!strcmp(fmt, "jwk")) { if (isec_) { if (ec_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (rsa_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); }
-          if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8")) { if (isec_) { if (ec_export_der(vm, p, argv[1], fmt)) return v_obj(p); } else if (rsa_export_der(vm, p, argv[1], fmt)) return v_obj(p); }
-          if (fk == 1) { char *fd_ = xstrdup(fmt); if (ec_export_raw(vm, p, argv[1], fd_)) return v_obj(p); }
+        { int ek_, ec_, ep_, edp_; int isec_ = crypto_key_valid(argv[1]) && ec_key_info(vm, argv[1], &ek_, &ec_, &ep_);
+          int ised_ = crypto_key_valid(argv[1]) && ed_key_info(vm, argv[1], &edp_);
+          if (!strcmp(fmt, "jwk")) { if (ised_) { if (ed_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (isec_) { if (ec_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (rsa_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); }
+          if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8")) { if (ised_) { if (ed_export_der(vm, p, argv[1], fmt)) return v_obj(p); } else if (isec_) { if (ec_export_der(vm, p, argv[1], fmt)) return v_obj(p); } else if (rsa_export_der(vm, p, argv[1], fmt)) return v_obj(p); }
+          if (fk == 1) { char *fd_ = xstrdup(fmt); if (ised_ && ed_export_raw(vm, p, argv[1], fd_)) return v_obj(p); if (!ised_) { char *fd2_ = xstrdup(fmt); if (ec_export_raw(vm, p, argv[1], fd2_)) return v_obj(p); } }
         }
         if (fk != 1) { free(fmt); return crypto_reject(vm, p, "NotSupportedError", "Unsupported key export format"); }
         free(fmt);
@@ -3131,6 +3548,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         int isverify = id == B_SUBTLE_VERIFY;
         if (argc < (isverify ? 4 : 3)) return crypto_reject(vm, p, "TypeError", isverify ? "Failed to execute 'verify' on 'SubtleCrypto': 4 arguments required" : "Failed to execute 'sign' on 'SubtleCrypto': 3 arguments required");
         char *alg = crypto_alg_upper(vm, argv[0]);
+        if (!strcmp(alg, "ED25519")) { if (ed_sign_verify_op(vm, p, isverify, argc, argv, alg)) return v_obj(p); }
         if (!strcmp(alg, "ECDSA")) { if (ec_ecdsa_sign_verify(vm, p, isverify, argc, argv, alg)) return v_obj(p); }
         if (rsa_alg_kind_upper(alg) >= 0) { if (rsa_sign_verify_op(vm, p, isverify, argc, argv, alg)) return v_obj(p); }
         if (strcmp(alg, "HMAC")) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported signing algorithm"); }
