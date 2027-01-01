@@ -1,12 +1,20 @@
 /* ===================== Node crypto KeyObject / SecretKeyObject ===================== */
+static Value ncok_equal(VM *vm, Value thisv, Value other);
+static Value ncok_export(VM *vm, Value thisv, Value optv);
+static Value ncok_from_cryptokey(VM *vm, Value cv);
+static int ncko_kind_is(VM *vm, Value v, const char *kind) {
+    if (v.t != V_OBJ || !v.u.o) return 0;
+    Value k = get_property(vm, v, "\001_ko_kind");
+    return k.t == V_STR && k.u.s && !strcmp(k.u.s, kind);
+}
 static int ncko_is_keyobject(VM *vm, Value v) {
     if (v.t != V_OBJ || !v.u.o) return 0;
     Value k = get_property(vm, v, "\001_ko_kind");
-    return k.t == V_STR && k.u.s && !strcmp(k.u.s, "secret");
+    return k.t == V_STR && k.u.s && (!strcmp(k.u.s, "secret") || !strcmp(k.u.s, "private") || !strcmp(k.u.s, "public"));
 }
 static int ncko_get_data(VM *vm, Value v, unsigned char **out, size_t *outlen) {
     *out = NULL; *outlen = 0;
-    if (!ncko_is_keyobject(vm, v)) return 0;
+    if (!ncko_kind_is(vm, v, "secret")) return 0;
     Value dv = get_property(vm, v, "\001_ko_data");
     if (dv.t != V_OBJ || !dv.u.o) return 0;
     return zlib_input_bytes(vm, dv, out, outlen);
@@ -29,13 +37,18 @@ static Obj *ncko_secret_proto(VM *vm) {
     env_define(vm->global, "\001_ko_secret_proto", v_obj(p));
     return p;
 }
+static void ncko_hide_prop(Obj *o, const char *k, Value v) {
+    obj_set(o, k, v);
+    Prop *p = obj_find_prop(o, k);
+    if (p) p->enumerable = 0;
+}
 static Value ncko_make(VM *vm, const unsigned char *data, size_t n) {
     Obj *o = obj_new(OBJ_OBJECT);
     o->proto = ncko_secret_proto(vm);
-    obj_set(o, "\001_ko_kind", v_str("secret"));
-    obj_set(o, "\001_ko_data", zlib_buffer_from(vm, data, n));
-    obj_set(o, "type", v_str("secret"));
-    obj_set(o, "symmetricKeySize", v_num((double)n));
+    ncko_hide_prop(o, "\001_ko_kind", v_str("secret"));
+    ncko_hide_prop(o, "\001_ko_data", zlib_buffer_from(vm, data, n));
+    ncko_hide_prop(o, "type", v_str("secret"));
+    ncko_hide_prop(o, "symmetricKeySize", v_num((double)n));
     return v_obj(o);
 }
 static Value modko_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn) {
@@ -57,6 +70,7 @@ static Value modko_native(VM *vm, Value thisv, int argc, Value *argv, double mod
     }
     if (mode >= 13302 && mode < 13303) {
         if (thisv.t != V_OBJ || !ncko_is_keyobject(vm, thisv)) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
+        if (!ncko_kind_is(vm, thisv, "secret")) return ncok_equal(vm, thisv, argc > 0 ? argv[0] : v_undef());
         if (argc < 1 || argv[0].t != V_OBJ || !argv[0].u.o || !ncko_is_keyobject(vm, argv[0])) {
             modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"otherKey\" argument must be an instance of KeyObject");
             return v_undef();
@@ -72,6 +86,7 @@ static Value modko_native(VM *vm, Value thisv, int argc, Value *argv, double mod
     }
     if (mode >= 13303 && mode < 13304) {
         if (thisv.t != V_OBJ || !ncko_is_keyobject(vm, thisv)) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
+        if (!ncko_kind_is(vm, thisv, "secret")) return ncok_export(vm, thisv, argc > 0 ? argv[0] : v_undef());
         unsigned char *p = NULL; size_t n = 0;
         if (!ncko_get_data(vm, thisv, &p, &n)) return v_undef();
         Value optv = argc > 0 ? argv[0] : v_undef();
@@ -100,6 +115,7 @@ static Value modko_native(VM *vm, Value thisv, int argc, Value *argv, double mod
         return v_undef();
     }
     if (mode >= 13304 && mode < 13305) {
+        if (argc >= 1 && crypto_key_valid(argv[0])) return ncok_from_cryptokey(vm, argv[0]);
         modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"key\" argument must be an instance of CryptoKey. Received an instance of SecretKeyObject");
         return v_undef();
     }

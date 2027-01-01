@@ -2200,6 +2200,8 @@ static Value modko_native(VM *vm, Value thisv, int argc, Value *argv, double mod
 static Value modcc_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value ncea_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value ncea_ecdh_make_ctor(VM *vm);
+static Value ncok_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value ncok_make_sign_ctor(VM *vm, int verify);
 static Value ncea_dh_make_ctor(VM *vm);
 static Value ncea_dhg_make_ctor(VM *vm);
 static Obj *modmore_make_v8(VM *vm);
@@ -6129,6 +6131,32 @@ static Obj *modn_make_crypto(VM *vm) {
     }
     obj_set(m, "DiffieHellman", ncea_dh_make_ctor(vm));
     obj_set(m, "DiffieHellmanGroup", ncea_dhg_make_ctor(vm));
+    modn_def(m, "createPrivateKey", 13800);
+    modn_def(m, "createPublicKey", 13801);
+    modn_def(m, "createSign", 13802);
+    modn_def(m, "createVerify", 13803);
+    modn_def(m, "publicEncrypt", 13804);
+    modn_def(m, "privateDecrypt", 13805);
+    modn_def(m, "privateEncrypt", 13806);
+    modn_def(m, "publicDecrypt", 13807);
+    modn_def(m, "generateKeyPairSync", 13808);
+    modn_def(m, "generateKeyPair", 13809);
+    modn_def(m, "sign", 13810);
+    modn_def(m, "verify", 13811);
+    obj_set(m, "Sign", ncok_make_sign_ctor(vm, 0));
+    obj_set(m, "Verify", ncok_make_sign_ctor(vm, 1));
+    {
+        Obj *cc = obj_new(OBJ_OBJECT);
+        obj_set(cc, "RSA_PKCS1_PADDING", v_num(1));
+        obj_set(cc, "RSA_NO_PADDING", v_num(3));
+        obj_set(cc, "RSA_PKCS1_OAEP_PADDING", v_num(4));
+        obj_set(cc, "RSA_X931_PADDING", v_num(5));
+        obj_set(cc, "RSA_PKCS1_PSS_PADDING", v_num(6));
+        obj_set(cc, "RSA_PSS_SALTLEN_DIGEST", v_num(-1));
+        obj_set(cc, "RSA_PSS_SALTLEN_MAX_SIGN", v_num(-2));
+        obj_set(cc, "RSA_PSS_SALTLEN_AUTO", v_num(-2));
+        obj_set(m, "constants", v_obj(cc));
+    }
     return m;
 }
 static Value mod_node_builtin_exports(VM *vm, const char *spec) {
@@ -6364,6 +6392,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         return v_bool(k == want);
     }
     /* extra Node modules (timers/readline/punycode/diagnostics_channel/perf_hooks) */
+    if (mode >= 13800 && mode < 13900) return ncok_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13700 && mode < 13800) return ncea_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13500 && mode < 13700) return modfs_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13300 && mode < 13400) return modko_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7285,3 +7314,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_crypto_cipher.inc.c"
 #include "node_fs_extra.inc.c"
 #include "node_crypto_asym.inc.c"
+#include "node_crypto_keys.inc.c"
