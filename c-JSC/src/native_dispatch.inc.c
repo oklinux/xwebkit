@@ -15439,6 +15439,24 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
         return v_obj(o);
     }
     case B_VIEWTRANSITION_OP: return v_undef();
+    case B_T_YM_CTOR: { int y = argc > 0 ? (int)value_to_number(argv[0]) : 1970, m = argc > 1 ? (int)value_to_number(argv[1]) : 1; if (m < 1) m = 1; if (m > 12) m = 12; return v_obj(t_make_ym(y, m)); }
+    case B_T_MD_CTOR: { int m = argc > 0 ? (int)value_to_number(argv[0]) : 1, d = argc > 1 ? (int)value_to_number(argv[1]) : 1; if (m < 1) m = 1; if (m > 12) m = 12; if (d < 1) d = 1; if (d > t_days_in_month(1972, m)) d = t_days_in_month(1972, m); return v_obj(t_make_md(m, d)); }
+    case B_T_YM_FROM: return v_obj(t_parse_ym(vm, argc ? argv[0] : v_undef()));
+    case B_T_MD_FROM: return v_obj(t_parse_md(vm, argc ? argv[0] : v_undef()));
+    case B_T_YM_STR: { char b[32]; snprintf(b, sizeof(b), "%04d-%02d", (int)value_to_number(get_property(vm,thisv,"year")), (int)value_to_number(get_property(vm,thisv,"month"))); return v_str(b); }
+    case B_T_MD_STR: { char b[32]; snprintf(b, sizeof(b), "%02d-%02d", (int)value_to_number(get_property(vm,thisv,"month")), (int)value_to_number(get_property(vm,thisv,"day"))); return v_str(b); }
+    case B_T_YM_COMPARE: { int a = argc >= 2 ? (int)(value_to_number(get_property(vm, t_parse_ym(vm, argv[0]) ? v_obj(t_parse_ym(vm, argv[0])) : v_undef(), "year")) * 12 + value_to_number(get_property(vm, v_obj(t_parse_ym(vm, argv[0])), "month"))) : 0; Obj *oa = t_parse_ym(vm, argv[0]), *ob = t_parse_ym(vm, argv[1]); (void)a; int ma = t_ym_months(oa), mb = t_ym_months(ob); return v_num(ma < mb ? -1 : (ma > mb ? 1 : 0)); }
+    case B_T_MD_COMPARE: { Obj *oa = t_parse_md(vm, argv[0]), *ob = t_parse_md(vm, argv[1]); int ma = (int)t_prop_num(oa, "month") * 100 + (int)t_prop_num(oa, "day"), mb = (int)t_prop_num(ob, "month") * 100 + (int)t_prop_num(ob, "day"); return v_num(ma < mb ? -1 : (ma > mb ? 1 : 0)); }
+    case B_T_YM_EQUALS: { if (argc < 1) return v_bool(0); Obj *o = t_parse_ym(vm, argv[0]); return v_bool(t_ym_months(thisv.u.o) == t_ym_months(o)); }
+    case B_T_MD_EQUALS: { if (argc < 1) return v_bool(0); Obj *o = t_parse_md(vm, argv[0]); return v_bool((int)t_prop_num(thisv.u.o,"month") == (int)t_prop_num(o,"month") && (int)t_prop_num(thisv.u.o,"day") == (int)t_prop_num(o,"day")); }
+    case B_T_YM_ADD: case B_T_YM_SUB: { double f[10]; t_get_dur(vm, argc ? argv[0] : v_undef(), f); int sign = id == B_T_YM_SUB ? -1 : 1; int total = t_ym_months(thisv.u.o) + sign * (int)floor(f[0] * 12.0 + f[1]); int ny = (int)floor((double)total / 12.0), nm = total - ny * 12 + 1; return v_obj(t_make_ym(ny, nm)); }
+    case B_T_YM_WITH: { int y = (int)t_prop_num(thisv.u.o,"year"), m = (int)t_prop_num(thisv.u.o,"month"); if (argc > 0 && argv[0].t == V_OBJ) { Value yv = get_property(vm, argv[0], "year"); if (yv.t != V_UNDEF) y = (int)value_to_number(yv); Value mv = get_property(vm, argv[0], "month"); if (mv.t != V_UNDEF) m = (int)value_to_number(mv); else { Value mcv = get_property(vm, argv[0], "monthCode"); if (mcv.t == V_STR && mcv.u.s && mcv.u.s[0] == 'M') m = atoi(mcv.u.s + 1); } } if (m < 1) m = 1; if (m > 12) m = 12; return v_obj(t_make_ym(y, m)); }
+    case B_T_YM_UNTIL: case B_T_YM_SINCE: { Obj *ob = t_parse_ym(vm, argc ? argv[0] : v_undef()); int diff = t_ym_months(ob) - t_ym_months(thisv.u.o); if (id == B_T_YM_SINCE) diff = -diff; double f[10] = {0}; f[1] = diff; return v_obj(t_make_dur(f)); }
+    case B_T_YM_TO_PD: { int d = argc > 0 && argv[0].t == V_OBJ ? (int)value_to_number(get_property(vm, argv[0], "day")) : 1; if (d < 1) d = 1; int y = (int)t_prop_num(thisv.u.o,"year"), m = (int)t_prop_num(thisv.u.o,"month"); if (d > t_days_in_month(y, m)) d = t_days_in_month(y, m); return v_obj(t_make_pdate(y, m, d)); }
+    case B_T_MD_WITH: { int m = (int)t_prop_num(thisv.u.o,"month"), d = (int)t_prop_num(thisv.u.o,"day"); if (argc > 0 && argv[0].t == V_OBJ) { Value mv = get_property(vm, argv[0], "month"); if (mv.t != V_UNDEF) m = (int)value_to_number(mv); else { Value mcv = get_property(vm, argv[0], "monthCode"); if (mcv.t == V_STR && mcv.u.s && mcv.u.s[0] == 'M') m = atoi(mcv.u.s + 1); } Value dv = get_property(vm, argv[0], "day"); if (dv.t != V_UNDEF) d = (int)value_to_number(dv); } if (m < 1) m = 1; if (m > 12) m = 12; if (d < 1) d = 1; if (d > t_days_in_month(1972, m)) d = t_days_in_month(1972, m); return v_obj(t_make_md(m, d)); }
+    case B_T_MD_TO_PD: { int y = argc > 0 && argv[0].t == V_OBJ ? (int)value_to_number(get_property(vm, argv[0], "year")) : 1972; if (y == 0) y = 1972; int m = (int)t_prop_num(thisv.u.o,"month"), d = (int)t_prop_num(thisv.u.o,"day"); if (d > t_days_in_month(y, m)) d = t_days_in_month(y, m); return v_obj(t_make_pdate(y, m, d)); }
+    case B_T_INST_TOZDT: { if (thisv.t != V_OBJ) return v_undef(); double ms = value_to_number(get_property(vm, thisv, "epochMilliseconds")); char *tz = argc > 0 ? value_to_cstring(vm, argv[0]) : xstrdup("UTC"); Obj *r = t_make_zdt(vm, ms, tz); free(tz); return v_obj(r); }
+    case B_T_DUR_COMPARE: { Value x = argc >= 2 ? argv[0] : thisv; Value y = argc >= 2 ? argv[1] : (argc ? argv[0] : v_undef()); double dx = t_dur_ms(vm, x), dy = t_dur_ms(vm, y); return v_num(dx < dy ? -1 : (dx > dy ? 1 : 0)); }
     case B_T_INST_CTOR: {
         double ms = 0; if (argc > 0) { double n = value_to_number(argv[0]); ms = fabs(n) > 1e14 ? n / 1e6 : n; } return v_obj(t_make_instant(vm, ms));
     }
@@ -15455,7 +15473,7 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
     case B_T_DUR_CTOR: {
         double f[10] = {0}; for (int i = 0; i < 10 && i < argc; i++) f[i] = value_to_number(argv[i]); return v_obj(t_make_dur(f));
     }
-    case B_T_ZDT_CTOR: return v_obj(t_make_zdt(vm, 0, "UTC"));
+    case B_T_ZDT_CTOR: { double ms = argc > 0 ? value_to_number(argv[0]) : 0; if (fabs(ms) > 1e14) ms /= 1e6; char *tz = argc > 1 ? value_to_cstring(vm, argv[1]) : xstrdup("UTC"); Obj *r = t_make_zdt(vm, ms, tz); free(tz); return v_obj(r); }
     case B_T_INST_FROM: case B_T_DATE_FROM: case B_T_TIME_FROM: case B_T_PDT_FROM: case B_T_DUR_FROM: case B_T_ZDT_FROM: {
         Value v = argc ? argv[0] : v_undef();
         if (id == B_T_INST_FROM) {
@@ -15506,7 +15524,7 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
             Value ems = get_property(vm, o, "days"), h = get_property(vm,o,"hours"), mi=get_property(vm,o,"minutes"), se=get_property(vm,o,"seconds"), ms=get_property(vm,o,"milliseconds");
             return v_bool(value_to_number(ems)==0 && value_to_number(h)==0 && value_to_number(mi)==0 && value_to_number(se)==0 && value_to_number(ms)==0);
         }
-        return t_diff_obj(vm, thisv, argv[0], kind, id == B_T_INST_SINCE || id == B_T_DATE_SINCE || id == B_T_TIME_SINCE || id == B_T_PDT_SINCE || id == B_T_ZDT_SINCE);
+        return t_diff_obj(vm, thisv, argv[0], kind, id == B_T_INST_UNTIL || id == B_T_DATE_UNTIL || id == B_T_TIME_UNTIL || id == B_T_PDT_UNTIL || id == B_T_ZDT_UNTIL);
     }
     case B_T_INST_ROUND: return thisv;
     case B_T_INST_STR: case B_T_DATE_STR: case B_T_TIME_STR: case B_T_PDT_STR: case B_T_ZDT_STR: case B_T_DUR_STR: {
@@ -15518,7 +15536,7 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
     }
     case B_T_DATE_TO_PDT: { if (thisv.t != V_OBJ) return v_undef(); double tv[6]; t_obj_time(vm, argc ? argv[0] : v_undef(), tv); return v_obj(t_make_pdt((int)value_to_number(get_property(vm,thisv,"year")),(int)value_to_number(get_property(vm,thisv,"month")),(int)value_to_number(get_property(vm,thisv,"day")),tv)); }
     case B_T_TIME_TO_PDT: { if (thisv.t != V_OBJ) return v_undef(); int y=1970,m=1,d=1; if (argc) t_obj_fields(vm, argv[0], &y,&m,&d); double tv[6]={value_to_number(get_property(vm,thisv,"hour")),value_to_number(get_property(vm,thisv,"minute")),value_to_number(get_property(vm,thisv,"second")),value_to_number(get_property(vm,thisv,"millisecond")),0,0}; return v_obj(t_make_pdt(y,m,d,tv)); }
-    case B_T_DATE_TO_ZDT: { if (thisv.t != V_OBJ) return v_undef(); int y=(int)value_to_number(get_property(vm,thisv,"year")),m=(int)value_to_number(get_property(vm,thisv,"month")),d=(int)value_to_number(get_property(vm,thisv,"day")); double tv[6]={0,0,0,0,0,0}; if (argc > 0 && argv[0].t == V_OBJ) { int y=1970,m=1,d=1; t_obj_fields(vm, argv[0], &y,&m,&d); } return v_obj(t_make_zdt(vm, t_pdt_ms(y,m,d,tv), "UTC")); }
+    case B_T_DATE_TO_ZDT: { if (thisv.t != V_OBJ) return v_undef(); int y=(int)value_to_number(get_property(vm,thisv,"year")),m=(int)value_to_number(get_property(vm,thisv,"month")),d=(int)value_to_number(get_property(vm,thisv,"day")); double tv[6]={0,0,0,0,0,0}; char tz[64]="UTC"; if (argc > 0) { if (argv[0].t == V_STR) { char *cs=value_to_cstring(vm,argv[0]); strncpy(tz,cs,sizeof(tz)-1); tz[sizeof(tz)-1]=0; free(cs); } else if (argv[0].t == V_OBJ) { Value pv=get_property(vm,argv[0],"plainTime"); if (pv.t != V_UNDEF) t_obj_time(vm, pv, tv); Value tzv=get_property(vm,argv[0],"timeZone"); if (tzv.t == V_STR) { char *cs=value_to_cstring(vm,tzv); strncpy(tz,cs,sizeof(tz)-1); tz[sizeof(tz)-1]=0; free(cs); } } } return v_obj(t_make_zdt(vm, t_pdt_ms(y,m,d,tv), tz)); }
     case B_T_PDT_TO_DATE: return v_obj(t_make_pdate((int)value_to_number(get_property(vm,thisv,"year")),(int)value_to_number(get_property(vm,thisv,"month")),(int)value_to_number(get_property(vm,thisv,"day"))));
     case B_T_PDT_TO_TIME: { double tv[6]={value_to_number(get_property(vm,thisv,"hour")),value_to_number(get_property(vm,thisv,"minute")),value_to_number(get_property(vm,thisv,"second")),value_to_number(get_property(vm,thisv,"millisecond")),0,0}; return v_obj(t_make_ptime(tv)); }
     case B_T_ZDT_TO_INST: return v_obj(t_make_instant(vm, value_to_number(get_property(vm,thisv,"epochMilliseconds"))));
@@ -15533,7 +15551,7 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
         else if (id == B_T_DUR_WITH && argc>0 && argv[0].t==V_OBJ) for(int i=0;i<10;i++){ Value v=get_property(vm,argv[0],names[i]); if(v.t!=V_UNDEF) f[i]=value_to_number(v); }
         return v_obj(t_make_dur(f));
     }
-    case B_T_DUR_TOTAL: { if (thisv.t != V_OBJ) return v_num(0); double f[10]; const char *names[10]={"years","months","weeks","days","hours","minutes","seconds","milliseconds","microseconds","nanoseconds"}; for(int i=0;i<10;i++) f[i]=value_to_number(get_property(vm,thisv,names[i])); double ms=((f[0]*365.0+f[1]*30.0+f[2]*7.0+f[3])*86400000.0)+f[4]*3600000.0+f[5]*60000.0+f[6]*1000.0+f[7]+f[8]/1000.0+f[9]/1e6; char *u = argc ? value_to_cstring(vm, argv[0]) : xstrdup("millisecond"); double r = strstr(u,"year")?ms/(365.0*86400000.0):strstr(u,"month")?ms/(30.0*86400000.0):strstr(u,"week")?ms/(7.0*86400000.0):strstr(u,"day")?ms/86400000.0:strstr(u,"hour")?ms/3600000.0:strstr(u,"minute")?ms/60000.0:strstr(u,"second")?ms/1000.0:ms; free(u); return v_num(r); }
+    case B_T_DUR_TOTAL: { if (thisv.t != V_OBJ) return v_num(0); double f[10]; const char *names[10]={"years","months","weeks","days","hours","minutes","seconds","milliseconds","microseconds","nanoseconds"}; for(int i=0;i<10;i++) f[i]=value_to_number(get_property(vm,thisv,names[i])); double ms=((f[0]*365.0+f[1]*30.0+f[2]*7.0+f[3])*86400000.0)+f[4]*3600000.0+f[5]*60000.0+f[6]*1000.0+f[7]+f[8]/1000.0+f[9]/1e6; Value uv = argc ? argv[0] : v_undef(); if (uv.t == V_OBJ) uv = get_property(vm, uv, "unit"); char *u = (uv.t != V_UNDEF && uv.t != V_NULL) ? value_to_cstring(vm, uv) : xstrdup("millisecond"); double r = strstr(u,"year")?ms/(365.0*86400000.0):strstr(u,"month")?ms/(30.0*86400000.0):strstr(u,"week")?ms/(7.0*86400000.0):strstr(u,"day")?ms/86400000.0:strstr(u,"hour")?ms/3600000.0:strstr(u,"minute")?ms/60000.0:strstr(u,"second")?ms/1000.0:ms; free(u); return v_num(r); }
     case B_T_NOW_INST: return v_obj(t_make_instant(vm, (double)time(NULL) * 1000.0));
     case B_T_NOW_TZ: return v_str("UTC");
     case B_T_NOW_DATE: { time_t tt=time(NULL); struct tm tm; gmtime_r(&tt,&tm); return v_obj(t_make_pdate(tm.tm_year+1900,tm.tm_mon+1,tm.tm_mday)); }

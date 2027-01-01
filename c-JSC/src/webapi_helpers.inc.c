@@ -8624,48 +8624,55 @@ static int t_parse_duration_str(const char *s, double *out) {
     }
     return 1;
 }
+static void t_set_proto(Obj *o, const char *ctor_name) {
+    if (!g_vm || !g_vm->global) return;
+    Value T = env_get(g_vm->global, "Temporal");
+    if (T.t != V_OBJ) return;
+    Value C = get_property(g_vm, T, ctor_name);
+    if (C.t != V_OBJ) return;
+    Value P = get_property(g_vm, C, "prototype");
+    if (P.t == V_OBJ) o->proto = P.u.o;
+}
 static Obj *t_make_instant(VM *vm, double ms) {
-    Obj *o = obj_new(OBJ_OBJECT); obj_set(o, "__t", v_str("instant")); obj_set(o, "epochMilliseconds", v_num(ms)); obj_set(o, "epochNanoseconds", v_num(ms * 1000000.0));
-    def_native(o, "toString", B_T_INST_STR); def_native(o, "toJSON", B_T_INST_STR); def_native(o, "valueOf", B_T_INST_STR);
-    def_native(o, "add", B_T_INST_ADD); def_native(o, "subtract", B_T_INST_SUB); def_native(o, "equals", B_T_INST_EQUALS);
-    def_native(o, "until", B_T_INST_UNTIL); def_native(o, "since", B_T_INST_SINCE); def_native(o, "round", B_T_INST_ROUND);
-    def_native(o, "toZonedDateTimeISO", B_T_ZDT_FROM); def_native(o, "epochSeconds", B_T_INST_FROM_SEC); def_native(o, "toLocaleString", B_T_INST_STR);
+    Obj *o = obj_new(OBJ_OBJECT); t_set_proto(o, "Instant"); obj_set(o, "__t", v_str("instant")); obj_set(o, "epochMilliseconds", v_num(ms)); obj_set(o, "epochMicroseconds", v_num(ms * 1000.0)); obj_set(o, "epochNanoseconds", v_num(ms * 1000000.0));
+    double es = ms / 1000.0; if (es == (double)(long long)es) obj_set(o, "epochSeconds", v_num(es)); else obj_set(o, "epochSeconds", v_num(es));
     return o;
 }
+static int t_is_leap_year(int y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+static void t_fill_date_fields(Obj *o, int y, int m, int d) {
+    long long days = t_days_from_civil(y, (unsigned)m, (unsigned)d);
+    long long jan1 = t_days_from_civil(y, 1, 1);
+    int doy = (int)(days - jan1) + 1;
+    int dow = (int)(((days + 3) % 7 + 7) % 7) + 1;
+    int jan1dow = (int)(((jan1 + 3) % 7 + 7) % 7) + 1;
+    int week = (doy - dow + 10) / 7;
+    if (week < 1) week = 52 + (t_is_leap_year(y - 1) && jan1dow == 5 ? 1 : 0);
+    else if (week == 53 && !(jan1dow == 4 || (t_is_leap_year(y) && jan1dow == 3))) week = 1;
+    char mc[8]; snprintf(mc, sizeof(mc), "M%02d", m);
+    obj_set(o, "calendarId", v_str("iso8601")); obj_set(o, "era", v_str(y > 0 ? "ce" : "bce")); obj_set(o, "eraYear", v_num(y > 0 ? y : 1 - y));
+    obj_set(o, "monthCode", v_str(mc)); obj_set(o, "dayOfWeek", v_num(dow)); obj_set(o, "dayOfYear", v_num(doy)); obj_set(o, "weekOfYear", v_num(week));
+    obj_set(o, "daysInWeek", v_num(7)); obj_set(o, "daysInMonth", v_num(t_days_in_month(y, m))); obj_set(o, "daysInYear", v_num(t_is_leap_year(y) ? 366 : 365));
+    obj_set(o, "monthsInYear", v_num(12)); obj_set(o, "inLeapYear", v_bool(t_is_leap_year(y)));
+}
 static Obj *t_make_pdate(int y, int m, int d) {
-    Obj *o = obj_new(OBJ_OBJECT); obj_set(o, "__t", v_str("pdate")); obj_set(o, "year", v_num(y)); obj_set(o, "month", v_num(m)); obj_set(o, "day", v_num(d)); obj_set(o, "calendarId", v_str("iso8601")); obj_set(o, "era", v_str("ce")); obj_set(o, "eraYear", v_num(y)); obj_set(o, "monthCode", v_str("M01"));
-    def_native(o, "add", B_T_DATE_ADD); def_native(o, "subtract", B_T_DATE_SUB); def_native(o, "with", B_T_DATE_WITH);
-    def_native(o, "until", B_T_DATE_UNTIL); def_native(o, "since", B_T_DATE_SINCE); def_native(o, "equals", B_T_DATE_EQUALS);
-    def_native(o, "toString", B_T_DATE_STR); def_native(o, "toJSON", B_T_DATE_STR); def_native(o, "valueOf", B_T_DATE_STR);
-    def_native(o, "toPlainDateTime", B_T_DATE_TO_PDT); def_native(o, "toZonedDateTime", B_T_DATE_TO_ZDT);
+    Obj *o = obj_new(OBJ_OBJECT); t_set_proto(o, "PlainDate"); obj_set(o, "__t", v_str("pdate")); obj_set(o, "year", v_num(y)); obj_set(o, "month", v_num(m)); obj_set(o, "day", v_num(d)); t_fill_date_fields(o, y, m, d);
     return o;
 }
 static Obj *t_make_ptime(double *v) {
-    Obj *o = obj_new(OBJ_OBJECT); obj_set(o, "__t", v_str("ptime")); obj_set(o, "hour", v_num(v[0])); obj_set(o, "minute", v_num(v[1])); obj_set(o, "second", v_num(v[2])); obj_set(o, "millisecond", v_num(v[3])); obj_set(o, "microsecond", v_num(v[4])); obj_set(o, "nanosecond", v_num(v[5])); obj_set(o, "calendarId", v_str("iso8601"));
-    def_native(o, "add", B_T_TIME_ADD); def_native(o, "subtract", B_T_TIME_SUB); def_native(o, "with", B_T_TIME_WITH);
-    def_native(o, "until", B_T_TIME_UNTIL); def_native(o, "since", B_T_TIME_SINCE); def_native(o, "equals", B_T_TIME_EQUALS);
-    def_native(o, "toString", B_T_TIME_STR); def_native(o, "toJSON", B_T_TIME_STR); def_native(o, "valueOf", B_T_TIME_STR);
-    def_native(o, "toPlainDateTime", B_T_TIME_TO_PDT);
+    Obj *o = obj_new(OBJ_OBJECT); t_set_proto(o, "PlainTime"); obj_set(o, "__t", v_str("ptime")); obj_set(o, "hour", v_num(v[0])); obj_set(o, "minute", v_num(v[1])); obj_set(o, "second", v_num(v[2])); obj_set(o, "millisecond", v_num(v[3])); obj_set(o, "microsecond", v_num(v[4])); obj_set(o, "nanosecond", v_num(v[5])); obj_set(o, "calendarId", v_str("iso8601"));
     return o;
 }
 static Obj *t_make_pdt(int y, int m, int d, double *tv) {
-    Obj *o = obj_new(OBJ_OBJECT); obj_set(o, "__t", v_str("pdt")); obj_set(o, "year", v_num(y)); obj_set(o, "month", v_num(m)); obj_set(o, "day", v_num(d));
-    obj_set(o, "hour", v_num(tv[0])); obj_set(o, "minute", v_num(tv[1])); obj_set(o, "second", v_num(tv[2])); obj_set(o, "millisecond", v_num(tv[3])); obj_set(o, "microsecond", v_num(tv[4])); obj_set(o, "nanosecond", v_num(tv[5])); obj_set(o, "calendarId", v_str("iso8601"));
-    def_native(o, "add", B_T_PDT_ADD); def_native(o, "subtract", B_T_PDT_SUB); def_native(o, "with", B_T_PDT_WITH);
-    def_native(o, "until", B_T_PDT_UNTIL); def_native(o, "since", B_T_PDT_SINCE); def_native(o, "equals", B_T_PDT_EQUALS);
-    def_native(o, "toString", B_T_PDT_STR); def_native(o, "toJSON", B_T_PDT_STR); def_native(o, "valueOf", B_T_PDT_STR);
-    def_native(o, "toPlainDate", B_T_PDT_TO_DATE); def_native(o, "toPlainTime", B_T_PDT_TO_TIME);
+    Obj *o = obj_new(OBJ_OBJECT); t_set_proto(o, "PlainDateTime"); obj_set(o, "__t", v_str("pdt")); obj_set(o, "year", v_num(y)); obj_set(o, "month", v_num(m)); obj_set(o, "day", v_num(d));
+    obj_set(o, "hour", v_num(tv[0])); obj_set(o, "minute", v_num(tv[1])); obj_set(o, "second", v_num(tv[2])); obj_set(o, "millisecond", v_num(tv[3])); obj_set(o, "microsecond", v_num(tv[4])); obj_set(o, "nanosecond", v_num(tv[5])); t_fill_date_fields(o, y, m, d);
     return o;
 }
 static Obj *t_make_dur(double *f) {
-    Obj *o = obj_new(OBJ_OBJECT); obj_set(o, "__t", v_str("dur"));
+    Obj *o = obj_new(OBJ_OBJECT); t_set_proto(o, "Duration"); obj_set(o, "__t", v_str("dur"));
     const char *names[10] = {"years","months","weeks","days","hours","minutes","seconds","milliseconds","microseconds","nanoseconds"};
     for (int i = 0; i < 10; i++) obj_set(o, names[i], v_num(f[i]));
     double sign = 0; for (int i = 0; i < 10; i++) if (f[i]) { sign = f[i] > 0 ? 1 : -1; break; }
     obj_set(o, "sign", v_num(sign)); obj_set(o, "blank", v_bool(sign == 0));
-    def_native(o, "negated", B_T_DUR_NEG); def_native(o, "abs", B_T_DUR_ABS); def_native(o, "total", B_T_DUR_TOTAL);
-    def_native(o, "toString", B_T_DUR_STR); def_native(o, "toJSON", B_T_DUR_STR); def_native(o, "valueOf", B_T_DUR_STR);
-    def_native(o, "add", B_T_DUR_ADD); def_native(o, "subtract", B_T_DUR_SUB); def_native(o, "with", B_T_DUR_WITH);
     return o;
 }
 static Obj *t_make_zdt(VM *vm, double ms, const char *tz);
@@ -8689,7 +8696,7 @@ static double t_time_ms(double *v) { return v[0]*3600000.0 + v[1]*60000.0 + v[2]
 static void t_obj_fields(VM *vm, Value v, int *y, int *m, int *d) {
     *y = 1970; *m = 1; *d = 1;
     if (v.t == V_STR) { char *cs = value_to_cstring(vm, v); t_parse_date_str(cs, y, m, d); free(cs); }
-    else if (v.t == V_OBJ) { *y = (int)value_to_number(get_property(vm, v, "year")); *m = (int)value_to_number(get_property(vm, v, "month")); *d = (int)value_to_number(get_property(vm, v, "day")); if (*m <= 0) *m = 1; if (*d <= 0) *d = 1; }
+    else if (v.t == V_OBJ) { *y = (int)value_to_number(get_property(vm, v, "year")); Value mv = get_property(vm, v, "month"); if (mv.t == V_UNDEF) { Value mcv = get_property(vm, v, "monthCode"); if (mcv.t == V_STR && mcv.u.s && mcv.u.s[0] == 'M') *m = atoi(mcv.u.s + 1); } else *m = (int)value_to_number(mv); *d = (int)value_to_number(get_property(vm, v, "day")); if (*m <= 0) *m = 1; if (*d <= 0) *d = 1; }
 }
 static void t_obj_time(VM *vm, Value v, double *tv) {
     tv[0]=tv[1]=tv[2]=tv[3]=tv[4]=tv[5]=0;
@@ -8700,14 +8707,10 @@ static void t_parse_datetime_str(const char *s, int *y, int *m, int *d, double *
     t_parse_date_str(s, y, m, d); t_parse_time_str(s, tv);
 }
 static Obj *t_make_zdt(VM *vm, double ms, const char *tz) {
-    Obj *o = obj_new(OBJ_OBJECT); obj_set(o, "__t", v_str("zdt")); obj_set(o, "epochMilliseconds", v_num(ms)); obj_set(o, "epochNanoseconds", v_num(ms * 1000000.0)); obj_set(o, "timeZoneId", v_str(tz && *tz ? tz : "UTC")); obj_set(o, "calendarId", v_str("iso8601"));
+    Obj *o = obj_new(OBJ_OBJECT); t_set_proto(o, "ZonedDateTime"); obj_set(o, "__t", v_str("zdt")); obj_set(o, "epochMilliseconds", v_num(ms)); obj_set(o, "epochMicroseconds", v_num(ms * 1000.0)); obj_set(o, "epochSeconds", v_num(ms / 1000.0)); obj_set(o, "epochNanoseconds", v_num(ms * 1000000.0)); obj_set(o, "timeZoneId", v_str(tz && *tz ? tz : "UTC")); obj_set(o, "calendarId", v_str("iso8601")); obj_set(o, "offset", v_str("+00:00")); obj_set(o, "offsetNanoseconds", v_num(0));
     long long days = (long long)floor(ms / 86400000.0); double rem = ms - (double)days * 86400000.0; if (rem < 0) { rem += 86400000.0; days--; }
     int y, m, d; t_civil_from_days(days, &y, &m, &d); double tv[6]; t_time_from_ms(rem, tv);
-    obj_set(o, "year", v_num(y)); obj_set(o, "month", v_num(m)); obj_set(o, "day", v_num(d)); obj_set(o, "hour", v_num(tv[0])); obj_set(o, "minute", v_num(tv[1])); obj_set(o, "second", v_num(tv[2])); obj_set(o, "millisecond", v_num(tv[3]));
-    def_native(o, "add", B_T_ZDT_ADD); def_native(o, "subtract", B_T_ZDT_SUB); def_native(o, "with", B_T_ZDT_WITH);
-    def_native(o, "until", B_T_ZDT_UNTIL); def_native(o, "since", B_T_ZDT_SINCE); def_native(o, "equals", B_T_ZDT_EQUALS);
-    def_native(o, "toString", B_T_ZDT_STR); def_native(o, "toJSON", B_T_ZDT_STR); def_native(o, "valueOf", B_T_ZDT_STR);
-    def_native(o, "toInstant", B_T_ZDT_TO_INST); def_native(o, "toPlainDate", B_T_ZDT_TO_DATE); def_native(o, "toPlainTime", B_T_ZDT_TO_TIME); def_native(o, "toPlainDateTime", B_T_ZDT_TO_PDT);
+    obj_set(o, "year", v_num(y)); obj_set(o, "month", v_num(m)); obj_set(o, "day", v_num(d)); obj_set(o, "hour", v_num(tv[0])); obj_set(o, "minute", v_num(tv[1])); obj_set(o, "second", v_num(tv[2])); obj_set(o, "millisecond", v_num(tv[3])); obj_set(o, "microsecond", v_num(0)); obj_set(o, "nanosecond", v_num(0)); t_fill_date_fields(o, y, m, d);
     return o;
 }
 static Obj *t_parse_date(VM *vm, Value v) {
@@ -8727,8 +8730,40 @@ static Obj *t_parse_pdt(VM *vm, Value v) {
     else if (v.t == V_OBJ) { t_obj_fields(vm, v, &y, &m, &d); t_obj_time(vm, v, tv); }
     return t_make_pdt(y, m, d, tv);
 }
-static double t_pdt_ms(int y, int m, int d, double *tv) { return (double)t_days_from_civil(y, (unsigned)m, (unsigned)d) * 86400000.0 + t_time_ms(tv); }
 static double t_prop_num(Obj *o, const char *k) { Prop *p = obj_find_prop(o, k); return p ? value_to_number(p->val) : 0; }
+static Obj *t_make_ym(int y, int m) {
+    Obj *o = obj_new(OBJ_OBJECT); t_set_proto(o, "PlainYearMonth"); obj_set(o, "__t", v_str("ym")); obj_set(o, "year", v_num(y)); obj_set(o, "month", v_num(m));
+    long long days = t_days_from_civil(y, (unsigned)m, 1); (void)days;
+    char mc[8]; snprintf(mc, sizeof(mc), "M%02d", m);
+    obj_set(o, "calendarId", v_str("iso8601")); obj_set(o, "era", v_str(y > 0 ? "ce" : "bce")); obj_set(o, "eraYear", v_num(y > 0 ? y : 1 - y)); obj_set(o, "monthCode", v_str(mc));
+    obj_set(o, "daysInMonth", v_num(t_days_in_month(y, m))); obj_set(o, "daysInYear", v_num(t_is_leap_year(y) ? 366 : 365)); obj_set(o, "monthsInYear", v_num(12)); obj_set(o, "inLeapYear", v_bool(t_is_leap_year(y)));
+    return o;
+}
+static Obj *t_make_md(int m, int d) {
+    Obj *o = obj_new(OBJ_OBJECT); t_set_proto(o, "PlainMonthDay"); obj_set(o, "__t", v_str("md")); obj_set(o, "month", v_num(m)); obj_set(o, "day", v_num(d));
+    char mc[8]; snprintf(mc, sizeof(mc), "M%02d", m); obj_set(o, "monthCode", v_str(mc)); obj_set(o, "calendarId", v_str("iso8601"));
+    return o;
+}
+static Obj *t_parse_ym(VM *vm, Value v) {
+    int y = 1970, m = 1, d = 1; t_obj_fields(vm, v, &y, &m, &d);
+    if (v.t == V_STR) { char *cs = value_to_cstring(vm, v); t_parse_date_str(cs, &y, &m, &d); free(cs); }
+    if (m < 1) m = 1; if (m > 12) m = 12;
+    return t_make_ym(y, m);
+}
+static Obj *t_parse_md(VM *vm, Value v) {
+    int y = 1972, m = 1, d = 1; t_obj_fields(vm, v, &y, &m, &d);
+    if (v.t == V_STR) {
+        char *cs = value_to_cstring(vm, v); int dashes = 0; for (char *q = cs; *q; q++) if (*q == '-') dashes++;
+        const char *p = cs; while (*p == '-') p++;
+        if (dashes <= 2 && (cs[0] == '-' || dashes == 1)) { int mm = 1, dd = 1; if (sscanf(p, "%d-%d", &mm, &dd) == 2) { m = mm; d = dd; } }
+        else t_parse_date_str(cs, &y, &m, &d);
+        free(cs);
+    }
+    if (m < 1) m = 1; if (m > 12) m = 12; if (d < 1) d = 1; if (d > t_days_in_month(1972, m)) d = t_days_in_month(1972, m);
+    return t_make_md(m, d);
+}
+static int t_ym_months(Obj *o) { return (int)t_prop_num(o, "year") * 12 + ((int)t_prop_num(o, "month") - 1); }
+static double t_pdt_ms(int y, int m, int d, double *tv) { return (double)t_days_from_civil(y, (unsigned)m, (unsigned)d) * 86400000.0 + t_time_ms(tv); }
 static void t_add_pdate_fields(Obj *o, double years, double months, double days) {
     int y = (int)t_prop_num(o, "year");
     int m = (int)t_prop_num(o, "month");
@@ -8753,7 +8788,7 @@ static Obj *t_add_obj(VM *vm, Value self, Value dur, int sign, int kind) {
         if (kind == 5) { double ms = value_to_number(get_property(vm, sv, "epochMilliseconds")) + t_dur_ms(vm, dur) * sign; char *tz = value_to_cstring(vm, get_property(vm, sv, "timeZoneId")); Obj *r = t_make_zdt(vm, ms, tz); free(tz); return r; }
         Obj *pd = t_make_pdate(y, m, d); t_add_pdate_fields(pd, f[0], f[1], f[2]*7.0 + f[3]);
         y = (int)value_to_number(get_property(vm, v_obj(pd), "year")); m = (int)value_to_number(get_property(vm, v_obj(pd), "month")); d = (int)value_to_number(get_property(vm, v_obj(pd), "day"));
-        if (kind == 4) { return t_make_pdt(y, m, d, tv); }
+        if (kind == 2) return t_make_pdate(y, m, d);
         double tms = t_time_ms(tv) + f[4]*3600000.0 + f[5]*60000.0 + f[6]*1000.0 + f[7] + f[8]/1000.0 + f[9]/1e6;
         long long days = t_days_from_civil(y, (unsigned)m, (unsigned)d) + (long long)floor(tms / 86400000.0); tms = fmod(tms, 86400000.0); if (tms < 0) { tms += 86400000.0; days--; }
         t_civil_from_days(days, &y, &m, &d); t_time_from_ms(tms, tv);
@@ -8766,7 +8801,17 @@ static Obj *t_add_obj(VM *vm, Value self, Value dur, int sign, int kind) {
     }
     return t_make_pdate(1970, 1, 1);
 }
+static Value t_coerce_t(VM *vm, Value v, int kind) {
+    if (v.t != V_STR) return v;
+    if (kind == 1) { char *cs = value_to_cstring(vm, v); double ms = 0; parse_iso_date(cs, &ms); free(cs); return v_obj(t_make_instant(vm, ms)); }
+    if (kind == 2) return v_obj(t_parse_date(vm, v));
+    if (kind == 3) return v_obj(t_parse_time(vm, v));
+    if (kind == 4) return v_obj(t_parse_pdt(vm, v));
+    if (kind == 5) { char *cs = value_to_cstring(vm, v); char *br = strchr(cs, '['); char tz[64] = "UTC"; if (br) { char *e = strchr(br, ']'); if (e) { size_t n = (size_t)(e - br - 1); if (n >= sizeof(tz)) n = sizeof(tz)-1; memcpy(tz, br + 1, n); tz[n] = 0; *br = 0; } } double ms = 0; parse_iso_date(cs, &ms); free(cs); return v_obj(t_make_zdt(vm, ms, tz)); }
+    return v;
+}
 static Value t_diff_obj(VM *vm, Value a, Value b, int kind, int negate) {
+    a = t_coerce_t(vm, a, kind); b = t_coerce_t(vm, b, kind);
     double diffms = 0;
     if (kind == 1) diffms = value_to_number(get_property(vm, a, "epochMilliseconds")) - value_to_number(get_property(vm, b, "epochMilliseconds"));
     else if (kind == 4) { double tva[6]={value_to_number(get_property(vm,a,"hour")),value_to_number(get_property(vm,a,"minute")),value_to_number(get_property(vm,a,"second")),value_to_number(get_property(vm,a,"millisecond")),0,0}; double tvb[6]={value_to_number(get_property(vm,b,"hour")),value_to_number(get_property(vm,b,"minute")),value_to_number(get_property(vm,b,"second")),value_to_number(get_property(vm,b,"millisecond")),0,0}; int ya=(int)value_to_number(get_property(vm,a,"year")),ma=(int)value_to_number(get_property(vm,a,"month")),da=(int)value_to_number(get_property(vm,a,"day")); int yb=(int)value_to_number(get_property(vm,b,"year")),mb=(int)value_to_number(get_property(vm,b,"month")),db=(int)value_to_number(get_property(vm,b,"day")); diffms = t_pdt_ms(ya,ma,da,tva) - t_pdt_ms(yb,mb,db,tvb); }

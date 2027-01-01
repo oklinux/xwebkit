@@ -1582,12 +1582,49 @@ static void init_builtins(VM *vm) {
     {
         Obj *T = obj_new(OBJ_OBJECT);
         struct { const char *name; int id; } tctors[] = {
-            {"Instant", B_T_INST_CTOR}, {"PlainDate", B_T_DATE_CTOR}, {"PlainTime", B_T_TIME_CTOR}, {"PlainDateTime", B_T_PDT_CTOR}, {"Duration", B_T_DUR_CTOR}, {"ZonedDateTime", B_T_ZDT_CTOR}, {"PlainYearMonth", B_T_DATE_CTOR}, {"PlainMonthDay", B_T_DATE_CTOR}, {"Calendar", B_T_DATE_CTOR}, {"TimeZone", B_T_ZDT_CTOR}
+            {"Instant", B_T_INST_CTOR}, {"PlainDate", B_T_DATE_CTOR}, {"PlainTime", B_T_TIME_CTOR}, {"PlainDateTime", B_T_PDT_CTOR}, {"Duration", B_T_DUR_CTOR}, {"ZonedDateTime", B_T_ZDT_CTOR}, {"PlainYearMonth", B_T_YM_CTOR}, {"PlainMonthDay", B_T_MD_CTOR}, {"Calendar", B_T_DATE_CTOR}, {"TimeZone", B_T_ZDT_CTOR}
         };
-        for (size_t i = 0; i < sizeof(tctors)/sizeof(tctors[0]); i++) { Obj *c = obj_new(OBJ_NATIVE); c->native_id = tctors[i].id; c->name = xstrdup(tctors[i].name); env_define(g, tctors[i].name, v_obj(c)); obj_set(T, tctors[i].name, v_obj(c)); }
-        { Value iv0 = env_get(g, "Instant"); if (iv0.t == V_OBJ) { Obj *ip = obj_new(OBJ_OBJECT); obj_set(ip, "epochMilliseconds", v_num(0)); obj_set(ip, "epochNanoseconds", v_num(0)); const char *im[] = {"add","subtract","until","since","equals","round","toISOString","toString","toJSON","valueOf","toZonedDateTimeISO"}; int ii[] = {B_T_INST_ADD,B_T_INST_SUB,B_T_INST_UNTIL,B_T_INST_SINCE,B_T_INST_EQUALS,B_T_INST_ROUND,B_T_INST_STR,B_T_INST_STR,B_T_INST_STR,B_T_INST_STR,B_T_ZDT_FROM}; for (int k=0;k<11;k++) def_native(ip, im[k], ii[k]); obj_set(iv0.u.o, "prototype", v_obj(ip)); } }
-        { Obj *c = env_get(g, "Instant").u.o; def_native(c, "fromEpochMilliseconds", B_T_INST_FROM_MS); def_native(c, "fromEpochSeconds", B_T_INST_FROM_SEC); def_native(c, "fromEpochMicroseconds", B_T_INST_FROM_US); def_native(c, "fromEpochNanoseconds", B_T_INST_FROM_NS); def_native(c, "compare", B_T_INST_COMPARE); c = env_get(g, "PlainDate").u.o; def_native(c, "from", B_T_DATE_FROM); def_native(c, "compare", B_T_DATE_COMPARE); c = env_get(g, "PlainTime").u.o; def_native(c, "from", B_T_TIME_FROM); def_native(c, "compare", B_T_TIME_COMPARE); c = env_get(g, "PlainDateTime").u.o; def_native(c, "from", B_T_PDT_FROM); def_native(c, "compare", B_T_PDT_COMPARE); c = env_get(g, "Duration").u.o; def_native(c, "from", B_T_DUR_FROM); def_native(c, "compare", B_T_DUR_FROM); c = env_get(g, "Instant").u.o; def_native(c, "from", B_T_INST_FROM); }
-        { Obj *z = env_get(g, "ZonedDateTime").u.o; (void)z; }
+        for (size_t i = 0; i < sizeof(tctors)/sizeof(tctors[0]); i++) {
+            Obj *c = obj_new(OBJ_NATIVE); c->native_id = tctors[i].id; c->name = xstrdup(tctors[i].name);
+            Obj *p = obj_new(OBJ_OBJECT); p->proto = vm->object_proto;
+            obj_set(c, "prototype", v_obj(p));
+            obj_set(p, "constructor", v_obj(c)); { Prop *cp = obj_find_prop(p, "constructor"); if (cp) { cp->writable = 1; cp->enumerable = 0; cp->configurable = 1; } }
+            char tag[64]; snprintf(tag, sizeof(tag), "Temporal.%s", tctors[i].name);
+            obj_set(p, "Symbol.\037toStringTag", v_str(tag)); { Prop *tp = obj_find_prop(p, "Symbol.\037toStringTag"); if (tp) { tp->writable = 0; tp->enumerable = 0; tp->configurable = 1; } }
+            env_define(g, tctors[i].name, v_obj(c)); obj_set(T, tctors[i].name, v_obj(c));
+        }
+        {
+            struct { const char *cn; int n; const char *mn[16]; int mi[16]; } tmethods[] = {
+                {"Instant", 12, {"add","subtract","until","since","equals","round","toISOString","toString","toJSON","valueOf","toZonedDateTimeISO","toLocaleString"}, {B_T_INST_ADD,B_T_INST_SUB,B_T_INST_UNTIL,B_T_INST_SINCE,B_T_INST_EQUALS,B_T_INST_ROUND,B_T_INST_STR,B_T_INST_STR,B_T_INST_STR,B_T_INST_STR,B_T_INST_TOZDT,B_T_INST_STR}},
+                {"PlainDate", 12, {"add","subtract","with","until","since","equals","toString","toJSON","valueOf","toLocaleString","toPlainDateTime","toZonedDateTime"}, {B_T_DATE_ADD,B_T_DATE_SUB,B_T_DATE_WITH,B_T_DATE_UNTIL,B_T_DATE_SINCE,B_T_DATE_EQUALS,B_T_DATE_STR,B_T_DATE_STR,B_T_DATE_STR,B_T_DATE_STR,B_T_DATE_TO_PDT,B_T_DATE_TO_ZDT}},
+                {"PlainTime", 11, {"add","subtract","with","until","since","equals","toString","toJSON","valueOf","toLocaleString","toPlainDateTime"}, {B_T_TIME_ADD,B_T_TIME_SUB,B_T_TIME_WITH,B_T_TIME_UNTIL,B_T_TIME_SINCE,B_T_TIME_EQUALS,B_T_TIME_STR,B_T_TIME_STR,B_T_TIME_STR,B_T_TIME_STR,B_T_TIME_TO_PDT}},
+                {"PlainDateTime", 12, {"add","subtract","with","until","since","equals","toString","toJSON","valueOf","toLocaleString","toPlainDate","toPlainTime"}, {B_T_PDT_ADD,B_T_PDT_SUB,B_T_PDT_WITH,B_T_PDT_UNTIL,B_T_PDT_SINCE,B_T_PDT_EQUALS,B_T_PDT_STR,B_T_PDT_STR,B_T_PDT_STR,B_T_PDT_STR,B_T_PDT_TO_DATE,B_T_PDT_TO_TIME}},
+                {"Duration", 10, {"negated","abs","total","toString","toJSON","valueOf","toLocaleString","add","subtract","with"}, {B_T_DUR_NEG,B_T_DUR_ABS,B_T_DUR_TOTAL,B_T_DUR_STR,B_T_DUR_STR,B_T_DUR_STR,B_T_DUR_STR,B_T_DUR_ADD,B_T_DUR_SUB,B_T_DUR_WITH}},
+                {"ZonedDateTime", 14, {"add","subtract","with","until","since","equals","toString","toJSON","valueOf","toLocaleString","toInstant","toPlainDate","toPlainTime","toPlainDateTime"}, {B_T_ZDT_ADD,B_T_ZDT_SUB,B_T_ZDT_WITH,B_T_ZDT_UNTIL,B_T_ZDT_SINCE,B_T_ZDT_EQUALS,B_T_ZDT_STR,B_T_ZDT_STR,B_T_ZDT_STR,B_T_ZDT_STR,B_T_ZDT_TO_INST,B_T_ZDT_TO_DATE,B_T_ZDT_TO_TIME,B_T_ZDT_TO_PDT}},
+                {"PlainYearMonth", 10, {"add","subtract","with","until","since","equals","toString","toJSON","valueOf","toPlainDate"}, {B_T_YM_ADD,B_T_YM_SUB,B_T_YM_WITH,B_T_YM_UNTIL,B_T_YM_SINCE,B_T_YM_EQUALS,B_T_YM_STR,B_T_YM_STR,B_T_YM_STR,B_T_YM_TO_PD}},
+                {"PlainMonthDay", 5, {"with","equals","toString","toJSON","toPlainDate"}, {B_T_MD_WITH,B_T_MD_EQUALS,B_T_MD_STR,B_T_MD_STR,B_T_MD_TO_PD}}
+            };
+            for (size_t i = 0; i < sizeof(tmethods)/sizeof(tmethods[0]); i++) {
+                Value cv = env_get(g, tmethods[i].cn); if (cv.t != V_OBJ) continue;
+                Value pv = get_property(vm, cv, "prototype"); if (pv.t != V_OBJ) continue;
+                Obj *p = pv.u.o;
+                for (int k = 0; k < tmethods[i].n; k++) def_native(p, tmethods[i].mn[k], tmethods[i].mi[k]);
+            }
+        }
+        { Value ipv = get_property(vm, env_get(g, "Instant"), "prototype"); Obj *ip = ipv.t == V_OBJ ? ipv.u.o : NULL; if (ip) { def_native(ip, "epochSeconds", B_T_INST_FROM_SEC); def_native(ip, "subtract", B_T_INST_SUB); def_native(ip, "until", B_T_INST_UNTIL); def_native(ip, "since", B_T_INST_SINCE); def_native(ip, "toZonedDateTimeISO", B_T_INST_TOZDT); } }
+        { Value pv = get_property(vm, env_get(g, "PlainDate"), "prototype"); Obj *p = pv.t == V_OBJ ? pv.u.o : NULL; if (p) { def_native(p, "subtract", B_T_DATE_SUB); def_native(p, "until", B_T_DATE_UNTIL); def_native(p, "since", B_T_DATE_SINCE); def_native(p, "toPlainDateTime", B_T_DATE_TO_PDT); def_native(p, "toZonedDateTime", B_T_DATE_TO_ZDT); } }
+        { Value pv = get_property(vm, env_get(g, "PlainTime"), "prototype"); Obj *p = pv.t == V_OBJ ? pv.u.o : NULL; if (p) { def_native(p, "subtract", B_T_TIME_SUB); def_native(p, "until", B_T_TIME_UNTIL); def_native(p, "since", B_T_TIME_SINCE); def_native(p, "toPlainDateTime", B_T_TIME_TO_PDT); } }
+        { Value pv = get_property(vm, env_get(g, "PlainDateTime"), "prototype"); Obj *p = pv.t == V_OBJ ? pv.u.o : NULL; if (p) { def_native(p, "subtract", B_T_PDT_SUB); def_native(p, "until", B_T_PDT_UNTIL); def_native(p, "since", B_T_PDT_SINCE); def_native(p, "toPlainDate", B_T_PDT_TO_DATE); def_native(p, "toPlainTime", B_T_PDT_TO_TIME); } }
+        { Value pv = get_property(vm, env_get(g, "Duration"), "prototype"); Obj *p = pv.t == V_OBJ ? pv.u.o : NULL; if (p) { def_native(p, "negated", B_T_DUR_NEG); def_native(p, "total", B_T_DUR_TOTAL); def_native(p, "subtract", B_T_DUR_SUB); } }
+        { Value pv = get_property(vm, env_get(g, "ZonedDateTime"), "prototype"); Obj *p = pv.t == V_OBJ ? pv.u.o : NULL; if (p) { def_native(p, "subtract", B_T_ZDT_SUB); def_native(p, "until", B_T_ZDT_UNTIL); def_native(p, "since", B_T_ZDT_SINCE); def_native(p, "toInstant", B_T_ZDT_TO_INST); def_native(p, "toPlainDate", B_T_ZDT_TO_DATE); def_native(p, "toPlainTime", B_T_ZDT_TO_TIME); def_native(p, "toPlainDateTime", B_T_ZDT_TO_PDT); } }
+        { Obj *c = env_get(g, "Instant").u.o; def_native(c, "from", B_T_INST_FROM); def_native(c, "fromEpochMilliseconds", B_T_INST_FROM_MS); def_native(c, "fromEpochSeconds", B_T_INST_FROM_SEC); def_native(c, "fromEpochMicroseconds", B_T_INST_FROM_US); def_native(c, "fromEpochNanoseconds", B_T_INST_FROM_NS); def_native(c, "compare", B_T_INST_COMPARE);
+          c = env_get(g, "PlainDate").u.o; def_native(c, "from", B_T_DATE_FROM); def_native(c, "compare", B_T_DATE_COMPARE);
+          c = env_get(g, "PlainTime").u.o; def_native(c, "from", B_T_TIME_FROM); def_native(c, "compare", B_T_TIME_COMPARE);
+          c = env_get(g, "PlainDateTime").u.o; def_native(c, "from", B_T_PDT_FROM); def_native(c, "compare", B_T_PDT_COMPARE);
+          c = env_get(g, "Duration").u.o; def_native(c, "from", B_T_DUR_FROM); def_native(c, "compare", B_T_DUR_COMPARE);
+          c = env_get(g, "ZonedDateTime").u.o; def_native(c, "from", B_T_ZDT_FROM); def_native(c, "compare", B_T_ZDT_COMPARE);
+          c = env_get(g, "PlainYearMonth").u.o; def_native(c, "from", B_T_YM_FROM); def_native(c, "compare", B_T_YM_COMPARE);
+          c = env_get(g, "PlainMonthDay").u.o; def_native(c, "from", B_T_MD_FROM); def_native(c, "compare", B_T_MD_COMPARE); }
         { Obj *now = obj_new(OBJ_OBJECT); def_native(now, "instant", B_T_NOW_INST); def_native(now, "timeZoneId", B_T_NOW_TZ); def_native(now, "plainDateISO", B_T_NOW_DATE); def_native(now, "plainTimeISO", B_T_NOW_TIME); def_native(now, "plainDateTimeISO", B_T_NOW_PDT); def_native(now, "zonedDateTimeISO", B_T_NOW_ZDT); obj_set(T, "Now", v_obj(now)); }
         { Obj *cal = obj_new(OBJ_OBJECT); def_native(cal, "from", B_T_CAL_FROM); def_native(cal, "toString", B_T_CAL_STR); obj_set(T, "Calendar", v_obj(cal)); obj_set(T, "TimeZone", v_obj(cal)); env_define(g, "Temporal", v_obj(T)); }
     }
