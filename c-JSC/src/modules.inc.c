@@ -2285,6 +2285,8 @@ static Obj *mdmn_make_module(VM *vm);
 static Value mdmn_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value mrdl_make_module(VM *vm, int promises);
 static Value mrdl_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value msr_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static void msr_augment_stream(VM *vm, Obj *mod);
 static Value modn_events_emit_raw(VM *vm, Value thisv, int argc, Value *argv);
 static int mdmn_emit_hook(VM *vm, Value thisv, int argc, Value *argv, Value *out);
 static void mdmn_ee_init(VM *vm, Obj *self);
@@ -4931,6 +4933,7 @@ static Obj *mods_make_stream_module(VM *vm) {
         Value fr = get_property(vm, v_obj(rc), "from");
         if (!vm_stopped(vm) && fr.t == V_OBJ && fr.u.o) obj_set(tc, "from", fr);
     }
+    msr_augment_stream(vm, mod);
     return mod;
 }
 static Value mods_module_native(VM *vm, int argc, Value *argv, double mode) {
@@ -6749,6 +6752,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 16400 && mode < 16500) return mahx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 16500 && mode < 16600) return mdmn_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 16600 && mode < 16700) return mrdl_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 16700 && mode < 16800) return msr_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15300 && mode < 15400) return mnetx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12000 && mode < 12200) return modnet_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 11000 && mode < 11200) return modc_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7760,3 +7764,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_async_hooks_extra.inc.c"
 #include "node_domain_extra.inc.c"
 #include "node_readline_extra.inc.c"
+#include "node_stream_real.inc.c"
