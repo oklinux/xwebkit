@@ -2472,14 +2472,26 @@ static void mod_parse_attrs(Parser *p, Node *decl) {
         if (p->cur.type != TK_STR) { parse_error(p, "import attribute value must be a string at byte %zu", p->cur.pos); free(key); return; }
         char *val = xstrdup(p->cur.str ? p->cur.str : "");
         lex_next(p);
+        int dup_attr = 0;
+        for (int ai = 0; ai < decl->raw.len; ai++) {
+            Node *ap = decl->raw.items[ai];
+            if (ap && ap->label && !strcmp(ap->label, key)) { dup_attr = 1; break; }
+        }
+        if (dup_attr) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Duplicate import attribute \"%s\"", key);
+            parse_error(p, msg);
+            free(key); free(val);
+            return;
+        }
+        Node *apr = node_new(N_PROP);
+        apr->label = xstrdup(key);
+        apr->str = xstrdup(val);
+        list_push(&decl->raw, apr);
         if (!strcmp(key, "type")) {
             if (!decl->b) decl->b = node_new(N_STR);
             free(decl->b->str);
             decl->b->str = xstrdup(val);
-        } else {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "Import attribute \"%s\" is not supported", key);
-            parse_error(p, msg);
         }
         free(key); free(val);
         if (!match_punct(p, ",")) break;

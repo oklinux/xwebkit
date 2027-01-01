@@ -77,19 +77,301 @@ static char *mod_path_dirname(const char *path) {
     return d;
 }
 
-static char *mod_resolve_path(const char *spec, const char *base_path, char out[PATH_MAX]) {
-    if (!spec) return NULL;
-    char candidate[PATH_MAX];
-    const char *s = spec;
-    if (!strncmp(s, "file://", 7)) s += 7;
-    if (s[0] == '/') snprintf(candidate, sizeof(candidate), "%s", s);
-    else if (base_path && (s[0] == '.' || !strchr(s, ':'))) {
-        char *dir = mod_path_dirname(base_path);
-        snprintf(candidate, sizeof(candidate), "%s/%s", dir, s);
-        free(dir);
-    } else snprintf(candidate, sizeof(candidate), "%s", s);
-    if (!realpath(candidate, out)) return NULL;
+static int mod_is_file(const char *path) {
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+static int mod_is_dir(const char *path) {
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+static void mod_split_suffix(const char *spec, char *pathbuf, size_t pn, char *suffix, size_t sn) {
+    const char *q = spec ? spec : "";
+    const char *s = strpbrk(q, "?#");
+    size_t pl = s ? (size_t)(s - q) : strlen(q);
+    if (pl >= pn) pl = pn - 1;
+    memcpy(pathbuf, q, pl); pathbuf[pl] = 0;
+    if (suffix && sn) { snprintf(suffix, sn, "%s", s ? s : ""); }
+}
+static void mod_url_decode_inplace(char *s) {
+    if (!s) return;
+    char *w = s;
+    for (char *r = s; *r; r++) {
+        if (*r == '%' && isxdigit((unsigned char)r[1]) && isxdigit((unsigned char)r[2])) {
+            int h = hexval(r[1]), l = hexval(r[2]);
+            *w++ = (char)((h << 4) | l); r += 2;
+        } else *w++ = *r;
+    }
+    *w = 0;
+}
+static char *mod_url_encode_path(const char *path) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t n = strlen(path ? path : "");
+    char *out = (char *)xmalloc(n * 3 + 2);
+    size_t oi = 0;
+    for (const unsigned char *p = (const unsigned char *)(path ? path : ""); *p; p++) {
+        unsigned char c = *p;
+        int keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '.' || c == '_' || c == '~' || c == '/' || c == ':' || c == '@'
+            || c == '!' || c == '$' || c == '&' || c == '\'' || c == '(' || c == ')' || c == '*'
+            || c == '+' || c == ',' || c == ';' || c == '=';
+        if (keep) out[oi++] = (char)c;
+        else { out[oi++] = '%'; out[oi++] = hex[c >> 4]; out[oi++] = hex[c & 15]; }
+    }
+    out[oi] = 0;
     return out;
+}
+static char *mod_resolve_candidate(VM *vm, const char *candidate, char out[PATH_MAX], int allow_ext, int depth);
+static int mod_pkg_load(VM *vm, const char *pkgdir, Obj **out_pkg) {
+    *out_pkg = NULL;
+    if (!vm || !pkgdir) return 0;
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/package.json", pkgdir);
+    if (!mod_is_file(path)) return 0;
+    char *src = read_file(path);
+    if (!src) return 0;
+    int ok = 0;
+    Value v = json_parse_cstr(vm, src, &ok);
+    free(src);
+    if (vm_stopped(vm) || !ok || v.t != V_OBJ || !v.u.o) return 0;
+    *out_pkg = v.u.o;
+    return 1;
+}
+static char *mod_export_target_pick(VM *vm, Value v, const char *star, int depth) {
+    if (depth > 12 || vm_stopped(vm)) return NULL;
+    if (v.t == V_STR) {
+        const char *ts = v.u.s ? v.u.s : "";
+        if (!star) return xstrdup(ts);
+        Buf b; buf_init(&b);
+        const char *p = ts;
+        for (;;) {
+            const char *st = strchr(p, '*');
+            if (!st) { buf_append(&b, p); break; }
+            buf_append_n(&b, p, (size_t)(st - p));
+            buf_append(&b, star);
+            p = st + 1;
+        }
+        return buf_take(&b);
+    }
+    if (v.t != V_OBJ || !v.u.o) return NULL;
+    Obj *o = v.u.o;
+    if (o->type == OBJ_ARRAY) {
+        for (int i = 0; i < o->len; i++) {
+            char key[32]; snprintf(key, sizeof(key), "%d", i);
+            Value iv = get_property(vm, v, key);
+            if (vm_stopped(vm)) return NULL;
+            char *t = mod_export_target_pick(vm, iv, star, depth + 1);
+            if (t) return t;
+        }
+        return NULL;
+    }
+    static const char *conds[] = { "import", "node", "default", "require", NULL };
+    for (int ci = 0; conds[ci]; ci++) {
+        Prop *pr = obj_find_prop(o, conds[ci]);
+        if (!pr || !pr->enumerable) continue;
+        Value cv = get_property(vm, v, conds[ci]);
+        if (vm_stopped(vm)) return NULL;
+        if (cv.t == V_STR || cv.t == V_OBJ) {
+            char *t = mod_export_target_pick(vm, cv, star, depth + 1);
+            if (t) return t;
+        }
+    }
+    return NULL;
+}
+/* returns: 0 = no exports field, 1 = matched (target out), -1 = exports present but path not exported */
+static int mod_exports_resolve(VM *vm, Obj *pkg, const char *subpath, char **out_target) {
+    *out_target = NULL;
+    if (!pkg) return 0;
+    Prop *ep = NULL;
+    for (Prop *pr = pkg->props; pr; pr = pr->next) if (pr->key && !strcmp(pr->key, "exports")) { ep = pr; break; }
+    if (!ep) return 0;
+    Value ex = get_property(vm, v_obj(pkg), "exports");
+    if (vm_stopped(vm)) return -1;
+    if (ex.t == V_UNDEF || ex.t == V_NULL) return 0;
+    if (ex.t == V_STR) {
+        if (!subpath || strcmp(subpath, ".") != 0) return -1;
+        char *t = mod_export_target_pick(vm, ex, NULL, 0);
+        if (t && t[0] == '.' && t[1] == '/') { *out_target = t; return 1; }
+        free(t);
+        return -1;
+    }
+    if (ex.t != V_OBJ || !ex.u.o) return -1;
+    Obj *eo = ex.u.o;
+    if (eo->type == OBJ_ARRAY) {
+        if (!subpath || strcmp(subpath, ".") != 0) return -1;
+        char *t = mod_export_target_pick(vm, ex, NULL, 0);
+        if (t && t[0] == '.' && t[1] == '/') { *out_target = t; return 1; }
+        free(t);
+        return -1;
+    }
+    int has_subpaths = 0;
+    for (Prop *pr = eo->props; pr; pr = pr->next)
+        if (pr->key && pr->key[0] == '.') { has_subpaths = 1; break; }
+    if (!has_subpaths) {
+        if (!subpath || strcmp(subpath, ".") != 0) return -1;
+        char *t = mod_export_target_pick(vm, ex, NULL, 0);
+        if (t && t[0] == '.' && t[1] == '/') { *out_target = t; return 1; }
+        free(t);
+        return -1;
+    }
+    /* exact subpath key */
+    Prop *hit = NULL;
+    for (Prop *pr = eo->props; pr; pr = pr->next)
+        if (pr->key && !strcmp(pr->key, subpath)) { hit = pr; break; }
+    if (hit) {
+        Value hv = get_property(vm, v_obj(eo), hit->key);
+        char *t = mod_export_target_pick(vm, hv, NULL, 0);
+        if (t && t[0] == '.' && t[1] == '/') { *out_target = t; return 1; }
+        free(t);
+        return -1;
+    }
+    /* wildcard patterns: choose longest prefix match */
+    const char *best_key = NULL; size_t best_pre = 0;
+    char *best_star = NULL;
+    for (Prop *pr = eo->props; pr; pr = pr->next) {
+        if (!pr->key || pr->key[0] != '.') continue;
+        const char *star = strchr(pr->key, '*');
+        if (!star || strchr(star + 1, '*')) continue;
+        size_t pre = (size_t)(star - pr->key), suf = strlen(star + 1);
+        if (strlen(subpath) < pre + suf) continue;
+        if (strncmp(subpath, pr->key, pre) != 0) continue;
+        if (strcmp(subpath + strlen(subpath) - suf, star + 1) != 0) continue;
+        if (!best_key || pre > best_pre) {
+            free(best_star); best_star = NULL;
+            size_t sl = strlen(subpath) - pre - suf;
+            best_star = (char *)xmalloc(sl + 1);
+            memcpy(best_star, subpath + pre, sl); best_star[sl] = 0;
+            best_key = pr->key; best_pre = pre;
+        }
+    }
+    if (best_key) {
+        Value hv = get_property(vm, v_obj(eo), best_key);
+        char *t = mod_export_target_pick(vm, hv, best_star, 0);
+        free(best_star);
+        if (t && t[0] == '.' && t[1] == '/') { *out_target = t; return 1; }
+        free(t);
+        return -1;
+    }
+    return -1;
+}
+static char *mod_resolve_candidate(VM *vm, const char *candidate, char out[PATH_MAX], int allow_ext, int depth) {
+    if (!candidate || !*candidate || depth > 12) return NULL;
+    if (mod_is_file(candidate)) return realpath(candidate, out) ? out : NULL;
+    if (allow_ext) {
+        static const char *exts[] = { ".mjs", ".js", ".json", ".cjs", NULL };
+        char tryp[PATH_MAX];
+        for (int i = 0; exts[i]; i++) {
+            snprintf(tryp, sizeof(tryp), "%s%s", candidate, exts[i]);
+            if (mod_is_file(tryp)) return realpath(tryp, out) ? out : NULL;
+        }
+    }
+    if (mod_is_dir(candidate)) {
+        Obj *pkg = NULL;
+        if (mod_pkg_load(vm, candidate, &pkg) && pkg) {
+            Value mv = get_property(vm, v_obj(pkg), "main");
+            if (vm_stopped(vm)) return NULL;
+            if (mv.t == V_STR && mv.u.s && *mv.u.s) {
+                char mp[PATH_MAX];
+                snprintf(mp, sizeof(mp), "%s/%s", candidate, mv.u.s);
+                if (mod_resolve_candidate(vm, mp, out, 1, depth + 1)) return out;
+            }
+        }
+        static const char *idxs[] = { "index.mjs", "index.js", "index.json", "index.cjs", NULL };
+        char ip[PATH_MAX];
+        for (int i = 0; idxs[i]; i++) {
+            snprintf(ip, sizeof(ip), "%s/%s", candidate, idxs[i]);
+            if (mod_is_file(ip)) return realpath(ip, out) ? out : NULL;
+        }
+    }
+    return NULL;
+}
+static char *mod_resolve_bare(VM *vm, const char *spec, const char *base_path, char out[PATH_MAX], char *err, size_t errn) {
+    const char *slash = strchr(spec, '/');
+    if (spec[0] == '@' && slash) slash = strchr(slash + 1, '/');
+    size_t pn = slash ? (size_t)(slash - spec) : strlen(spec);
+    if (pn == 0) return NULL;
+    char pkgname[512]; if (pn >= sizeof(pkgname)) pn = sizeof(pkgname) - 1;
+    memcpy(pkgname, spec, pn); pkgname[pn] = 0;
+    char subpath[1024];
+    if (slash && slash[1]) snprintf(subpath, sizeof(subpath), "./%s", slash + 1);
+    else snprintf(subpath, sizeof(subpath), ".");
+    char *dir = mod_path_dirname(base_path ? base_path : ".");
+    for (int hops = 0; hops < 64 && dir; hops++) {
+        char pkgdir[PATH_MAX], nm[PATH_MAX];
+        snprintf(nm, sizeof(nm), "%s/node_modules", dir[0] == '/' ? dir : ".");
+        snprintf(pkgdir, sizeof(pkgdir), "%s/%s", nm, pkgname);
+        if (mod_is_dir(pkgdir)) {
+            Obj *pkg = NULL;
+            int has_pkg = mod_pkg_load(vm, pkgdir, &pkg);
+            if (vm_stopped(vm)) { free(dir); return NULL; }
+            char *target = NULL;
+            int er = has_pkg ? mod_exports_resolve(vm, pkg, subpath, &target) : 0;
+            if (vm_stopped(vm)) { free(dir); free(target); return NULL; }
+            if (er < 0) {
+                if (err && errn) snprintf(err, errn, "Package subpath '%s' is not defined by \"exports\" in %s/package.json", subpath, pkgdir);
+                free(dir); return NULL;
+            }
+            if (er > 0 && target) {
+                char cand[PATH_MAX];
+                snprintf(cand, sizeof(cand), "%s/%s", pkgdir, target + 2);
+                free(target);
+                if (mod_resolve_candidate(vm, cand, out, 1, 0)) { free(dir); return out; }
+                if (err && errn) snprintf(err, errn, "Cannot find module '%s'", spec);
+                free(dir); return NULL;
+            }
+            if (strcmp(subpath, ".") != 0) {
+                char cand[PATH_MAX];
+                snprintf(cand, sizeof(cand), "%s/%s", pkgdir, subpath + 2);
+                if (mod_resolve_candidate(vm, cand, out, 1, 0)) { free(dir); return out; }
+                if (err && errn) snprintf(err, errn, "Cannot find module '%s'", spec);
+                free(dir); return NULL;
+            }
+            if (has_pkg && pkg) {
+                Value mv = get_property(vm, v_obj(pkg), "main");
+                if (vm_stopped(vm)) { free(dir); return NULL; }
+                if (mv.t == V_STR && mv.u.s && *mv.u.s) {
+                    char cand[PATH_MAX];
+                    snprintf(cand, sizeof(cand), "%s/%s", pkgdir, mv.u.s);
+                    if (mod_resolve_candidate(vm, cand, out, 1, 0)) { free(dir); return out; }
+                }
+            }
+            if (mod_resolve_candidate(vm, pkgdir, out, 0, 0)) { free(dir); return out; }
+            if (err && errn) snprintf(err, errn, "Cannot find module '%s'", spec);
+            free(dir); return NULL;
+        }
+        if (!strcmp(dir, "/") || !strcmp(dir, ".")) break;
+        char *parent = mod_path_dirname(dir);
+        if (!parent || !strcmp(parent, dir)) { free(parent); break; }
+        free(dir); dir = parent;
+    }
+    free(dir);
+    if (err && errn) snprintf(err, errn, "Cannot find package '%s'", spec);
+    return NULL;
+}
+static char *mod_resolve_spec(VM *vm, const char *spec, const char *base_path, char out[PATH_MAX], char suffix[1024], char *err, size_t errn) {
+    if (suffix) suffix[0] = 0;
+    if (err && errn) err[0] = 0;
+    if (!spec || !*spec) return NULL;
+    char pathpart[PATH_MAX];
+    char local_suffix[1024];
+    mod_split_suffix(spec, pathpart, sizeof(pathpart), local_suffix, sizeof(local_suffix));
+    if (suffix) snprintf(suffix, 1024, "%s", local_suffix);
+    char decoded[PATH_MAX];
+    snprintf(decoded, sizeof(decoded), "%s", pathpart);
+    int is_file_url = 0;
+    if (!strncmp(decoded, "file://", 7)) { memmove(decoded, decoded + 7, strlen(decoded + 7) + 1); mod_url_decode_inplace(decoded); is_file_url = 1; }
+    if (is_file_url || decoded[0] == '/') {
+        return mod_resolve_candidate(vm, decoded, out, 1, 0);
+    }
+    if (decoded[0] == '.' && (decoded[1] == 0 || decoded[1] == '/' || (decoded[1] == '.' && (decoded[2] == 0 || decoded[2] == '/')))) {
+        char *dir = mod_path_dirname(base_path ? base_path : ".");
+        char cand[PATH_MAX];
+        snprintf(cand, sizeof(cand), "%s/%s", dir, decoded);
+        free(dir);
+        return mod_resolve_candidate(vm, cand, out, 1, 0);
+    }
+    if (!strchr(decoded, ':')) return mod_resolve_bare(vm, decoded, base_path, out, err, errn);
+    return NULL;
 }
 
 static Value mod_ns_from_record(VM *vm, Obj *rec) {
@@ -100,10 +382,27 @@ static Value mod_ns_from_record(VM *vm, Obj *rec) {
 /* Forward declarations for recursive evaluation and attribute-aware loading. */
 static Value module_load_spec(VM *vm, const char *spec, const char *base_path);
 static Value module_load_spec_ex(VM *vm, const char *spec, const char *base_path, const char *attr_type);
-static const char *mod_decl_attr_type(Node *decl) {
-    if (!decl || !decl->b) return NULL;
-    if (decl->b->kind == N_STR && decl->b->str && decl->b->str[0]) return decl->b->str;
-    return NULL;
+static Value module_load_spec_full(VM *vm, const char *spec, const char *base_path, const char *attr_type,
+                                   const char *bad_key, const char *bad_val);
+static void mod_decl_attrs(Node *decl, char **atype, char **bad_key, char **bad_val) {
+    *atype = NULL; *bad_key = NULL; *bad_val = NULL;
+    if (!decl) return;
+    if (decl->raw.len > 0) {
+        for (int i = 0; i < decl->raw.len; i++) {
+            Node *a = decl->raw.items[i];
+            if (!a || !a->label) continue;
+            if (!strcmp(a->label, "type")) {
+                free(*atype);
+                *atype = xstrdup(a->str ? a->str : "");
+            } else if (!*bad_key && !*bad_val) {
+                *bad_key = xstrdup(a->label);
+                *bad_val = xstrdup(a->str ? a->str : "");
+            }
+        }
+        return;
+    }
+    const char *t = (decl->b && decl->b->kind == N_STR && decl->b->str && decl->b->str[0]) ? decl->b->str : NULL;
+    if (t) *atype = xstrdup(t);
 }
 static char *mod_normalize_abs(const char *path) {
     size_t n = strlen(path ? path : "");
@@ -130,41 +429,75 @@ static char *mod_normalize_abs(const char *path) {
     out[oi] = 0;
     return out;
 }
+static void mod_throw_mod_err(VM *vm, const char *code, const char *msg);
 static Value module_meta_resolve(VM *vm, Obj *rec, Value spec) {
     char *sp = value_to_cstring(vm, spec);
     if (!sp) sp = xstrdup("");
     Value out = v_undef();
+    char base[PATH_MAX];
+    int have_base = 0;
+    if (rec) {
+        Value pv = get_property(vm, v_obj(rec), "__path");
+        if (pv.t == V_STR && pv.u.s) { snprintf(base, sizeof(base), "%s", pv.u.s); have_base = 1; }
+    }
+    if (!have_base && vm->entry_dir) {
+        size_t bl = strlen(vm->entry_dir) + 3;
+        if (bl < sizeof(base)) { snprintf(base, sizeof(base), "%s/_", vm->entry_dir); have_base = 1; }
+    }
     if (!strncmp(sp, "file://", 7)) {
-        char *np = mod_normalize_abs(sp + 7);
-        size_t bl = strlen(np) + 8;
+        char pathpart[PATH_MAX], suffix[1024];
+        mod_split_suffix(sp + 7, pathpart, sizeof(pathpart), suffix, sizeof(suffix));
+        mod_url_decode_inplace(pathpart);
+        char *np = mod_normalize_abs(pathpart);
+        char *enc = mod_url_encode_path(np);
+        size_t bl = strlen(enc) + strlen(suffix) + 8;
         char *u = (char *)xmalloc(bl);
-        snprintf(u, bl, "file://%s", np);
+        snprintf(u, bl, "file://%s%s", enc, suffix);
         out = v_str(u);
-        free(u); free(np);
-    } else if (!strchr(sp, ':') || sp[0] == '.' || sp[0] == '/') {
-        char *base = NULL;
-        if (rec) {
-            Value pv = get_property(vm, v_obj(rec), "__path");
-            if (pv.t == V_STR && pv.u.s) base = xstrdup(pv.u.s);
-        }
-        if (!base && vm->entry_dir) base = xstrdup(vm->entry_dir);
+        free(u); free(enc); free(np);
+    } else if (!strncmp(sp, "file:", 5)) {
+        /* non-file scheme fallback */
+        out = v_str(sp);
+    } else if (sp[0] == '.' || sp[0] == '/') {
+        char pathpart[PATH_MAX], suffix[1024];
+        mod_split_suffix(sp, pathpart, sizeof(pathpart), suffix, sizeof(suffix));
+        int is_abs = pathpart[0] == '/';
         char *joined = NULL;
-        if (sp[0] == '/') joined = xstrdup(sp);
+        if (is_abs) joined = xstrdup(pathpart);
         else {
-            char *dir = mod_path_dirname(base ? base : ".");
-            size_t jl = strlen(dir) + strlen(sp) + 2;
+            char *dir = mod_path_dirname(have_base ? base : ".");
+            size_t jl = strlen(dir) + strlen(pathpart) + 2;
             joined = (char *)xmalloc(jl);
-            snprintf(joined, jl, "%s/%s", dir, sp);
+            snprintf(joined, jl, "%s/%s", dir, pathpart);
             free(dir);
         }
         char *np = mod_normalize_abs(joined);
-        size_t bl = strlen(np) + 8;
+        char *enc = mod_url_encode_path(np);
+        size_t bl = strlen(enc) + strlen(suffix) + 8;
         char *u = (char *)xmalloc(bl);
-        snprintf(u, bl, "file://%s", np);
+        snprintf(u, bl, "file://%s%s", enc, suffix);
         out = v_str(u);
-        free(u); free(np); free(joined); free(base);
-    } else {
+        free(u); free(enc); free(np); free(joined);
+    } else if (strchr(sp, ':')) {
         out = v_str(sp);
+    } else {
+        /* bare package specifier: resolve package if visible */
+        char resolved[PATH_MAX], suffix[1024], rerr[512];
+        char *rp = mod_resolve_spec(vm, sp, have_base ? base : NULL, resolved, suffix, rerr, sizeof(rerr));
+        if (rp) {
+            char *enc = mod_url_encode_path(rp);
+            size_t bl = strlen(enc) + strlen(suffix) + 8;
+            char *u = (char *)xmalloc(bl);
+            snprintf(u, bl, "file://%s%s", enc, suffix);
+            out = v_str(u);
+            free(u); free(enc);
+        } else {
+            char msg[700];
+            if (rerr[0]) snprintf(msg, sizeof(msg), "%s", rerr);
+            else snprintf(msg, sizeof(msg), "Cannot find package '%s' imported from %s", sp, have_base ? base : ".");
+            mod_throw_mod_err(vm, strstr(rerr, "\"exports\"") ? "ERR_PACKAGE_PATH_NOT_EXPORTED" : "ERR_MODULE_NOT_FOUND", msg);
+            out = v_undef();
+        }
     }
     free(sp);
     return out;
@@ -433,7 +766,18 @@ static Value module_load_json(VM *vm, Obj *rec, const char *resolved, const char
     return v_obj(ns);
 }
 static Value module_load_spec_ex(VM *vm, const char *spec, const char *base_path, const char *attr_type) {
+    return module_load_spec_full(vm, spec, base_path, attr_type, NULL, NULL);
+}
+static void mod_throw_mod_err(VM *vm, const char *code, const char *msg) {
+    vm_throw_named(vm, "Error", msg);
+    if (vm->thrown.t == V_OBJ && vm->thrown.u.o && code)
+        obj_set(vm->thrown.u.o, "code", v_str(code));
+}
+static Value module_load_spec_full(VM *vm, const char *spec, const char *base_path, const char *attr_type,
+                                   const char *bad_key, const char *bad_val) {
     char resolved[PATH_MAX];
+    char suffix[1024];
+    char rerr[512];
     char *fallback_base = NULL;
     if (!base_path && vm && vm->entry_dir) {
         size_t bl = strlen(vm->entry_dir) + 3;
@@ -441,12 +785,21 @@ static Value module_load_spec_ex(VM *vm, const char *spec, const char *base_path
         snprintf(fallback_base, bl, "%s/_", vm->entry_dir);
         base_path = fallback_base;
     }
-    int resolved_ok = mod_resolve_path(spec, base_path, resolved) != NULL;
+    int resolved_ok = mod_resolve_spec(vm, spec, base_path, resolved, suffix, rerr, sizeof(rerr)) != NULL;
     free(fallback_base);
+    if (vm_stopped(vm)) return v_undef();
     if (!resolved_ok) {
-        char msg[512];
-        snprintf(msg, sizeof(msg), "Cannot find module '%s'", spec ? spec : "");
-        vm_throw_named(vm, "Error", msg);
+        char msg[800];
+        if (rerr[0]) snprintf(msg, sizeof(msg), "%s", rerr);
+        else snprintf(msg, sizeof(msg), "Cannot find module '%s'", spec ? spec : "");
+        mod_throw_mod_err(vm, strstr(rerr, "\"exports\"") ? "ERR_PACKAGE_PATH_NOT_EXPORTED" : "ERR_MODULE_NOT_FOUND", msg);
+        return v_undef();
+    }
+    if (bad_key) {
+        char msg[700];
+        snprintf(msg, sizeof(msg), "Import attribute \"%s\" with value \"%s\" is not supported in file://%s",
+                 bad_key, bad_val ? bad_val : "", resolved);
+        vm_throw_type(vm, msg);
         return v_undef();
     }
     size_t rl = strlen(resolved);
@@ -462,9 +815,17 @@ static Value module_load_spec_ex(VM *vm, const char *spec, const char *base_path
         vm_throw_type(vm, msg);
         return v_undef();
     }
-    char cache_key[PATH_MAX + 16];
-    if (json_mode) snprintf(cache_key, sizeof(cache_key), "%s\001json", resolved);
-    else snprintf(cache_key, sizeof(cache_key), "%s", resolved);
+    if (json_mode && !is_json_path) {
+        char msg[700];
+        snprintf(msg, sizeof(msg), "Module \"file://%s\" is not of type \"json\" and cannot be imported with this type", resolved);
+        vm_throw_type(vm, msg);
+        if (vm->thrown.t == V_OBJ && vm->thrown.u.o)
+            obj_set(vm->thrown.u.o, "code", v_str("ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE"));
+        return v_undef();
+    }
+    char cache_key[PATH_MAX + 2200];
+    if (json_mode) snprintf(cache_key, sizeof(cache_key), "%s\001json%s", resolved, suffix);
+    else snprintf(cache_key, sizeof(cache_key), "%s\001js%s", resolved, suffix);
     if (!vm->module_cache) {
         vm->module_cache = obj_new(OBJ_OBJECT);
         vm->module_cache->proto = NULL;
@@ -492,6 +853,7 @@ static Value module_load_spec_ex(VM *vm, const char *spec, const char *base_path
     }
     Obj *rec = obj_new(OBJ_OBJECT);
     obj_set(rec, "__path", v_str(resolved));
+    if (suffix[0]) obj_set(rec, "__suffix", v_str(suffix));
     if (json_mode) obj_set(rec, "__type", v_str("json"));
     mod_state_set(rec, 1, NULL);
     if (json_mode) {
@@ -634,14 +996,20 @@ static Value module_load_spec_ex(VM *vm, const char *spec, const char *base_path
         Node *st = prog->list.items[i];
         if (!st) continue;
         if (st->kind == N_IMPORT_DECL) {
-            Value tns = module_load_spec_ex(vm, st->str, resolved, mod_decl_attr_type(st));
+            char *atype = NULL, *badk = NULL, *badv = NULL;
+            mod_decl_attrs(st, &atype, &badk, &badv);
+            Value tns = module_load_spec_full(vm, st->str, resolved, atype, badk, badv);
+            free(atype); free(badk); free(badv);
             if (vm_stopped(vm)) break;
             for (int j = 0; j < st->list.len && !vm_stopped(vm); j++)
                 mod_bind_import(vm, env, tns, st->list.items[j], st->str);
             continue;
         }
         if (st->kind == N_EXPORT_DECL && (st->flags & 1) && st->str) {
-            Value tns = module_load_spec_ex(vm, st->str, resolved, mod_decl_attr_type(st));
+            char *atype = NULL, *badk = NULL, *badv = NULL;
+            mod_decl_attrs(st, &atype, &badk, &badv);
+            Value tns = module_load_spec_full(vm, st->str, resolved, atype, badk, badv);
+            free(atype); free(badk); free(badv);
             if (vm_stopped(vm)) break;
             if (st->flags & 4) {
                 if (st->flags & 8) {
@@ -700,9 +1068,13 @@ static Value module_import_meta(VM *vm, Env *env) {
     meta->proto_is_null_explicit = 1;
     Value pv = get_property(vm, v_obj(rec), "__path");
     char *path = value_to_cstring(vm, pv);
-    size_t n = strlen(path ? path : "") + 16;
+    Value sv = get_property(vm, v_obj(rec), "__suffix");
+    char *suf = value_to_cstring(vm, sv);
+    char *encpath = mod_url_encode_path(path ? path : "");
+    size_t n = strlen(encpath) + strlen(suf ? suf : "") + 16;
     char *url = xmalloc(n);
-    snprintf(url, n, "file://%s", path ? path : "");
+    snprintf(url, n, "file://%s%s", encpath, suf ? suf : "");
+    free(encpath); free(suf);
     obj_set(meta, "url", v_str(url));
     char *dirp = mod_path_dirname(path ? path : "");
     obj_set(meta, "dirname", v_str(dirp));
@@ -716,36 +1088,101 @@ static Value module_import_meta(VM *vm, Env *env) {
     return v_obj(meta);
 }
 
+static Value mod_reject_thrown(VM *vm) {
+    Value err = vm->thrown;
+    vm->thrown = v_undef();
+    vm->throwing = 0;
+    Obj *p = promise_new(vm);
+    promise_settle(vm, p, 2, err);
+    return v_obj(p);
+}
+static Value mod_reject_type(VM *vm, const char *msg) {
+    vm_throw_type(vm, msg);
+    return mod_reject_thrown(vm);
+}
 static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value options) {
     char *sp = value_to_cstring(vm, spec);
-    if (vm_stopped(vm)) { free(sp); return v_undef(); }
-    char *atype = NULL;
-    if (options.t == V_OBJ && options.u.o) {
+    if (vm_stopped(vm)) { free(sp); if (vm->throwing) return mod_reject_thrown(vm); return v_undef(); }
+    char *atype = NULL, *badk = NULL, *badv = NULL;
+    if (options.t != V_UNDEF) {
+        if (options.t != V_OBJ || !options.u.o) {
+            free(sp);
+            return mod_reject_type(vm, "The second argument to import() must be an object");
+        }
         Value wv = get_property(vm, options, "with");
-        if (vm_stopped(vm)) { free(sp); return v_undef(); }
-        if (wv.t == V_OBJ && wv.u.o) {
-            Value tv = get_property(vm, wv, "type");
-            if (vm_stopped(vm)) { free(sp); return v_undef(); }
-            if (tv.t == V_STR && tv.u.s) atype = xstrdup(tv.u.s);
+        if (vm_stopped(vm)) { free(sp); if (vm->throwing) return mod_reject_thrown(vm); return v_undef(); }
+        if (wv.t != V_UNDEF) {
+            if (wv.t != V_OBJ || !wv.u.o) {
+                free(sp);
+                return mod_reject_type(vm, "Import assertions are only supported when the 'with' value is an object");
+            }
+            Obj *keys = obj_new(OBJ_ARRAY);
+            if (!copy_own_keys_collect(vm, wv.u.o, keys)) {
+                free(sp);
+                if (vm->throwing) return mod_reject_thrown(vm);
+                return v_undef();
+            }
+            for (int i = 0; i < keys->len && !vm_stopped(vm); i++) {
+                Value keyv = keys->items[i];
+                if (keyv.t == V_OBJ && keyv.u.o && keyv.u.o->type == OBJ_SYMBOL) continue;
+                char *key = value_to_cstring(vm, keyv);
+                if (!key) { free(sp); if (vm->throwing) return mod_reject_thrown(vm); return v_undef(); }
+                if (is_symbol_key(key)) { free(key); continue; }
+                int exists = 0, enumerable = 0;
+                if (!copy_own_descriptor(vm, wv, keyv, key, &exists, &enumerable)) {
+                    free(key); free(sp);
+                    if (vm->throwing) return mod_reject_thrown(vm);
+                    return v_undef();
+                }
+                if (!exists || !enumerable) { free(key); continue; }
+                Value val = get_property(vm, wv, key);
+                if (vm_stopped(vm)) {
+                    free(key); free(sp);
+                    if (vm->throwing) return mod_reject_thrown(vm);
+                    return v_undef();
+                }
+                if (val.t != V_STR) {
+                    free(key); free(sp);
+                    if (vm->throwing) return mod_reject_thrown(vm);
+                    return mod_reject_type(vm, "Import assertion value must be a string");
+                }
+                if (!strcmp(key, "type")) {
+                    free(atype);
+                    atype = xstrdup(val.u.s ? val.u.s : "");
+                } else if (!badk) {
+                    badk = xstrdup(key);
+                    badv = xstrdup(val.u.s ? val.u.s : "");
+                }
+                free(key);
+            }
+            if (vm_stopped(vm)) {
+                free(atype); free(badk); free(badv); free(sp);
+                if (vm->throwing) return mod_reject_thrown(vm);
+                return v_undef();
+            }
         }
     }
     char *base = NULL;
     Obj *rec = module_record_from_env(vm, env);
-    if (vm_stopped(vm)) rec = NULL;
+    if (vm_stopped(vm)) {
+        if (vm->throwing) {
+            free(atype); free(badk); free(badv); free(sp);
+            return mod_reject_thrown(vm);
+        }
+        rec = NULL;
+    }
     if (rec) {
         Value pv = get_property(vm, v_obj(rec), "__path");
-        if (!vm_stopped(vm) && pv.t == V_STR && pv.u.s) base = xstrdup(pv.u.s);
+        if (vm_stopped(vm)) {
+            free(atype); free(badk); free(badv); free(sp);
+            if (vm->throwing) return mod_reject_thrown(vm);
+            return v_undef();
+        }
+        if (pv.t == V_STR && pv.u.s) base = xstrdup(pv.u.s);
     }
-    Value ns = module_load_spec_ex(vm, sp ? sp : "", base, atype);
-    free(atype); free(base); free(sp);
-    if (vm->throwing) {
-        Value err = vm->thrown;
-        vm->thrown = v_undef();
-        vm->throwing = 0;
-        Obj *p = promise_new(vm);
-        promise_settle(vm, p, 2, err);
-        return v_obj(p);
-    }
+    Value ns = module_load_spec_full(vm, sp ? sp : "", base, atype, badk, badv);
+    free(atype); free(badk); free(badv); free(base); free(sp);
+    if (vm->throwing) return mod_reject_thrown(vm);
     if (vm->failed) return v_undef();
     Obj *p = promise_new(vm);
     promise_settle(vm, p, 1, ns);
