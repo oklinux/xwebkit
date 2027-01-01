@@ -4086,6 +4086,8 @@ static Value cs_stream_new(VM *vm, int argc, Value *argv, int is_cs) {
         obj_set(o, "__cs_crc", v_num(4294967295.0));
         obj_set(o, "__cs_adler", v_num(1));
         obj_set(o, "__cs_total", v_num(0));
+        obj_set(o, "__cs_bitbuf", v_num(0));
+        obj_set(o, "__cs_bitcnt", v_num(0));
         def_native(tr, "transform", B_CS_TRANSFORM);
         def_native(tr, "flush", B_CS_FLUSH);
         obj_set(tr, "__cs_owner", v_obj(o));
@@ -4131,7 +4133,12 @@ static Value cs_transform_impl(VM *vm, Value thisv, int argc, Value *argv) {
         obj_set(owner.u.o, "__cs_crc", v_num((double)crc));
         obj_set(owner.u.o, "__cs_adler", v_num((double)adler));
         obj_set(owner.u.o, "__cs_total", v_num((double)total));
-        cs_emit_stored(&out, in, n, 0);
+        unsigned bb = (unsigned)value_to_number(get_property(vm, owner, "__cs_bitbuf"));
+        int bc = (int)value_to_number(get_property(vm, owner, "__cs_bitcnt"));
+        unsigned nb = 0; int nc = 0;
+        if (!cs_emit_compressed(&out, in, n, bb, bc, &nb, &nc)) { free(in); free(out.data); vm_throw_named(vm, "RangeError", "Out of memory"); return v_undef(); }
+        obj_set(owner.u.o, "__cs_bitbuf", v_num((double)nb));
+        obj_set(owner.u.o, "__cs_bitcnt", v_num((double)nc));
     }
     free(in);
     Value ctl = argc > 1 ? argv[1] : v_undef();
@@ -4152,7 +4159,12 @@ static Value cs_flush_impl(VM *vm, Value thisv, int argc, Value *argv) {
         cs_emit_comp_header(&out, fmt);
         obj_set(owner.u.o, "__cs_started", v_bool(1));
     }
-    cs_emit_stored(&out, NULL, 0, 1);
+    unsigned bb = (unsigned)value_to_number(get_property(vm, owner, "__cs_bitbuf"));
+    int bc = (int)value_to_number(get_property(vm, owner, "__cs_bitcnt"));
+    unsigned nb = 0; int nc = 0;
+    cs_emit_stored_bits(&out, NULL, 0, 1, bb, bc, &nb, &nc);
+    obj_set(owner.u.o, "__cs_bitbuf", v_num((double)nb));
+    obj_set(owner.u.o, "__cs_bitcnt", v_num((double)nc));
     uint32_t crc = (uint32_t)value_to_number(get_property(vm, owner, "__cs_crc"));
     uint32_t adler = (uint32_t)value_to_number(get_property(vm, owner, "__cs_adler"));
     uint32_t total = (uint32_t)value_to_number(get_property(vm, owner, "__cs_total"));

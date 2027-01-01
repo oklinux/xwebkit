@@ -3154,12 +3154,137 @@ static void cs_emit_comp_trailer(Buf *b, const char *fmt, uint32_t crc, uint32_t
         cs_put_be32(b, adler);
     }
 }
-static void cs_emit_stored(Buf *b, const unsigned char *d, size_t n, int final_block) {
-    if (n == 0) {
-        if (final_block) {
-            static const unsigned char z[5] = { 0x01, 0x00, 0x00, 0xff, 0xff };
-            buf_append_n(b, (const char *)z, 5);
+static const int cs_len_base[29] = { 3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258 };
+static const int cs_len_extra[29] = { 0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0 };
+static const int cs_dist_base[30] = { 1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577 };
+static const int cs_dist_extra[30] = { 0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13 };
+/* Fixed-Huffman DEFLATE encoder with LZ77 hash chains (RFC 1951). */
+typedef struct { Buf *b; unsigned bitbuf; int bitcnt; } CsBitW;
+static void cs_bw_bits(CsBitW *w, unsigned v, int n) {
+    if (n <= 0) return;
+    w->bitbuf |= (v & ((1u << n) - 1u)) << w->bitcnt;
+    w->bitcnt += n;
+    while (w->bitcnt >= 8) {
+        buf_putc(w->b, (char)(w->bitbuf & 0xffu));
+        w->bitbuf >>= 8;
+        w->bitcnt -= 8;
+    }
+}
+static void cs_bw_align(CsBitW *w) {
+    if (w->bitcnt > 0) {
+        buf_putc(w->b, (char)(w->bitbuf & 0xffu));
+        w->bitbuf = 0;
+        w->bitcnt = 0;
+    }
+}
+static unsigned cs_rev_bits(unsigned code, int n) {
+    unsigned r = 0;
+    for (int i = 0; i < n; i++) { r = (r << 1) | (code & 1u); code >>= 1; }
+    return r;
+}
+static void cs_fw_litlen(CsBitW *w, int sym) {
+    unsigned code;
+    int len;
+    if (sym <= 143) { code = 0x30u + (unsigned)sym; len = 8; }
+    else if (sym <= 255) { code = 0x190u + (unsigned)(sym - 144); len = 9; }
+    else if (sym <= 279) { code = (unsigned)(sym - 256); len = 7; }
+    else { code = 0xC0u + (unsigned)(sym - 280); len = 8; }
+    cs_bw_bits(w, cs_rev_bits(code, len), len);
+}
+static void cs_fw_dist(CsBitW *w, int dsym) {
+    cs_bw_bits(w, cs_rev_bits((unsigned)dsym, 5), 5);
+}
+static unsigned cs_hash3(const unsigned char *p, size_t pos, size_t n) {
+    (void)n;
+    unsigned a = p[pos], b = p[pos + 1], c = p[pos + 2];
+    return ((a << 10) ^ (b << 5) ^ c) & 32767u;
+}
+static void cs_lz_insert(const unsigned char *in, size_t n, size_t pos, int *head, int *prev) {
+    if (pos + 2 >= n) return;
+    unsigned h = cs_hash3(in, pos, n);
+    prev[pos] = head[h];
+    head[h] = (int)pos;
+}
+static int cs_deflate_fixed_block(Buf *out, const unsigned char *in, size_t n,
+                                  unsigned init_bitbuf, int init_bitcnt,
+                                  unsigned *end_bitbuf, int *end_bitcnt) {
+    CsBitW w;
+    w.b = out; w.bitbuf = init_bitbuf; w.bitcnt = init_bitcnt;
+    cs_bw_bits(&w, 0, 1); /* BFINAL=0 */
+    cs_bw_bits(&w, 1, 2); /* BTYPE=01 fixed Huffman */
+    int *head = (int *)malloc(32768u * sizeof(int));
+    int *prev = (int *)malloc((n ? n : 1) * sizeof(int));
+    if (!head || !prev) { free(head); free(prev); return 0; }
+    for (int i = 0; i < 32768; i++) head[i] = -1;
+    size_t i = 0;
+    while (i < n) {
+        size_t best_len = 0, best_dist = 0;
+        if (i + 2 < n) {
+            unsigned h = cs_hash3(in, i, n);
+            int cur = head[h];
+            int chain = 96;
+            size_t maxlen = n - i;
+            if (maxlen > 258) maxlen = 258;
+            while (cur >= 0 && chain-- > 0) {
+                size_t c = (size_t)cur;
+                if (c >= i) { cur = prev[c]; continue; }
+                size_t dist = i - c;
+                if (dist > 32768) break;
+                if (best_len < maxlen && in[c + best_len] == in[i + best_len]) {
+                    size_t l = 0;
+                    while (l < maxlen && in[c + l] == in[i + l]) l++;
+                    if (l > best_len) {
+                        best_len = l;
+                        best_dist = dist;
+                        if (best_len >= 128 || best_len == maxlen) break;
+                    }
+                }
+                cur = prev[c];
+            }
         }
+        if (best_len >= 3) {
+            int li = 28;
+            for (int k = 0; k < 28; k++) {
+                int span = 1 << cs_len_extra[k];
+                if (best_len < (size_t)cs_len_base[k] + (size_t)span) { li = k; break; }
+            }
+            cs_fw_litlen(&w, 257 + li);
+            if (cs_len_extra[li]) cs_bw_bits(&w, (unsigned)(best_len - (size_t)cs_len_base[li]), cs_len_extra[li]);
+            int di = 29;
+            for (int k = 0; k < 29; k++) {
+                int span = 1 << cs_dist_extra[k];
+                if (best_dist < (size_t)cs_dist_base[k] + (size_t)span) { di = k; break; }
+            }
+            cs_fw_dist(&w, di);
+            if (cs_dist_extra[di]) cs_bw_bits(&w, (unsigned)(best_dist - (size_t)cs_dist_base[di]), cs_dist_extra[di]);
+            for (size_t k = 0; k < best_len; k++) cs_lz_insert(in, n, i + k, head, prev);
+            i += best_len;
+        } else {
+            cs_fw_litlen(&w, (int)in[i]);
+            cs_lz_insert(in, n, i, head, prev);
+            i++;
+        }
+    }
+    cs_fw_litlen(&w, 256);
+    *end_bitbuf = w.bitbuf;
+    *end_bitcnt = w.bitcnt;
+    free(head);
+    free(prev);
+    return 1;
+}
+static void cs_emit_stored_bits(Buf *b, const unsigned char *d, size_t n, int final_block,
+                                unsigned init_bitbuf, int init_bitcnt,
+                                unsigned *end_bitbuf, int *end_bitcnt) {
+    CsBitW w;
+    w.b = b; w.bitbuf = init_bitbuf; w.bitcnt = init_bitcnt;
+    if (n == 0) {
+        if (!final_block) { *end_bitbuf = w.bitbuf; *end_bitcnt = w.bitcnt; return; }
+        cs_bw_bits(&w, 1, 1);
+        cs_bw_bits(&w, 0, 2);
+        cs_bw_align(&w);
+        static const unsigned char z[4] = { 0x00, 0x00, 0xff, 0xff };
+        buf_append_n(b, (const char *)z, 4);
+        *end_bitbuf = w.bitbuf; *end_bitcnt = w.bitcnt;
         return;
     }
     size_t off = 0;
@@ -3167,7 +3292,9 @@ static void cs_emit_stored(Buf *b, const unsigned char *d, size_t n, int final_b
         size_t chunk = n - off;
         if (chunk > 65535) chunk = 65535;
         int last = final_block && (off + chunk == n);
-        buf_putc(b, last ? 0x01 : 0x00);
+        cs_bw_bits(&w, last ? 1u : 0u, 1);
+        cs_bw_bits(&w, 0u, 2);
+        cs_bw_align(&w);
         unsigned char h[4];
         h[0] = (unsigned char)(chunk & 0xff);
         h[1] = (unsigned char)((chunk >> 8) & 0xff);
@@ -3178,6 +3305,26 @@ static void cs_emit_stored(Buf *b, const unsigned char *d, size_t n, int final_b
         buf_append_n(b, (const char *)(d + off), chunk);
         off += chunk;
     }
+    *end_bitbuf = w.bitbuf;
+    *end_bitcnt = w.bitcnt;
+}
+static int cs_emit_compressed(Buf *b, const unsigned char *d, size_t n,
+                              unsigned init_bitbuf, int init_bitcnt,
+                              unsigned *end_bitbuf, int *end_bitcnt) {
+    if (n == 0) { *end_bitbuf = init_bitbuf; *end_bitcnt = init_bitcnt; return 1; }
+    Buf tmp; buf_init(&tmp);
+    unsigned tb = 0; int tc = 0;
+    if (!cs_deflate_fixed_block(&tmp, d, n, init_bitbuf, init_bitcnt, &tb, &tc)) { free(tmp.data); return 0; }
+    size_t nblocks = (n + 65534u) / 65535u;
+    size_t stored_size = n + nblocks * 5u + 1u;
+    if (tmp.len < stored_size) {
+        if (tmp.len) buf_append_n(b, tmp.data, tmp.len);
+        *end_bitbuf = tb; *end_bitcnt = tc;
+    } else {
+        cs_emit_stored_bits(b, d, n, 0, init_bitbuf, init_bitcnt, end_bitbuf, end_bitcnt);
+    }
+    free(tmp.data);
+    return 1;
 }
 static Value cs_ta_from_buf(VM *vm, const unsigned char *data, size_t n) {
     if (n > 0x7fffffff) n = 0x7fffffff;
@@ -3253,10 +3400,6 @@ static int cs_huff_decode(CsBitR *br, CsHuff *h, int *out) {
     br->err = 1;
     return 0;
 }
-static const int cs_len_base[29] = { 3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258 };
-static const int cs_len_extra[29] = { 0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0 };
-static const int cs_dist_base[30] = { 1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577 };
-static const int cs_dist_extra[30] = { 0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13 };
 static int cs_inflate_raw(const unsigned char *in, size_t inlen, Buf *out, size_t *consumed) {
     CsBitR br;
     memset(&br, 0, sizeof(br));
