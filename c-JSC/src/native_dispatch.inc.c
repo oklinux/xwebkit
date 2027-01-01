@@ -15555,6 +15555,7 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
         int smallest = -1, largest = -1, mode = 0; double inc = 1;
         if (!t_parse_round_opts(vm, argc ? argv[0] : v_undef(), &smallest, &largest, &inc, &mode, 1)) return v_undef();
         if (smallest < 4) { vm_throw_named(vm, "RangeError", "Invalid unit"); return v_undef(); }
+        if (!t_round_inc_valid(vm, smallest, inc, 1)) return v_undef();
         double ms = value_to_number(get_property(vm, thisv, "epochMilliseconds"));
         double quantum = inc * t_unit_ns[smallest] / 1000000.0;
         return v_obj(t_make_instant(vm, t_round_inc(ms, quantum, mode)));
@@ -15564,6 +15565,7 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
         int smallest = -1, largest = -1, mode = 0; double inc = 1;
         if (!t_parse_round_opts(vm, argc ? argv[0] : v_undef(), &smallest, &largest, &inc, &mode, 1)) return v_undef();
         if (smallest < 4) { vm_throw_named(vm, "RangeError", "Invalid unit"); return v_undef(); }
+        if (!t_round_inc_valid(vm, smallest, inc, 1)) return v_undef();
         double tv[6] = { value_to_number(get_property(vm,thisv,"hour")), value_to_number(get_property(vm,thisv,"minute")), value_to_number(get_property(vm,thisv,"second")), value_to_number(get_property(vm,thisv,"millisecond")), value_to_number(get_property(vm,thisv,"microsecond")), value_to_number(get_property(vm,thisv,"nanosecond")) };
         double ns = t_round_inc(t_time_vals_ns(tv), inc * t_unit_ns[smallest], mode);
         t_time_vals_from_ns(ns, tv); return v_obj(t_make_ptime(tv));
@@ -15573,6 +15575,7 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
         int smallest = -1, largest = -1, mode = 0; double inc = 1;
         if (!t_parse_round_opts(vm, argc ? argv[0] : v_undef(), &smallest, &largest, &inc, &mode, 1)) return v_undef();
         if (smallest < 3) { vm_throw_named(vm, "RangeError", "Invalid unit"); return v_undef(); }
+        if (!t_round_inc_valid(vm, smallest, inc, 1)) return v_undef();
         int y = (int)value_to_number(get_property(vm,thisv,"year")), m = (int)value_to_number(get_property(vm,thisv,"month")), d = (int)value_to_number(get_property(vm,thisv,"day"));
         double tv[6] = { value_to_number(get_property(vm,thisv,"hour")), value_to_number(get_property(vm,thisv,"minute")), value_to_number(get_property(vm,thisv,"second")), value_to_number(get_property(vm,thisv,"millisecond")), value_to_number(get_property(vm,thisv,"microsecond")), value_to_number(get_property(vm,thisv,"nanosecond")) };
         double ns = t_time_vals_ns(tv);
@@ -15595,6 +15598,7 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
         int smallest = -1, largest = -1, mode = 0; double inc = 1;
         if (!t_parse_round_opts(vm, argc ? argv[0] : v_undef(), &smallest, &largest, &inc, &mode, 1)) return v_undef();
         if (smallest < 4) { vm_throw_named(vm, "RangeError", "Invalid unit"); return v_undef(); }
+        if (!t_round_inc_valid(vm, smallest, inc, 1)) return v_undef();
         double ms = value_to_number(get_property(vm, thisv, "epochMilliseconds"));
         double r = t_round_inc(ms, inc * t_unit_ns[smallest] / 1000000.0, mode);
         char *tz = value_to_cstring(vm, get_property(vm, thisv, "timeZoneId"));
