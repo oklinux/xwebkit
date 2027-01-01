@@ -2287,6 +2287,9 @@ static Value mrdl_make_module(VM *vm, int promises);
 static Value mrdl_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value msr_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static void msr_augment_stream(VM *vm, Obj *mod);
+static void msp_augment_stream(VM *vm, Obj *mod);
+static Value msp_attach_from_signal(VM *vm, Value selfv, Obj *opts);
+static Value msp_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value modn_events_emit_raw(VM *vm, Value thisv, int argc, Value *argv);
 static int mdmn_emit_hook(VM *vm, Value thisv, int argc, Value *argv, Value *out);
 static void mdmn_ee_init(VM *vm, Obj *self);
@@ -3808,7 +3811,7 @@ static Obj *mods_state_new(VM *vm, Value self, int kind) {
     obj_set(st, "\001finished", v_bool(0));
     obj_set(st, "\001closed", v_bool(0));
     obj_set(st, "\001destroyed", v_bool(0));
-    obj_set(st, "\001flowing", v_bool(0));
+    obj_set(st, "\001flowing", v_null());
     obj_set(st, "\001objMode", v_bool(0));
     obj_set(st, "\001fromSource", v_bool(0));
     obj_set(st, "\001reading", v_bool(0));
@@ -3818,11 +3821,18 @@ static Obj *mods_state_new(VM *vm, Value self, int kind) {
     obj_set(st, "\001endScheduled", v_bool(0));
     obj_set(st, "\001encoding", v_str(""));
     obj_set(st, "\001encId", v_num(0));
-    obj_set(st, "\001highWaterMark", v_num(16384));
+    obj_set(st, "\001highWaterMark", v_num(65536));
     obj_set(st, "\001pipes", v_obj(obj_new(OBJ_ARRAY)));
     obj_set(st, "\001defaultEncoding", v_str("utf8"));
-    if (self.t == V_OBJ && self.u.o)
+    if (self.t == V_OBJ && self.u.o) {
         obj_define_data(self.u.o, "\001stream_state", v_obj(st), 1, 0, 1);
+        if (kind == MODS_K_READABLE || kind == MODS_K_DUPLEX || kind == MODS_K_TRANSFORM || kind == MODS_K_PASSTHROUGH)
+            obj_define_data(self.u.o, "_readableState", v_obj(st), 1, 1, 1);
+        if (kind == MODS_K_WRITABLE || kind == MODS_K_DUPLEX || kind == MODS_K_TRANSFORM || kind == MODS_K_PASSTHROUGH)
+            obj_define_data(self.u.o, "_writableState", v_obj(st), 1, 1, 1);
+        if (kind == MODS_K_DUPLEX || kind == MODS_K_TRANSFORM || kind == MODS_K_PASSTHROUGH)
+            obj_define_data(self.u.o, "allowHalfOpen", v_bool(1), 1, 1, 1);
+    }
     return st;
 }
 static Obj *mods_state(VM *vm, Value self) {
@@ -3880,29 +3890,7 @@ static int mods_pending_bytes(VM *vm, Obj *st) {
     return total;
 }
 static void mods_sync_props(VM *vm, Value self, Obj *st) {
-    if (self.t != V_OBJ || !self.u.o || !st) return;
-    int kind = mods_geti(vm, st, "\001kind", 0);
-    int isR = kind == MODS_K_READABLE || kind == MODS_K_DUPLEX || kind == MODS_K_TRANSFORM || kind == MODS_K_PASSTHROUGH;
-    int isW = kind == MODS_K_WRITABLE || kind == MODS_K_DUPLEX || kind == MODS_K_TRANSFORM || kind == MODS_K_PASSTHROUGH;
-    Obj *o = self.u.o;
-    obj_set(o, "readable", v_bool(isR));
-    obj_set(o, "writable", v_bool(isW));
-    obj_set(o, "destroyed", v_bool(mods_geti(vm, st, "\001destroyed", 0)));
-    obj_set(o, "readableEnded", v_bool(mods_geti(vm, st, "\001endedOut", 0)));
-    obj_set(o, "writableEnded", v_bool(mods_geti(vm, st, "\001endedIn", 0)));
-    obj_set(o, "writableFinished", v_bool(mods_geti(vm, st, "\001finished", 0)));
-    obj_set(o, "readableFlowing", v_num(mods_geti(vm, st, "\001flowing", 0) ? 1 : 0));
-    obj_set(o, "readableLength", v_num(mods_pending_bytes(vm, st)));
-    obj_set(o, "writableLength", v_num(0));
-    obj_set(o, "closed", v_bool(mods_geti(vm, st, "\001closed", 0)));
-    double hwm = mods_getn(vm, st, "\001highWaterMark", 16384);
-    obj_set(o, "readableHighWaterMark", v_num(hwm));
-    obj_set(o, "writableHighWaterMark", v_num(hwm));
-    int om = mods_geti(vm, st, "\001objMode", 0);
-    obj_set(o, "readableObjectMode", v_bool(om));
-    obj_set(o, "writableObjectMode", v_bool(om));
-    Value ev = get_property(vm, v_obj(st), "\001encoding");
-    obj_set(o, "readableEncoding", (ev.t == V_STR && ev.u.s && *ev.u.s) ? ev : v_null());
+    (void)vm; (void)self; (void)st;
 }
 static Value mods_emit_argv(VM *vm, Value self, int argc, Value *argv) {
     if (vm_stopped(vm)) return v_undef();
@@ -4388,6 +4376,7 @@ static Value mods_destroy_impl(VM *vm, Value self, int argc, Value *argv) {
     Obj *arr = mods_chunks(vm, st); if (arr) arr->len = 0;
     mods_sync_props(vm, self, st);
     if (argc > 0 && argv[0].t != V_UNDEF && argv[0].t != V_NULL) {
+        obj_set(st, "\001errored", argv[0]);
         if (mods_has_listener(vm, self, "error")) {
             Value args[2]; args[0] = v_str("error"); args[1] = argv[0];
             mods_emit_argv(vm, self, 2, args);
@@ -4672,8 +4661,13 @@ static Value mods_helper_native(VM *vm, Value thisv, int argc, Value *argv, doub
             return v_undef();
         }
         Obj *st = mods_state(vm, self);
-        if (st) mods_schedule_finish(vm, self, st, cb);
-        else mods_call_cb(vm, cb, 0, NULL);
+        if (st) {
+            int kind = mods_geti(vm, st, "\001kind", 0);
+            if ((kind == MODS_K_TRANSFORM || kind == MODS_K_PASSTHROUGH) && !mods_geti(vm, st, "\001eof", 0))
+                mods_push_value(vm, self, st, v_null());
+            if (vm_stopped(vm)) return v_undef();
+            mods_schedule_finish(vm, self, st, cb);
+        } else mods_call_cb(vm, cb, 0, NULL);
         return v_undef();
     }
     if (mode >= 4320 && mode < 4321) {
@@ -4934,6 +4928,7 @@ static Obj *mods_make_stream_module(VM *vm) {
         if (!vm_stopped(vm) && fr.t == V_OBJ && fr.u.o) obj_set(tc, "from", fr);
     }
     msr_augment_stream(vm, mod);
+    msp_augment_stream(vm, mod);
     return mod;
 }
 static Value mods_module_native(VM *vm, int argc, Value *argv, double mode) {
@@ -6753,6 +6748,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 16500 && mode < 16600) return mdmn_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 16600 && mode < 16700) return mrdl_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 16700 && mode < 16800) return msr_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 16800 && mode < 16900) return msp_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15300 && mode < 15400) return mnetx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12000 && mode < 12200) return modnet_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 11000 && mode < 11200) return modc_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7765,3 +7761,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_domain_extra.inc.c"
 #include "node_readline_extra.inc.c"
 #include "node_stream_real.inc.c"
+#include "node_stream_api.inc.c"

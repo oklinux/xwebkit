@@ -302,13 +302,13 @@ static Value msr_from_result(VM *vm, Obj *h, int reject, Value val) {
     if (!st) return v_undef();
     if (reject) {
         Value a = val;
-        obj_set(selfv.u.o, "errored", val);
+        obj_set(st, "\001errored", val);
         mods_destroy_impl(vm, selfv, 1, &a);
         return v_undef();
     }
     if (val.t != V_OBJ || !val.u.o) {
         Value err = modx_make_error(vm, "TypeError", "iterator result is not an object", NULL);
-        obj_set(selfv.u.o, "errored", err);
+        obj_set(st, "\001errored", err);
         mods_destroy_impl(vm, selfv, 1, &err);
         return v_undef();
     }
@@ -359,7 +359,7 @@ static Value msr_from_read(VM *vm, Value self) {
         Value err = vm_stopped(vm) && vm->thrown.t != V_UNDEF ? vm->thrown : modx_make_error(vm, "Error", "iterator next failed", NULL);
         vm->throwing = 0; vm->thrown = v_undef();
         obj_set(o, "\001msr_pulling", v_bool(0));
-        obj_set(o, "errored", err);
+        obj_set(st, "\001errored", err);
         mods_destroy_impl(vm, self, 1, &err);
         return v_undef();
     }
@@ -447,6 +447,10 @@ static Value msr_from_ctor(VM *vm, int argc, Value *argv) {
     Value eargs[2]; eargs[0] = v_str("end"); eargs[1] = endfn;
     msr_stream_op(vm, selfv, "on", 2, eargs, NULL);
     if (vm_stopped(vm) && vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; }
+    if (argc > 1 && argv[1].t == V_OBJ && argv[1].u.o && !vm_stopped(vm)) {
+        selfv = msp_attach_from_signal(vm, selfv, argv[1].u.o);
+        if (vm_stopped(vm) && vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; }
+    }
     return selfv;
 }
 
@@ -467,7 +471,8 @@ static Value msr_abort_signal(VM *vm, int argc, Value *argv) {
     if (av.t == V_BOOL && av.u.b) {
         Value err = modx_make_error(vm, "AbortError", "The operation was aborted", "ABORT_ERR");
         Value a = err;
-        obj_set(stream.u.o, "errored", err);
+        Obj *st = mods_state(vm, stream);
+        if (st) obj_set(st, "\001errored", err);
         mods_destroy_impl(vm, stream, 1, &a);
         return stream;
     }
@@ -597,7 +602,8 @@ static Value msr_native(VM *vm, Value thisv, int argc, Value *argv, double mode,
         if (selfv.t == V_OBJ && selfv.u.o) {
             Value err = modx_make_error(vm, "AbortError", "The operation was aborted", "ABORT_ERR");
             Value a = err;
-            obj_set(selfv.u.o, "errored", err);
+            Obj *st = mods_state(vm, selfv);
+            if (st) obj_set(st, "\001errored", err);
             mods_destroy_impl(vm, selfv, 1, &a);
         }
         return v_undef();
@@ -747,6 +753,10 @@ static Value msr_from_web(VM *vm, int argc, Value *argv) {
     Value eargs[2]; eargs[0] = v_str("end"); eargs[1] = endfn;
     msr_stream_op(vm, selfv, "on", 2, eargs, NULL);
     if (vm_stopped(vm) && vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; }
+    if (argc > 1 && argv[1].t == V_OBJ && argv[1].u.o && !vm_stopped(vm)) {
+        selfv = msp_attach_from_signal(vm, selfv, argv[1].u.o);
+        if (vm_stopped(vm) && vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; }
+    }
     return selfv;
 }
 static Value msr_to_web(VM *vm, int argc, Value *argv) {
