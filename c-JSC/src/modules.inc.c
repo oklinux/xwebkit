@@ -2208,6 +2208,8 @@ static Value ncleg_native(VM *vm, Value thisv, int argc, Value *argv, double mod
 static void mutil_augment_util(VM *vm, Obj *u);
 static void mutil_augment_events(VM *vm, Obj *ev);
 static Value mutil_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static void murl_augment_url(VM *vm, Obj *exp);
+static Value murl_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value ncleg_make_cert_ctor(VM *vm);
 static Value ncleg_make_hash_ctor(VM *vm, int hmac);
 static Value ncleg_make_cipher_ctor(VM *vm, int enc);
@@ -6287,6 +6289,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
         if (uv.t != V_UNDEF) obj_set(exp, "URL", uv);
         Value sv = env_get_checked(vm->global, "URLSearchParams", 0);
         if (sv.t != V_UNDEF) obj_set(exp, "URLSearchParams", sv);
+        murl_augment_url(vm, exp);
     } else if (!strcmp(name, "os")) exp = modn_make_os(vm);
     else if (!strcmp(name, "module")) exp = modn_make_module(vm);
     else if (!strcmp(name, "process")) {
@@ -6418,6 +6421,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     }
     /* extra Node modules (timers/readline/punycode/diagnostics_channel/perf_hooks) */
     if (mode >= 13900 && mode < 13950) return nx509_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 14100 && mode < 14200) return murl_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 14000 && mode < 14100) return mutil_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13950 && mode < 14000) return ncleg_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13800 && mode < 13900) return ncok_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7347,3 +7351,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_crypto_x509.inc.c"
 #include "node_crypto_legacy.inc.c"
 #include "node_util_extra.inc.c"
+#include "node_url_extra.inc.c"
