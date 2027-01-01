@@ -2172,6 +2172,8 @@ static Obj *modn_make_url_obj(VM *vm, const char *href) {
     return o;
 }
 #include "node_extra.inc.c"
+static Obj *modc_make_child_process_module(VM *vm);
+static Value modc_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 /* ---------- module factory ---------- */
 static Obj *modn_get_builtin_map(VM *vm) {
     Obj *cache = mod_cjs_cache_get(vm, 1);
@@ -2184,7 +2186,7 @@ static Obj *modn_get_builtin_map(VM *vm) {
 static const char *mod_node_builtin_name(const char *spec) {
     if (!spec) return NULL;
     if (!strncmp(spec, "node:", 5)) spec += 5;
-    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks",NULL};
+    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process",NULL};
     for (int i = 0; names[i]; i++) if (!strcmp(spec, names[i])) return names[i];
     return NULL;
 }
@@ -2243,7 +2245,7 @@ static Obj *modn_make_os(VM *vm) {
 static Obj *modn_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     Obj *names = obj_new(OBJ_ARRAY);
-    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks",NULL};
+    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process",NULL};
     for (int i = 0; bnames[i]; i++) array_push_raw(names, v_str(bnames[i]));
     obj_set(m, "builtinModules", v_obj(names));
     modn_def(m, "isBuiltin", 0);
@@ -6102,6 +6104,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     }
     else if (!strcmp(name, "diagnostics_channel")) exp = modn_make_diagnostics_channel(vm);
     else if (!strcmp(name, "perf_hooks")) exp = modn_make_perf_hooks(vm);
+    else if (!strcmp(name, "child_process")) exp = modc_make_child_process_module(vm);
     else if (!strcmp(name, "url")) {
         exp = obj_new(OBJ_OBJECT);
         exp->proto = vm->object_proto;
@@ -6243,6 +6246,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         return v_bool(k == want);
     }
     /* extra Node modules (timers/readline/punycode/diagnostics_channel/perf_hooks) */
+    if (mode >= 11000 && mode < 11200) return modc_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 9800 && mode < 10300) return modn_extra_native(vm, thisv, argc, argv, mode, name, fn);
     /* zlib */
     if (mode >= 9000 && mode < 9200) return zlib_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7132,3 +7136,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
     promise_settle(vm, p, 1, ns);
     return v_obj(p);
 }
+#include "node_child_process.inc.c"

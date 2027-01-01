@@ -26,6 +26,9 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/select.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <poll.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -65,6 +68,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     const char *file = NULL;
+    const char *extra_args[256];
+    int extra_argc = 0;
     int force_module = 0;
     for (int ai = 1; ai < argc; ai++) {
         const char *arg = argv[ai];
@@ -88,6 +93,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         if (!file) file = arg;
+        else if (extra_argc < 256) extra_args[extra_argc++] = arg;
     }
     if (!file) {
         fprintf(stderr, "usage: %s [--module] [--conditions=<name>|-C <name>] <script.js|script.mjs>\n", argv[0]);
@@ -115,6 +121,16 @@ int main(int argc, char **argv) {
     char gc_stack_marker;
     gc_set_stack_base(&gc_stack_marker);
     VM *vm = vm_new();
+    {
+        Value pv = env_get(vm->global, "process");
+        if (pv.t == V_OBJ && pv.u.o) {
+            Obj *av = obj_new(OBJ_ARRAY);
+            array_push_raw(av, v_str("c-JSC"));
+            array_push_raw(av, v_str(file));
+            for (int ai = 0; ai < extra_argc; ai++) array_push_raw(av, v_str(extra_args[ai]));
+            obj_set(pv.u.o, "argv", v_obj(av));
+        }
+    }
     {
         char epath[PATH_MAX];
         if (realpath(file, epath)) vm->entry_dir = mod_path_dirname(epath);
