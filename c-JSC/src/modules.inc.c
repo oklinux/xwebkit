@@ -2283,6 +2283,8 @@ static Obj *mahx_make_module(VM *vm);
 static Value mahx_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *mdmn_make_module(VM *vm);
 static Value mdmn_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value mrdl_make_module(VM *vm, int promises);
+static Value mrdl_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value modn_events_emit_raw(VM *vm, Value thisv, int argc, Value *argv);
 static int mdmn_emit_hook(VM *vm, Value thisv, int argc, Value *argv, Value *out);
 static void mdmn_ee_init(VM *vm, Obj *self);
@@ -6362,12 +6364,10 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     else if (!strcmp(name, "crypto")) { exp = modn_make_crypto(vm); nconst_augment_crypto(vm, exp); }
     else if (!strcmp(name, "timers")) exp = modn_make_timers(vm);
     else if (!strcmp(name, "timers/promises")) exp = modn_make_timers_promises(vm);
-    else if (!strcmp(name, "readline")) {
-        exp = modn_make_readline_mod(vm, 0);
-        Value rp = mod_node_builtin_exports(vm, "readline/promises");
-        if (rp.t == V_OBJ && rp.u.o) obj_set(exp, "promises", rp);
+    else if (!strcmp(name, "readline") || !strcmp(name, "readline/promises")) {
+        Value rdm = mrdl_make_module(vm, !strcmp(name, "readline/promises") ? 1 : 0);
+        if (rdm.t == V_OBJ && rdm.u.o) exp = rdm.u.o;
     }
-    else if (!strcmp(name, "readline/promises")) exp = modn_make_readline_mod(vm, 1);
     else if (!strcmp(name, "punycode")) {
         exp = obj_new(OBJ_OBJECT);
         obj_set(exp, "version", v_str("2.1.0"));
@@ -6748,6 +6748,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 16300 && mode < 16400) return mdce_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 16400 && mode < 16500) return mahx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 16500 && mode < 16600) return mdmn_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 16600 && mode < 16700) return mrdl_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15300 && mode < 15400) return mnetx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12000 && mode < 12200) return modnet_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 11000 && mode < 11200) return modc_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7758,3 +7759,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_diagnostics_channel_extra.inc.c"
 #include "node_async_hooks_extra.inc.c"
 #include "node_domain_extra.inc.c"
+#include "node_readline_extra.inc.c"
