@@ -2182,6 +2182,9 @@ static Obj *modc_make_child_process_module(VM *vm);
 static Value modc_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *modnet_make_module(VM *vm);
 static Value modnet_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value mnetx_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value mprx_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static void mprx_augment_process(VM *vm, Obj *p);
 static Obj *modhttp_make_module(VM *vm);
 static Obj *mhe_augment_http(VM *vm, Obj *m);
 static Value mhe_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
@@ -4802,6 +4805,8 @@ static Obj *mods_make_ctor_obj(VM *vm, const char *name, double mode, Obj *proto
     if (cp) cp->enumerable = 0;
     return f;
 }
+static Value msx_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Obj *msx_legacy_stream_ctor(VM *vm, Obj *duplex_proto);
 static Obj *mods_make_stream_module(VM *vm) {
     Obj *ee_proto = vm->object_proto;
     Value ev = mod_node_builtin_exports(vm, "events");
@@ -4837,19 +4842,33 @@ static Obj *mods_make_stream_module(VM *vm) {
     }
     Obj *mod = obj_new(OBJ_OBJECT);
     if (vm->object_proto) mod->proto = vm->object_proto;
+    modn_def(mod, "isDestroyed", 15500);
+    modn_def(mod, "isDisturbed", 15501);
+    modn_def(mod, "isErrored", 15502);
+    modn_def(mod, "isReadable", 15503);
+    modn_def(mod, "isWritable", 15504);
     if (rc) obj_set(mod, "Readable", v_obj(rc));
     if (wc) obj_set(mod, "Writable", v_obj(wc));
     if (dc) obj_set(mod, "Duplex", v_obj(dc));
     if (tc) obj_set(mod, "Transform", v_obj(tc));
     if (pc) obj_set(mod, "PassThrough", v_obj(pc));
+    modn_def(mod, "duplexPair", 15505);
     modn_def(mod, "pipeline", 4360);
+    modn_def(mod, "addAbortSignal", 4364);
     modn_def(mod, "finished", 4361);
+    modn_def(mod, "destroy", 15506);
+    modn_def(mod, "compose", 4365);
+    modn_def(mod, "setDefaultHighWaterMark", 15507);
+    modn_def(mod, "getDefaultHighWaterMark", 15508);
     Obj *prom = obj_new(OBJ_OBJECT);
     modn_def(prom, "pipeline", 4362);
     modn_def(prom, "finished", 4363);
     obj_set(mod, "promises", v_obj(prom));
-    modn_def(mod, "addAbortSignal", 4364);
-    modn_def(mod, "compose", 4365);
+    Obj *legacy = msx_legacy_stream_ctor(vm, dp);
+    if (legacy) obj_set(mod, "Stream", v_obj(legacy));
+    modn_def(mod, "_isArrayBufferView", 15512);
+    modn_def(mod, "_isUint8Array", 15513);
+    modn_def(mod, "_uint8ArrayToBuffer", 15514);
     if (tc && rc) {
         Value fr = get_property(vm, v_obj(rc), "from");
         if (!vm_stopped(vm) && fr.t == V_OBJ && fr.u.o) obj_set(tc, "from", fr);
@@ -6440,12 +6459,14 @@ static void mod_node_init_process(VM *vm) {
     obj_set(p, "env", v_obj(env));
     const char *names[] = {"cwd","chdir","exit","nextTick","uptime","hrtime","memoryUsage","emitWarning","on","binding",NULL};
     for (int i = 0; names[i]; i++) modn_def(p, names[i], 0);
+    { Prop *op = obj_find_prop(p, "on"); if (op) op->enumerable = 0; }
     Obj *out = obj_new(OBJ_OBJECT);
     obj_set(out, "write", modn_new_fn("stdout.write", 0));
     obj_set(p, "stdout", v_obj(out));
     Obj *err = obj_new(OBJ_OBJECT);
     obj_set(err, "write", modn_new_fn("stderr.write", 0));
     obj_set(p, "stderr", v_obj(err));
+    mprx_augment_process(vm, p);
     env_define(vm->global, "process", v_obj(p));
     if (vm->global_object) obj_set(vm->global_object, "process", v_obj(p));
     Obj *bctor = modb_make_ctor(vm);
@@ -6529,6 +6550,9 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 12500 && mode < 12600) return moddn_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12400 && mode < 12500) return moddg_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12200 && mode < 12400) return modhttp_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 15400 && mode < 15500) return mprx_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 15500 && mode < 15600) return msx_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 15300 && mode < 15400) return mnetx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12000 && mode < 12200) return modnet_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 11000 && mode < 11200) return modc_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 9800 && mode < 10300) return modn_extra_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7493,6 +7517,9 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
     return v_obj(p);
 }
 #include "node_child_process.inc.c"
+#include "node_process_extra.inc.c"
+#include "node_stream_extra.inc.c"
+#include "node_net_extra.inc.c"
 #include "node_net.inc.c"
 #include "node_http.inc.c"
 #include "node_http_extra.inc.c"

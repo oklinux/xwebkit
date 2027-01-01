@@ -37,6 +37,7 @@ static int net_task_seq = 0;
 
 static void modhttp_gc_mark(void);
 static void modnet_gc_mark(void) {
+    mnetx_gc_mark();
     for (int i = 0; i < net_sock_count; i++) if (net_socks[i] && net_socks[i]->obj) gc_mark_obj(net_socks[i]->obj);
     modhttp_gc_mark();
 }
@@ -821,20 +822,30 @@ static Value modnet_native(VM *vm, Value thisv, int argc, Value *argv, double mo
 static Obj *modnet_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     if (vm->object_proto) m->proto = vm->object_proto;
-    modn_def(m, "createServer", 12100);
-    modn_def(m, "connect", 12100);
-    modn_def(m, "createConnection", 12100);
-    modn_def(m, "isIP", 12100);
-    modn_def(m, "isIPv4", 12100);
-    modn_def(m, "isIPv6", 12100);
-    modn_def(m, "Socket", 12100);
-    modn_def(m, "Server", 12100);
     Obj *sp = modnet_socket_proto(vm);
     Obj *vp = modnet_server_proto(vm);
     Value sc = get_property(vm, v_obj(sp), "constructor");
     Value vc = get_property(vm, v_obj(vp), "constructor");
-    if (!vm_stopped(vm) && sc.t == V_OBJ) obj_set(m, "Socket", sc);
-    if (!vm_stopped(vm) && vc.t == V_OBJ) obj_set(m, "Server", vc);
+    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); sc = v_undef(); vc = v_undef(); }
+    modn_def(m, "_createServerHandle", 15320);
+    modn_def(m, "_normalizeArgs", 15321);
+    modn_def(m, "_setSimultaneousAccepts", 15322);
+    obj_set(m, "BlockList", mnetx_blocklist_value(vm));
+    obj_set(m, "SocketAddress", mnetx_socketaddress_value(vm));
+    modn_def(m, "connect", 12100);
+    modn_def(m, "createConnection", 12100);
+    modn_def(m, "createServer", 12100);
+    modn_def(m, "isIP", 12100);
+    modn_def(m, "isIPv4", 12100);
+    modn_def(m, "isIPv6", 12100);
+    if (vc.t == V_OBJ) obj_set(m, "Server", vc);
+    else modn_def(m, "Server", 12100);
+    if (sc.t == V_OBJ) { obj_set(m, "Socket", sc); obj_set(m, "Stream", sc); }
+    else { modn_def(m, "Socket", 12100); modn_def(m, "Stream", 12100); }
+    modn_def(m, "getDefaultAutoSelectFamily", 15330);
+    modn_def(m, "setDefaultAutoSelectFamily", 15331);
+    modn_def(m, "getDefaultAutoSelectFamilyAttemptTimeout", 15332);
+    modn_def(m, "setDefaultAutoSelectFamilyAttemptTimeout", 15333);
     if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
     return m;
 }
