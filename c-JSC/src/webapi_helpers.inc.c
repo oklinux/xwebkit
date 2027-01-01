@@ -1291,14 +1291,103 @@ static unsigned char *crypto_hkdf_run(int hw, const unsigned char *key, size_t k
     free(msg); return out;
 }
 
+
+/* ---------- w231: Keccak-p / SHA3 / TurboSHAKE / KT128 / KT256 (pure C) ---------- */
+static void ks_f1600(uint64_t st[25], int nrounds) {
+    static const uint64_t rc[24] = {
+        0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
+        0x000000000000808bULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+        0x000000000000008aULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000aULL,
+        0x000000008000808bULL, 0x800000000000008bULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+        0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
+        0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL };
+    static const int rotc[24] = {1,3,6,10,15,21,28,36,45,55,2,14,27,41,56,8,25,43,62,18,39,61,20,44};
+    static const int piln[24] = {10,7,11,17,18,3,5,16,8,21,24,4,15,23,19,13,12,2,20,14,22,9,6,1};
+    int r0 = 24 - nrounds;
+    for (int r = r0; r < 24; r++) {
+        uint64_t bc[5], t;
+        for (int i = 0; i < 5; i++) bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
+        for (int i = 0; i < 5; i++) { t = bc[(i + 4) % 5] ^ ((bc[(i + 1) % 5] << 1) | (bc[(i + 1) % 5] >> 63)); for (int j = 0; j < 25; j += 5) st[j + i] ^= t; }
+        t = st[1];
+        for (int i = 0; i < 24; i++) {
+            int j = piln[i]; bc[0] = st[j];
+            st[j] = (t << rotc[i]) | (t >> (64 - rotc[i])); t = bc[0];
+        }
+        for (int j = 0; j < 25; j += 5) { for (int i = 0; i < 5; i++) bc[i] = st[j + i]; for (int i = 0; i < 5; i++) st[j + i] = bc[i] ^ ((~bc[(i + 1) % 5]) & bc[(i + 2) % 5]); }
+        st[0] ^= rc[r];
+    }
+}
+static void ks_sponge_xof(int rate, int nrounds, unsigned char suffix, const unsigned char *in, size_t inlen, unsigned char *out, size_t outlen) {
+    uint64_t st[25]; memset(st, 0, sizeof(st));
+    while (inlen >= (size_t)rate) {
+        for (int i = 0; i < rate; i++) { size_t w = (size_t)i / 8; int sh = (int)((i % 8) * 8); st[w] ^= ((uint64_t)in[i]) << sh; }
+        ks_f1600(st, nrounds); in += rate; inlen -= (size_t)rate;
+    }
+    unsigned char blk[200]; memset(blk, 0, sizeof(blk));
+    if (inlen) memcpy(blk, in, inlen);
+    blk[inlen] ^= suffix; blk[rate - 1] ^= 0x80;
+    for (int i = 0; i < rate; i++) { size_t w = (size_t)i / 8; int sh = (int)((i % 8) * 8); st[w] ^= ((uint64_t)blk[i]) << sh; }
+    ks_f1600(st, nrounds);
+    while (outlen > 0) {
+        unsigned char ob[200];
+        for (int i = 0; i < 25; i++) { uint64_t v = st[i]; for (int j = 0; j < 8; j++) ob[8 * i + j] = (unsigned char)(v >> (8 * j)); }
+        size_t take = outlen < (size_t)rate ? outlen : (size_t)rate;
+        memcpy(out, ob, take); out += take; outlen -= take;
+        if (outlen) ks_f1600(st, nrounds);
+    }
+}
+static void sha3_digest_w(int which, const unsigned char *in, size_t inlen, unsigned char *out) {
+    if (which == 4) ks_sponge_xof(136, 24, 0x06, in, inlen, out, 32);
+    else if (which == 5) ks_sponge_xof(104, 24, 0x06, in, inlen, out, 48);
+    else ks_sponge_xof(72, 24, 0x06, in, inlen, out, 64);
+}
+static int kt_hash(int is256, const unsigned char *msg, size_t mlen, const unsigned char *cust, size_t clen, unsigned char *out, size_t olen) {
+    int rate = is256 ? 136 : 168;
+    size_t cvlen = is256 ? 64 : 32;
+    size_t need = mlen + clen + 10;
+    unsigned char *S = (unsigned char *)malloc(need ? need : 1);
+    if (!S) return 0;
+    if (mlen) memcpy(S, msg, mlen);
+    if (clen && cust) memcpy(S + mlen, cust, clen);
+    size_t pos = mlen + clen;
+    unsigned char rev[10]; int n = 0; size_t x = clen;
+    while (x > 0) { rev[n++] = (unsigned char)(x & 255); x >>= 8; }
+    for (int i = n - 1; i >= 0; i--) S[pos++] = rev[i];
+    S[pos++] = (unsigned char)n;
+    size_t total = pos;
+    if (total <= 8192) {
+        ks_sponge_xof(rate, 12, 0x07, S, total, out, olen);
+        free(S); return 1;
+    }
+    size_t nblocks = (total - 8192 + 8191) / 8192;
+    size_t fncap = 8192 + 8 + nblocks * cvlen + 12;
+    unsigned char *FN = (unsigned char *)malloc(fncap);
+    if (!FN) { free(S); return 0; }
+    memcpy(FN, S, 8192);
+    memset(FN + 8192, 0, 8); FN[8192] = 0x03;
+    size_t off = 8192, fi = 8200;
+    while (off < total) {
+        size_t bs = total - off < 8192 ? total - off : 8192;
+        ks_sponge_xof(rate, 12, 0x0B, S + off, bs, FN + fi, cvlen);
+        fi += cvlen; off += bs;
+    }
+    n = 0; x = nblocks;
+    while (x > 0) { rev[n++] = (unsigned char)(x & 255); x >>= 8; }
+    for (int i = n - 1; i >= 0; i--) FN[fi++] = rev[i];
+    FN[fi++] = (unsigned char)n;
+    FN[fi++] = 0xFF; FN[fi++] = 0xFF;
+    ks_sponge_xof(rate, 12, 0x06, FN, fi, out, olen);
+    free(FN); free(S); return 1;
+}
 static void hmac_hash(int which, const unsigned char *key, size_t klen, const unsigned char *msg, size_t mlen, unsigned char *out, size_t *olen) {
-    size_t block = (which == 2 || which == 3) ? 128 : 64;
-    size_t dlen = which == 0 ? 20 : which == 1 ? 32 : which == 2 ? 48 : 64;
-    unsigned char k[128] = {0};
+    size_t block = (which == 2 || which == 3) ? 128 : which == 4 ? 136 : which == 5 ? 104 : which == 6 ? 72 : 64;
+    size_t dlen = which == 0 ? 20 : which == 1 ? 32 : which == 2 ? 48 : which == 3 ? 64 : which == 4 ? 32 : which == 5 ? 48 : 64;
+    unsigned char k[136] = {0};
     if (klen > block) {
         unsigned char tmp[64];
         if (which == 0) sha1_digest(key, klen, tmp);
         else if (which == 1) sha256_digest(key, klen, tmp);
+        else if (which == 4 || which == 5 || which == 6) sha3_digest_w(which, key, klen, tmp);
         else sha512_digest(key, klen, tmp, which == 2);
         memcpy(k, tmp, dlen);
     } else memcpy(k, key, klen);
@@ -1310,16 +1399,18 @@ static void hmac_hash(int which, const unsigned char *key, size_t klen, const un
     unsigned char inner[64];
     if (which == 0) sha1_digest(buf, block + mlen, inner);
     else if (which == 1) sha256_digest(buf, block + mlen, inner);
+    else if (which == 4 || which == 5 || which == 6) sha3_digest_w(which, buf, block + mlen, inner);
     else sha512_digest(buf, block + mlen, inner, which == 2);
     for (size_t i = 0; i < block; i++) buf[i] = k[i] ^ 0x5c;
     memcpy(buf + block, inner, dlen);
     if (which == 0) sha1_digest(buf, block + dlen, out);
     else if (which == 1) sha256_digest(buf, block + dlen, out);
+    else if (which == 4 || which == 5 || which == 6) sha3_digest_w(which, buf, block + dlen, out);
     else sha512_digest(buf, block + dlen, out, which == 2);
     *olen = dlen; free(buf);
 }
 static const char *crypto_hash_canon(int w) {
-    return w == 0 ? "SHA-1" : w == 1 ? "SHA-256" : w == 2 ? "SHA-384" : w == 3 ? "SHA-512" : "";
+    return w == 0 ? "SHA-1" : w == 1 ? "SHA-256" : w == 2 ? "SHA-384" : w == 3 ? "SHA-512" : w == 4 ? "SHA3-256" : w == 5 ? "SHA3-384" : w == 6 ? "SHA3-512" : "";
 }
 static int crypto_hash_id(const char *nm) {
     if (!nm) return -1;
@@ -1329,14 +1420,20 @@ static int crypto_hash_id(const char *nm) {
     if (!strcmp(up, "SHA-256")) return 1;
     if (!strcmp(up, "SHA-384")) return 2;
     if (!strcmp(up, "SHA-512")) return 3;
+    if (!strcmp(up, "SHA3-256")) return 4;
+    if (!strcmp(up, "SHA3-384")) return 5;
+    if (!strcmp(up, "SHA3-512")) return 6;
     return -1;
 }
-static int crypto_hash_len(int w) { return w == 0 ? 20 : w == 1 ? 32 : w == 2 ? 48 : 64; }
-static int crypto_hash_block_bits(int w) { return (w == 2 || w == 3) ? 1024 : 512; }
+static int crypto_hash_len(int w) { return w == 0 ? 20 : w == 1 ? 32 : w == 2 ? 48 : (w == 3 || w == 6) ? 64 : w == 4 ? 32 : w == 5 ? 48 : 64; }
+static int crypto_hash_block_bits(int w) { return (w == 2 || w == 3) ? 1024 : w == 4 ? 1088 : w == 5 ? 832 : w == 6 ? 576 : 512; }
 static void crypto_hash_bytes(int w, const unsigned char *msg, size_t len, unsigned char *out, size_t *olen) {
     if (w == 0) { sha1_digest(msg, len, out); *olen = 20; }
     else if (w == 1) { sha256_digest(msg, len, out); *olen = 32; }
     else if (w == 2) { sha512_digest(msg, len, out, 1); *olen = 48; }
+    else if (w == 4) { sha3_digest_w(4, msg, len, out); *olen = 32; }
+    else if (w == 5) { sha3_digest_w(5, msg, len, out); *olen = 48; }
+    else if (w == 6) { sha3_digest_w(6, msg, len, out); *olen = 64; }
     else { sha512_digest(msg, len, out, 0); *olen = 64; }
 }
 static unsigned char *crypto_bs_copy(Value v, size_t *out_len) {
@@ -2014,9 +2111,15 @@ static const char *rsa_digest_prefix(int hw, size_t *plen) {
     static const unsigned char p256[] = {0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20};
     static const unsigned char p384[] = {0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30};
     static const unsigned char p512[] = {0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40};
+    static const unsigned char p3_256[] = {0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x08,0x05,0x00,0x04,0x20};
+    static const unsigned char p3_384[] = {0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x09,0x05,0x00,0x04,0x30};
+    static const unsigned char p3_512[] = {0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x0a,0x05,0x00,0x04,0x40};
     if (hw == 0) { *plen = sizeof(p1); return (const char *)p1; }
     if (hw == 1) { *plen = sizeof(p256); return (const char *)p256; }
     if (hw == 2) { *plen = sizeof(p384); return (const char *)p384; }
+    if (hw == 4) { *plen = sizeof(p3_256); return (const char *)p3_256; }
+    if (hw == 5) { *plen = sizeof(p3_384); return (const char *)p3_384; }
+    if (hw == 6) { *plen = sizeof(p3_512); return (const char *)p3_512; }
     *plen = sizeof(p512); return (const char *)p512;
 }
 static void rsa_mgf1(int hw, const unsigned char *seed, size_t seedlen, unsigned char *out, size_t outlen) {
@@ -2140,7 +2243,7 @@ static int rsa_generate_key(VM *vm, Obj *p, int argc, Value *argv, char *alg) {
     Value hv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "hash") : v_undef();
     if (hv.t == V_UNDEF || hv.t == V_NULL) return crypto_reject(vm, p, "TypeError", "RsaHashedKeyGenParams.hash is required"), 1;
     char canon[16]; int hw = crypto_hash_from_value(vm, hv, canon);
-    if (hw < 0) return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"), 1;
+    if (hw < 0) return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"), 1;
     Value lv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "modulusLength") : v_undef();
     if (lv.t == V_UNDEF) return crypto_reject(vm, p, "TypeError", "RsaHashedKeyGenParams.modulusLength is required"), 1;
     double dmod = value_to_number(lv); int bits = (int)dmod;
@@ -2301,7 +2404,7 @@ static int rsa_import_der(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char
     Value hv = argv[2].t == V_OBJ ? get_property(vm, argv[2], "hash") : v_undef();
     if (hv.t == V_UNDEF) return crypto_reject(vm, p, "TypeError", "RSA algorithm hash is required"), 1;
     char canon[16]; int hw = crypto_hash_from_value(vm, hv, canon);
-    if (hw < 0) return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"), 1;
+    if (hw < 0) return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"), 1;
     static const char *const pk_pub[] = {"verify", NULL}; static const char *const pk_priv[] = {"sign", NULL};
     static const char *const oa_pub[] = {"encrypt", "wrapKey", NULL}; static const char *const oa_priv[] = {"decrypt", "unwrapKey", NULL};
     const char *const *allow = (kind == 2) ? (is_priv ? oa_priv : oa_pub) : (is_priv ? pk_priv : pk_pub);
@@ -2337,7 +2440,7 @@ static int rsa_import_jwk(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char
     Value hv = argv[2].t == V_OBJ ? get_property(vm, argv[2], "hash") : v_undef();
     if (hv.t == V_UNDEF) { free(nb); free(eb); free(nstr); free(estr); free(dstr); free(pstr); free(qstr); free(dpstr); free(dqstr); free(qistr); free(fmt); free(alg); return crypto_reject(vm, p, "TypeError", "RSA algorithm hash is required"), 1; }
     char canon[16]; int hw = crypto_hash_from_value(vm, hv, canon);
-    if (hw < 0) { free(nb); free(eb); free(nstr); free(estr); free(dstr); free(pstr); free(qstr); free(dpstr); free(dqstr); free(qistr); free(fmt); free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"), 1; }
+    if (hw < 0) { free(nb); free(eb); free(nstr); free(estr); free(dstr); free(pstr); free(qstr); free(dpstr); free(dqstr); free(qistr); free(fmt); free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"), 1; }
     static const char *const pk_pub[] = {"verify", NULL}; static const char *const pk_priv[] = {"sign", NULL};
     static const char *const oa_pub[] = {"encrypt", "wrapKey", NULL}; static const char *const oa_priv[] = {"decrypt", "unwrapKey", NULL};
     const char *const *allow = (kind == 2) ? (is_priv ? oa_priv : oa_pub) : (is_priv ? pk_priv : pk_pub);
@@ -3126,7 +3229,7 @@ static int ec_ecdsa_sign_verify(VM *vm, Obj *p, int isverify, int argc, Value *a
     Value hashv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "hash") : v_undef();
     if (hashv.t == V_UNDEF) return crypto_reject(vm, p, "TypeError", "ECDSA algorithm hash is required"), 1;
     char canon[16]; int hw = crypto_hash_from_value(vm, hashv, canon);
-    if (hw < 0) return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"), 1;
+    if (hw < 0) return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"), 1;
     int kind, cid, is_priv;
     if (!ec_key_info(vm, argv[1], &kind, &cid, &is_priv) || kind != 1) return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"), 1;
     if (!crypto_key_has_usage(vm, argv[1], isverify ? "verify" : "sign")) return crypto_reject(vm, p, "InvalidAccessError", isverify ? "Unable to use this key to verify" : "Unable to use this key to sign"), 1;
@@ -3217,8 +3320,13 @@ static int ec_ecdh_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, char *al
             Value dhv = dv.t == V_OBJ ? get_property(vm, dv, "hash") : v_undef();
             if (dhv.t == V_UNDEF) { free(dalg_up); free(xb); return crypto_reject(vm, p, "TypeError", "HmacKeyParams.hash is required"), 1; }
             derived_hash = crypto_hash_from_value(vm, dhv, canon);
-            if (derived_hash < 0) { free(dalg_up); free(xb); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"), 1; }
+            if (derived_hash < 0) { free(dalg_up); free(xb); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"), 1; }
             outbits = crypto_hash_block_bits(derived_hash);
+            if (derived_hash >= 4) {
+                Value lv0 = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
+                if (lv0.t == V_UNDEF || lv0.t == V_NULL) { free(dalg_up); free(xb); return crypto_reject(vm, p, "NotSupportedError", "Explicit algorithm length member is required"), 1; }
+                if (value_to_number(lv0) == 0) { free(dalg_up); free(xb); return crypto_reject(vm, p, "TypeError", "The property 'algorithm.length' must not be zero. Received 0"), 1; }
+            }
             if (dv.t == V_OBJ) {
                 Value lv = get_property(vm, dv, "length");
                 if (lv.t != V_UNDEF && lv.t != V_NULL) {
@@ -4513,8 +4621,13 @@ static int x25519_derive_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, ch
             Value dhv = dv.t == V_OBJ ? get_property(vm, dv, "hash") : v_undef();
             if (dhv.t == V_UNDEF) { free(dalg_up); return crypto_reject(vm, p, "TypeError", "HmacKeyParams.hash is required"), 1; }
             derived_hash = crypto_hash_from_value(vm, dhv, canon);
-            if (derived_hash < 0) { free(dalg_up); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"), 1; }
+            if (derived_hash < 0) { free(dalg_up); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"), 1; }
             outbits = crypto_hash_block_bits(derived_hash);
+            if (derived_hash >= 4) {
+                Value lv0 = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
+                if (lv0.t == V_UNDEF || lv0.t == V_NULL) { free(dalg_up); return crypto_reject(vm, p, "NotSupportedError", "Explicit algorithm length member is required"), 1; }
+                if (value_to_number(lv0) == 0) { free(dalg_up); return crypto_reject(vm, p, "TypeError", "The property 'algorithm.length' must not be zero. Received 0"), 1; }
+            }
             if (dv.t == V_OBJ) {
                 Value lv = get_property(vm, dv, "length");
                 if (lv.t != V_UNDEF && lv.t != V_NULL) {
@@ -4869,8 +4982,13 @@ static int x448_derive_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, char
             Value dhv = dv.t == V_OBJ ? get_property(vm, dv, "hash") : v_undef();
             if (dhv.t == V_UNDEF) { free(dalg_up); return crypto_reject(vm, p, "TypeError", "HmacKeyParams.hash is required"), 1; }
             derived_hash = crypto_hash_from_value(vm, dhv, canon);
-            if (derived_hash < 0) { free(dalg_up); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"), 1; }
+            if (derived_hash < 0) { free(dalg_up); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"), 1; }
             outbits = crypto_hash_block_bits(derived_hash);
+            if (derived_hash >= 4) {
+                Value lv0 = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
+                if (lv0.t == V_UNDEF || lv0.t == V_NULL) { free(dalg_up); return crypto_reject(vm, p, "NotSupportedError", "Explicit algorithm length member is required"), 1; }
+                if (value_to_number(lv0) == 0) { free(dalg_up); return crypto_reject(vm, p, "TypeError", "The property 'algorithm.length' must not be zero. Received 0"), 1; }
+            }
             if (dv.t == V_OBJ) {
                 Value lv = get_property(vm, dv, "length");
                 if (lv.t != V_UNDEF && lv.t != V_NULL) {
@@ -5003,13 +5121,14 @@ static int secret_export_jwk(VM *vm, Obj *p, Value keyv, char *fmt, const char *
     if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
     size_t n = 0; unsigned char *raw = crypto_key_raw_copy(keyv, &n);
     if (!raw) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
-    char jalg[24];
+    char jalg[24]; int has_alg = 1;
     if (!strcmp(algname, "HMAC")) {
         int hw = crypto_key_hash_id(vm, keyv);
         if (hw == 0) strcpy(jalg, "HS1");
         else if (hw == 1) strcpy(jalg, "HS256");
         else if (hw == 2) strcpy(jalg, "HS384");
         else if (hw == 3) strcpy(jalg, "HS512");
+        else if (hw >= 4 && hw <= 6) has_alg = 0;
         else { free(raw); return crypto_reject(vm, p, "OperationError", "Invalid HMAC key hash"), 1; }
     } else {
         if (!(n == 16 || n == 24 || n == 32)) { free(raw); return crypto_reject(vm, p, "OperationError", "Invalid AES key length"), 1; }
@@ -5019,7 +5138,7 @@ static int secret_export_jwk(VM *vm, Obj *p, Value keyv, char *fmt, const char *
     Obj *jwk = obj_new(OBJ_OBJECT);
     obj_set(jwk, "key_ops", get_property(vm, keyv, "usages"));
     obj_set(jwk, "ext", v_bool(1));
-    obj_set(jwk, "alg", v_str(jalg));
+    if (has_alg) obj_set(jwk, "alg", v_str(jalg));
     obj_set(jwk, "kty", v_str("oct"));
     char *b = rsa_b64url_enc(raw, n);
     obj_set(jwk, "k", v_str(b));
@@ -5041,21 +5160,18 @@ static int secret_import_jwk(VM *vm, Obj *p, int argc, Value *argv, char *fmt, c
         Value hv = argv[2].t == V_OBJ ? get_property(vm, argv[2], "hash") : v_undef();
         if (hv.t == V_UNDEF) { free(alg); return crypto_reject(vm, p, "TypeError", "HmacImportParams.hash is required"), 1; }
         char canon[16]; hashw = crypto_hash_from_value(vm, hv, canon);
-        if (hashw < 0) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"), 1; }
+        if (hashw < 0) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"), 1; }
     }
     Value kv = get_property(vm, jv, "k");
     size_t n = 0; unsigned char *raw = NULL;
     if (kv.t == V_STR && kv.u.s) raw = rsa_b64url_dec(kv.u.s, &n);
     if (is_hmac) {
+        Value lv0 = argv[2].t == V_OBJ ? get_property(vm, argv[2], "length") : v_undef();
+        int has_lv0 = (lv0.t != V_UNDEF && lv0.t != V_NULL);
+        int req0 = has_lv0 ? (int)value_to_number(lv0) : 0;
+        if (has_lv0 && req0 == 0) { free(raw); free(alg); return crypto_reject(vm, p, "DataError", "HmacImportParams.length cannot be 0"), 1; }
         if (!raw || n == 0) { free(raw); free(alg); return crypto_reject(vm, p, "DataError", "Zero-length key is not supported"), 1; }
-        if (argv[2].t == V_OBJ) {
-            Value lv = get_property(vm, argv[2], "length");
-            if (lv.t != V_UNDEF && lv.t != V_NULL) {
-                int req = (int)value_to_number(lv);
-                if (req == 0) { free(raw); free(alg); return crypto_reject(vm, p, "DataError", "HmacImportParams.length cannot be 0"), 1; }
-                if (req != (int)(n * 8)) { free(raw); free(alg); return crypto_reject(vm, p, "DataError", "Invalid key length"), 1; }
-            }
-        }
+        if (has_lv0 && req0 != (int)(n * 8)) { free(raw); free(alg); return crypto_reject(vm, p, "DataError", "Invalid key length"), 1; }
     } else {
         if (!raw || !(n == 16 || n == 24 || n == 32)) { free(raw); free(alg); return crypto_reject(vm, p, "DataError", "Invalid key length"), 1; }
     }
@@ -5073,7 +5189,7 @@ static int secret_import_jwk(VM *vm, Obj *p, int argc, Value *argv, char *fmt, c
             if (!as || strcmp(as, want)) { free(as); free(raw); free(alg); return crypto_reject(vm, p, "DataError", "JWK \"alg\" does not match the requested algorithm"), 1; }
             free(as);
         }
-    } else {
+    } else if (hashw >= 0 && hashw <= 3) {
         Value av = get_property(vm, jv, "alg");
         if (av.t != V_UNDEF && av.t != V_NULL) {
             char *as = value_to_cstring(vm, av);
@@ -5238,10 +5354,45 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
     if (id == B_SUBTLE_DIGEST) {
         if (argc < 2) return crypto_reject(vm, p, "TypeError", "Failed to execute 'digest' on 'SubtleCrypto': 2 arguments required");
         char *up = crypto_alg_upper(vm, argv[0]);
+        if (!strcmp(up, "KT128") || !strcmp(up, "KT256")) {
+            int is256 = !strcmp(up, "KT256");
+            free(up);
+            Value olv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "outputLength") : v_undef();
+            if (olv.t == V_UNDEF)
+                return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: passed algorithm cannot be converted to 'KangarooTwelveParams' because 'outputLength' is required in 'KangarooTwelveParams'.");
+            double ld = value_to_number(olv);
+            if (ld != ld || (ld - ld) != 0)
+                return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: outputLength in passed algorithm is not a finite number.");
+            if (ld < 0 || ld > 4294967295.0)
+                return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: outputLength in passed algorithm is outside the expected range of 0 to 4294967295.");
+            unsigned int ol = (unsigned int)ld;
+            if (ol == 0 || (ol % 8) != 0)
+                return crypto_reject(vm, p, "OperationError", "Invalid KangarooTwelveParams outputLength");
+            size_t obytes = (size_t)(ol / 8);
+            unsigned char *cust = NULL; size_t cn = 0;
+            Value cv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "customization") : v_undef();
+            if (cv.t != V_UNDEF) {
+                cust = crypto_bs_copy(cv, &cn);
+                if (!cust) return crypto_reject(vm, p, "TypeError", "Failed to normalize algorithm: customization in passed algorithm is not instance of ArrayBuffer, Buffer, TypedArray, or DataView.");
+                if (cn > 512) { free(cust); return crypto_reject(vm, p, "OperationError", "KangarooTwelveParams.customization must be at most 512 bytes"); }
+            }
+            size_t dn = 0; unsigned char *data = crypto_bs_copy(argv[1], &dn);
+            if (!data) { free(cust); return crypto_reject(vm, p, "TypeError", "Failed to execute 'digest' on 'SubtleCrypto': 2nd argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView."); }
+            unsigned char *ob = (unsigned char *)malloc(obytes ? obytes : 1);
+            if (!ob || !kt_hash(is256, data, dn, cust, cn, ob, obytes)) {
+                free(ob); free(data); free(cust);
+                return crypto_reject(vm, p, "OperationError", "The operation failed for an operation-specific reason");
+            }
+            free(data); free(cust);
+            Value out = ab_from_bytes(vm, (const char *)ob, (int)obytes);
+            free(ob);
+            promise_settle(vm, p, 1, out);
+            return v_obj(p);
+        }
         int w = crypto_hash_id(up); free(up);
         if (w < 0) return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name");
         size_t n = 0; unsigned char *data = crypto_bs_copy(argv[1], &n);
-        if (!data) return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'");
+        if (!data) return crypto_reject(vm, p, "TypeError", "Failed to execute 'digest' on 'SubtleCrypto': 2nd argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView.");
         unsigned char dig[64]; size_t dlen = 0;
         crypto_hash_bytes(w, data, n, dig, &dlen);
         free(data);
@@ -5267,10 +5418,11 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
             Value hv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "hash") : v_undef();
             if (hv.t == V_UNDEF) { free(alg); return crypto_reject(vm, p, "TypeError", "HmacKeyGenParams.hash is required"); }
             char canon[16]; int hw = crypto_hash_from_value(vm, hv, canon);
-            if (hw < 0) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"); }
+            if (hw < 0) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"); }
             int bits = crypto_hash_block_bits(hw);
             if (argv[0].t == V_OBJ) {
                 Value lv = get_property(vm, argv[0], "length");
+                if (hw >= 4 && (lv.t == V_UNDEF || lv.t == V_NULL)) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Explicit algorithm length member is required"); }
                 if (lv.t != V_UNDEF && lv.t != V_NULL) {
                     double dn = value_to_number(lv);
                     if (!(dn >= 0) || dn != (double)(int)dn) { free(alg); return crypto_reject(vm, p, "OperationError", "HmacKeyGenParams.length is invalid"); }
@@ -5363,15 +5515,15 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
             Value hv = argv[2].t == V_OBJ ? get_property(vm, argv[2], "hash") : v_undef();
             if (hv.t == V_UNDEF) { free(raw); free(fmt); free(alg); return crypto_reject(vm, p, "TypeError", "HmacImportParams.hash is required"); }
             char canon[16]; hw = crypto_hash_from_value(vm, hv, canon);
-            if (hw < 0) { free(raw); free(fmt); free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"); }
+            if (hw < 0) { free(raw); free(fmt); free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"); }
+            Value lv0 = argv[2].t == V_OBJ ? get_property(vm, argv[2], "length") : v_undef();
+            int has_lv0 = (lv0.t != V_UNDEF && lv0.t != V_NULL);
+            int req0 = has_lv0 ? (int)value_to_number(lv0) : 0;
+            if (has_lv0 && req0 == 0) { free(raw); free(fmt); free(alg); return crypto_reject(vm, p, "DataError", "HmacImportParams.length cannot be 0"); }
             if (n == 0) { free(raw); free(fmt); free(alg); return crypto_reject(vm, p, "DataError", "Zero-length key is not supported"); }
-            if (argv[2].t == V_OBJ) {
-                Value lv = get_property(vm, argv[2], "length");
-                if (lv.t != V_UNDEF && lv.t != V_NULL) {
-                    int req = (int)value_to_number(lv);
-                    if (req != (int)(n * 8)) { free(raw); free(fmt); free(alg); return crypto_reject(vm, p, "DataError", "Invalid key length"); }
-                    bits = req;
-                }
+            if (has_lv0) {
+                if (req0 != (int)(n * 8)) { free(raw); free(fmt); free(alg); return crypto_reject(vm, p, "DataError", "Invalid key length"); }
+                bits = req0;
             }
             if (!crypto_parse_usages(vm, argv[4], hmac_usage, 0, &usages, &ename, &emsg)) { free(raw); free(fmt); free(alg); return crypto_reject(vm, p, ename, emsg); }
         } else if (!strcmp(alg, "AES-GCM") || !strcmp(alg, "AES-CBC") || !strcmp(alg, "AES-CTR")) {
@@ -5556,7 +5708,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
             Value hv = get_property(vm, argv[0], "hash");
             if (hv.t == V_UNDEF) return crypto_reject(vm, p, "TypeError", "HkdfParams.hash is required");
             char canon[16]; int hw = crypto_hash_from_value(vm, hv, canon);
-            if (hw < 0) return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm");
+            if (hw < 0) return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name");
             size_t saltn = 0, infon = 0;
             unsigned char *salt = NULL, *info = NULL;
             Value saltv = get_property(vm, argv[0], "salt");
@@ -5580,8 +5732,13 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
                     Value dhv = dv.t == V_OBJ ? get_property(vm, dv, "hash") : v_undef();
                     if (dhv.t == V_UNDEF) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, "TypeError", "HmacKeyParams.hash is required"); }
                     derived_hash = crypto_hash_from_value(vm, dhv, canon);
-                    if (derived_hash < 0) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"); }
+                    if (derived_hash < 0) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"); }
                     outbits = crypto_hash_block_bits(derived_hash);
+                    if (derived_hash >= 4) {
+                        Value lv0 = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
+                        if (lv0.t == V_UNDEF || lv0.t == V_NULL) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, "NotSupportedError", "Explicit algorithm length member is required"); }
+                        if (value_to_number(lv0) == 0) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, "TypeError", "The property 'algorithm.length' must not be zero. Received 0"); }
+                    }
                     if (dv.t == V_OBJ) {
                         Value lv = get_property(vm, dv, "length");
                         if (lv.t != V_UNDEF && lv.t != V_NULL) {
@@ -5645,7 +5802,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         Value hv = get_property(vm, argv[0], "hash");
         if (hv.t == V_UNDEF) { free(salt); return crypto_reject(vm, p, "TypeError", "Pbkdf2Params.hash is required"); }
         char canon[16]; int hw = crypto_hash_from_value(vm, hv, canon);
-        if (hw < 0) { free(salt); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"); }
+        if (hw < 0) { free(salt); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"); }
         size_t kn = 0; unsigned char *keyraw = crypto_key_raw_copy(argv[1], &kn);
         if (!keyraw) { free(salt); return crypto_reject(vm, p, "InvalidAccessError", "Invalid PBKDF2 base key"); }
         int outbits = 0, derived_hash = -1;
@@ -5663,8 +5820,13 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
                 Value dhv = dv.t == V_OBJ ? get_property(vm, dv, "hash") : v_undef();
                 if (dhv.t == V_UNDEF) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, "TypeError", "HmacKeyParams.hash is required"); }
                 derived_hash = crypto_hash_from_value(vm, dhv, canon);
-                if (derived_hash < 0) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"); }
+                if (derived_hash < 0) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"); }
                 outbits = crypto_hash_block_bits(derived_hash);
+                if (derived_hash >= 4) {
+                    Value lv0 = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
+                    if (lv0.t == V_UNDEF || lv0.t == V_NULL) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, "NotSupportedError", "Explicit algorithm length member is required"); }
+                    if (value_to_number(lv0) == 0) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, "TypeError", "The property 'algorithm.length' must not be zero. Received 0"); }
+                }
                 if (dv.t == V_OBJ) {
                     Value lv = get_property(vm, dv, "length");
                     if (lv.t != V_UNDEF && lv.t != V_NULL) {
@@ -5783,7 +5945,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
             Value hv = outalg.t == V_OBJ ? get_property(vm, outalg, "hash") : v_undef();
             if (hv.t == V_UNDEF) { free(ualg); free(plain); return crypto_reject(vm, p, "TypeError", "HmacImportParams.hash is required"); }
             char canon[16]; uhw = crypto_hash_from_value(vm, hv, canon);
-            if (uhw < 0) { free(ualg); free(plain); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"); }
+            if (uhw < 0) { free(ualg); free(plain); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"); }
             if (on == 0) { free(ualg); free(plain); return crypto_reject(vm, p, "DataError", "Zero-length key is not supported"); }
             if (outalg.t == V_OBJ) {
                 Value lv = get_property(vm, outalg, "length");
