@@ -1893,6 +1893,10 @@ static Value mod_cjs_require_resolve_native(VM *vm, int argc, Value *argv) {
 static Value mod_node_builtin_exports(VM *vm, const char *spec);
 static int mod_is_node_builtin(const char *spec);
 static const char *mod_node_builtin_name(const char *spec);
+static Value modfs_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static void modfs_augment_module(VM *vm, Obj *f);
+static void modfs_augment_promises(VM *vm, Obj *p);
+static Value modfs_sync_general(VM *vm, const char *name, int argc, Value *argv);
 
 static Value modn_new_fn(const char *name, double mode) {
     Value fv = make_native_value(B_NODE_BUILTIN, name);
@@ -1921,6 +1925,8 @@ static const char *modn_err_code(int e) {
         case ENOTDIR: return "ENOTDIR"; case EISDIR: return "EISDIR"; case EPERM: return "EPERM";
         case ENOTEMPTY: return "ENOTEMPTY"; case EINVAL: return "EINVAL"; case ENOSPC: return "ENOSPC";
         case EMFILE: return "EMFILE"; case ENAMETOOLONG: return "ENAMETOOLONG"; case EROFS: return "EROFS";
+        case EBADF: return "EBADF"; case EAGAIN: return "EAGAIN"; case EBUSY: return "EBUSY";
+        case ENODEV: return "ENODEV"; case EPIPE: return "EPIPE"; case EIO: return "EIO"; case ENOSYS: return "ENOSYS";
         default: return "EIO";
     }
 }
@@ -2235,6 +2241,7 @@ static Obj *modn_make_fs(VM *vm) {
     obj_set(c, "COPYFILE_EXCL", v_num(1)); obj_set(c, "COPYFILE_FICLONE", v_num(2));
     obj_set(f, "constants", v_obj(c));
     obj_set(f, "F_OK", v_num(0)); obj_set(f, "R_OK", v_num(4)); obj_set(f, "W_OK", v_num(2)); obj_set(f, "X_OK", v_num(1));
+    modfs_augment_module(vm, f);
     return f;
 }
 static Obj *modn_make_os(VM *vm) {
@@ -2291,6 +2298,7 @@ static Obj *modn_make_fs_promises(VM *vm) {
     Obj *p = obj_new(OBJ_OBJECT);
     const char *names[] = {"readFile","writeFile","appendFile","mkdir","rmdir","rm","unlink","rename","copyFile","realpath","stat","lstat","readdir","mkdtemp","chmod","access","truncate","readlink","symlink",NULL};
     for (int i = 0; names[i]; i++) modn_def(p, names[i], 7000);
+    modfs_augment_promises(vm, p);
     return p;
 }
 static Value modn_event_key(const char *ev, char *buf, size_t cap) {
@@ -6338,6 +6346,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         return v_bool(k == want);
     }
     /* extra Node modules (timers/readline/punycode/diagnostics_channel/perf_hooks) */
+    if (mode >= 13500 && mode < 13700) return modfs_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13300 && mode < 13400) return modko_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13200 && mode < 13300) return modcc_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13000 && mode < 13200) return modcm_native(vm, thisv, argc, argv, mode, name, fn);
@@ -6735,6 +6744,14 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
             return v_undef();
         }
         return v_undef();
+    }
+    /* fs extra sync functions (fd ops / cp / glob / statfs / opendir / vectors) */
+    if (mode == 0) {
+        const char *fsg_names[] = {"openSync","readSync","writeSync","closeSync","fstatSync","fsyncSync","fdatasyncSync",
+            "ftruncateSync","fchmodSync","fchownSync","futimesSync","utimesSync","lutimesSync","chownSync","lchownSync",
+            "lchmodSync","linkSync","statfsSync","opendirSync","cpSync","globSync","readvSync","writevSync",NULL};
+        for (int fi = 0; fsg_names[fi]; fi++)
+            if (!strcmp(name, fsg_names[fi])) return modfs_sync_general(vm, name, argc, argv);
     }
     /* fs */
     if (!strcmp(name, "readFileSync")) {
@@ -7247,3 +7264,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_crypto_more.inc.c"
 #include "node_crypto_keyobject.inc.c"
 #include "node_crypto_cipher.inc.c"
+#include "node_fs_extra.inc.c"
