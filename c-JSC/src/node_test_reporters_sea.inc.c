@@ -7,7 +7,7 @@ typedef struct TrNode {
     int pass, fail, skip, todo, disabled;
     double dur;
     int has_dur;
-    char *errmsg, *errstack, *errcode;
+    char *errmsg, *errstack, *errcode, *loc;
     struct TrNode **kids;
     int nkids, kcap;
 } TrNode;
@@ -25,7 +25,7 @@ static void tr_node_add(TrNode *p, TrNode *c) {
 static void tr_node_free(TrNode *n) {
     if (!n) return;
     for (int i = 0; i < n->nkids; i++) tr_node_free(n->kids[i]);
-    free(n->kids); free(n->name); free(n->errmsg); free(n->errstack); free(n->errcode); free(n);
+    free(n->kids); free(n->name); free(n->errmsg); free(n->errstack); free(n->errcode); free(n->loc); free(n);
 }
 static char *tr_js_str(VM *vm, Value o, const char *key) {
     if (o.t != V_OBJ || !o.u.o) return NULL;
@@ -114,6 +114,22 @@ static TrNode *tr_parse_events(VM *vm, Value source) {
                 nd->kind = 1;
             }
             if (nm && !nd->name[0]) { free(nd->name); nd->name = xstrdup(nm); }
+            /* capture location for TAP failure metadata */
+            {
+                Value lv = get_property(vm, data, "line");
+                if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); lv = v_undef(); }
+                if (lv.t == V_NUM) {
+                    char *fl = tr_js_str(vm, data, "file");
+                    Value cv = get_property(vm, data, "column");
+                    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); cv = v_undef(); }
+                    int ln = (int)lv.u.n, col = cv.t == V_NUM ? (int)cv.u.n : 0;
+                    char lb[512];
+                    if (fl && fl[0]) snprintf(lb, sizeof(lb), "%s:%d:%d", fl, ln, col);
+                    else snprintf(lb, sizeof(lb), "%d:%d", ln, col);
+                    free(nd->loc); nd->loc = xstrdup(lb);
+                    free(fl);
+                }
+            }
             int hasd = 0; double du = tr_js_num(vm, details, "duration_ms", &hasd);
             if (!hasd) du = tr_js_num(vm, data, "duration_ms", &hasd);
             nd->dur = du; nd->has_dur = hasd;
@@ -223,6 +239,7 @@ static void tr_tap_result(VM *vm, Buf *b, TrNode *ch, int depth, int *nump) {
     buf_append(b, "---\n");
     tr_yaml_line(b, yi, "type", ch->kind == 0 ? "suite" : "test");
     if (ch->fail) {
+        if (ch->loc) tr_yaml_line(b, yi, "location", ch->loc);
         if (ch->errmsg) tr_yaml_line(b, yi, "message", ch->errmsg);
         if (ch->errstack) {
             for (int i = 0; i < yi; i++) buf_putc(b, ' ');
@@ -294,6 +311,7 @@ static void tr_spec_out(Buf *b, TrNode *root, int depth) {
 static Obj *g_tr_iter_proto = NULL;
 static Obj *g_tr_module = NULL;
 static Obj *g_sea_module = NULL;
+static Obj *g_lcov_proto = NULL;
 static Value tr_make_reporter(VM *vm, Obj *chunks) {
     if (!g_tr_iter_proto) {
         Obj *p = obj_new(OBJ_OBJECT); p->proto = vm->object_proto;
@@ -323,6 +341,15 @@ static Value tr_make_async_result(VM *vm, Value val, int done) {
     Obj *p = promise_new(vm); promise_resolve_value(vm, p, v_obj(r));
     return v_obj(p);
 }
+static void tr_inspect_str(Buf *b, const char *s) {
+    for (const char *p = s ? s : ""; *p; p++) {
+        if (*p == '\n') buf_append(b, "\\n");
+        else if (*p == '\r') buf_append(b, "\\r");
+        else if (*p == '\t') buf_append(b, "\\t");
+        else if (*p == '\\' || *p == '\'') { buf_putc(b, '\\'); buf_putc(b, *p); }
+        else buf_putc(b, *p);
+    }
+}
 static Value tr_report_native(VM *vm, int argc, Value *argv, int kind) {
     Value source = argc > 0 ? argv[0] : v_undef();
     TrNode *root = tr_parse_events(vm, source);
@@ -346,9 +373,9 @@ static Value tr_report_native(VM *vm, int argc, Value *argv, int kind) {
             while (sp > 0) { TrNode *n = st[--sp]; if (!n) continue;
                 if (n->kind == 1 && n->fail) {
                     buf_append(&b, "✖ "); buf_append(&b, n->name); buf_putc(&b, '\n');
-                    buf_append(&b, "  { message: '"); buf_append(&b, n->errmsg ? n->errmsg : "failed");
-                    buf_append(&b, "', stack: '"); buf_append(&b, n->errstack ? n->errstack : "");
-                    buf_append(&b, "', code: '"); buf_append(&b, n->errcode ? n->errcode : "ERR_ASSERTION");
+                    buf_append(&b, "  { message: '"); tr_inspect_str(&b, n->errmsg ? n->errmsg : "failed");
+                    buf_append(&b, "', stack: '"); tr_inspect_str(&b, n->errstack ? n->errstack : "");
+                    buf_append(&b, "', code: '"); tr_inspect_str(&b, n->errcode ? n->errcode : "ERR_ASSERTION");
                     buf_append(&b, "' }\n\n");
                 }
                 for (int i = n->nkids - 1; i >= 0; i--) if (sp < 256) st[sp++] = n->kids[i];
@@ -370,10 +397,134 @@ static Value tr_report_native(VM *vm, int argc, Value *argv, int kind) {
     tr_node_free(root);
     return tr_finish_buf(vm, &b);
 }
+static const char *tr_rel_path(const char *base, const char *target, char *out, size_t outsz) {
+    if (!target) target = "";
+    if (!base || !base[0]) { snprintf(out, outsz, "%s", target); return out; }
+    size_t bl = strlen(base);
+    while (bl > 1 && base[bl - 1] == '/') bl--;
+    if (!strncmp(base, target, bl) && target[bl] == '/') { snprintf(out, outsz, "%s", target + bl + 1); return out; }
+    if (!strcmp(base, target)) { snprintf(out, outsz, "%s", ""); return out; }
+    snprintf(out, outsz, "%s", target);
+    return out;
+}
+static void tr_lcov_emit(VM *vm, Buf *b, Value ev) {
+    if (ev.t != V_OBJ || !ev.u.o) return;
+    char *type = tr_js_str(vm, ev, "type");
+    if (!type || strcmp(type, "test:coverage")) { free(type); return; }
+    free(type);
+    Value data = get_property(vm, ev, "data");
+    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); return; }
+    Value summary = get_property(vm, data, "summary");
+    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); return; }
+    char *wd = tr_js_str(vm, summary, "workingDirectory");
+    Value files = get_property(vm, summary, "files");
+    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); free(wd); return; }
+    Obj *fa = files.t == V_OBJ ? files.u.o : NULL;
+    if (!fa || fa->type != OBJ_ARRAY) { free(wd); return; }
+    buf_append(b, "TN:\n");
+    char num[64], rel[1024];
+    for (int fi = 0; fi < fa->len; fi++) {
+        Value fv = fa->items[fi];
+        if (fv.t != V_OBJ || !fv.u.o) continue;
+        char *fp = tr_js_str(vm, fv, "path");
+        tr_rel_path(wd, fp, rel, sizeof(rel));
+        buf_append(b, "SF:"); buf_append(b, rel); buf_putc(b, '\n');
+        free(fp);
+        Value fns = get_property(vm, fv, "functions");
+        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); break; }
+        Obj *fna = fns.t == V_OBJ ? fns.u.o : NULL;
+        size_t fnda_pos = b->len;
+        int fn_count = (fna && fna->type == OBJ_ARRAY) ? fna->len : 0;
+        for (int j = 0; j < fn_count; j++) {
+            Value fnv = fna->items[j];
+            if (fnv.t != V_OBJ || !fnv.u.o) continue;
+            char *nm = tr_js_str(vm, fnv, "name");
+            int line = (int)tr_js_num(vm, fnv, "line", NULL);
+            int cnt = (int)tr_js_num(vm, fnv, "count", NULL);
+            snprintf(num, sizeof(num), "FN:%d,", line); buf_append(b, num);
+            if (nm && nm[0]) buf_append(b, nm); else { snprintf(num, sizeof(num), "anonymous_%d", j); buf_append(b, num); }
+            buf_putc(b, '\n');
+            /* collect FNDA after all FN lines */
+            free(nm);
+            /* temporary append into tail buffer */ 
+            (void)cnt;
+        }
+        /* second pass for FNDA preserving exact order */
+        for (int j = 0; j < fn_count; j++) {
+            Value fnv = fna->items[j];
+            if (fnv.t != V_OBJ || !fnv.u.o) continue;
+            char *nm = tr_js_str(vm, fnv, "name");
+            int cnt = (int)tr_js_num(vm, fnv, "count", NULL);
+            snprintf(num, sizeof(num), "FNDA:%d,", cnt); buf_append(b, num);
+            if (nm && nm[0]) buf_append(b, nm); else { snprintf(num, sizeof(num), "anonymous_%d", j); buf_append(b, num); }
+            buf_putc(b, '\n'); free(nm);
+        }
+        (void)fnda_pos;
+        int tf = (int)tr_js_num(vm, fv, "totalFunctionCount", NULL);
+        int cf = (int)tr_js_num(vm, fv, "coveredFunctionCount", NULL);
+        snprintf(num, sizeof(num), "FNF:%d\nFNH:%d\n", tf, cf); buf_append(b, num);
+        Value brs = get_property(vm, fv, "branches");
+        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); break; }
+        Obj *bra = brs.t == V_OBJ ? brs.u.o : NULL;
+        int br_count = (bra && bra->type == OBJ_ARRAY) ? bra->len : 0;
+        for (int j = 0; j < br_count; j++) {
+            Value brv = bra->items[j];
+            if (brv.t != V_OBJ || !brv.u.o) continue;
+            int line = (int)tr_js_num(vm, brv, "line", NULL);
+            int cnt = (int)tr_js_num(vm, brv, "count", NULL);
+            snprintf(num, sizeof(num), "BRDA:%d,%d,0,%d\n", line, j, cnt); buf_append(b, num);
+        }
+        int tb = (int)tr_js_num(vm, fv, "totalBranchCount", NULL);
+        int cb = (int)tr_js_num(vm, fv, "coveredBranchCount", NULL);
+        snprintf(num, sizeof(num), "BRF:%d\nBRH:%d\n", tb, cb); buf_append(b, num);
+        Value lns = get_property(vm, fv, "lines");
+        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); break; }
+        Obj *la = lns.t == V_OBJ ? lns.u.o : NULL;
+        int ln_count = (la && la->type == OBJ_ARRAY) ? la->len : 0;
+        int *lno = (int *)xmalloc(sizeof(int) * (size_t)(ln_count > 0 ? ln_count : 1));
+        int *lcnt = (int *)xmalloc(sizeof(int) * (size_t)(ln_count > 0 ? ln_count : 1));
+        int n = 0;
+        for (int j = 0; j < ln_count; j++) {
+            Value lv = la->items[j];
+            if (lv.t != V_OBJ || !lv.u.o) continue;
+            int line = (int)tr_js_num(vm, lv, "line", NULL);
+            int cnt = (int)tr_js_num(vm, lv, "count", NULL);
+            int k = n++;
+            lno[k] = line; lcnt[k] = cnt;
+            while (k > 0 && lno[k - 1] > lno[k]) { int t1 = lno[k - 1]; lno[k - 1] = lno[k]; lno[k] = t1; int t2 = lcnt[k - 1]; lcnt[k - 1] = lcnt[k]; lcnt[k] = t2; k--; }
+        }
+        for (int j = 0; j < n; j++) { snprintf(num, sizeof(num), "DA:%d,%d\n", lno[j], lcnt[j]); buf_append(b, num); }
+        free(lno); free(lcnt);
+        int tl = (int)tr_js_num(vm, fv, "totalLineCount", NULL);
+        int cl = (int)tr_js_num(vm, fv, "coveredLineCount", NULL);
+        snprintf(num, sizeof(num), "LH:%d\nLF:%d\nend_of_record\n", cl, tl); buf_append(b, num);
+    }
+    free(wd);
+}
 static Value tr_lcov_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn) {
     (void)thisv; (void)argc; (void)argv; (void)mode; (void)name; (void)fn;
-    Buf b; buf_init(&b);
-    return tr_finish_buf(vm, &b);
+    if (!g_lcov_proto) {
+        Obj *p = obj_new(OBJ_OBJECT); p->proto = vm->object_proto;
+        obj_set(p, "next", modn_new_fn("next", 15260));
+        obj_set(p, "return", modn_new_fn("return", 15261));
+        obj_set(p, "throw", modn_new_fn("throw", 15261));
+        obj_set(p, "write", modn_new_fn("write", 15265));
+        obj_set(p, "end", modn_new_fn("end", 15266));
+        obj_set(p, "pipe", modn_new_fn("pipe", 15267));
+        obj_set(p, "Symbol.\037asyncIterator", modx_fn(vm, "[Symbol.asyncIterator]", 15262, v_undef()));
+        g_lcov_proto = p;
+    }
+    Obj *it = obj_new(OBJ_OBJECT); it->proto = g_lcov_proto;
+    it->helper_items = v_obj(obj_new(OBJ_OBJECT));
+    obj_set(it->helper_items.u.o, "\001chunks", v_obj(obj_new(OBJ_ARRAY)));
+    obj_set(it->helper_items.u.o, "\001idx", v_num(0));
+    obj_set(it, "_events", v_obj(obj_new(OBJ_OBJECT)));
+    obj_set(it, "_readableState", v_obj(obj_new(OBJ_OBJECT)));
+    obj_set(it, "_writableState", v_obj(obj_new(OBJ_OBJECT)));
+    obj_set(it, "allowHalfOpen", v_bool(0));
+    obj_set(it, "_maxListeners", v_num(10));
+    obj_set(it, "_eventsCount", v_num(0));
+    return v_obj(it);
 }
 static Value mtrs_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn) {
     (void)thisv; (void)name; (void)fn;
@@ -390,6 +541,19 @@ static Value mtrs_native(VM *vm, Value thisv, int argc, Value *argv, double mode
     }
     if (mode >= 15261 && mode < 15262) return tr_make_async_result(vm, v_undef(), 1);
     if (mode >= 15262 && mode < 15263) return thisv;
+    if (mode >= 15265 && mode < 15266) { /* lcov write */
+        if (thisv.t != V_OBJ || !thisv.u.o) return v_bool(0);
+        Obj *h = thisv.u.o->helper_items.t == V_OBJ ? thisv.u.o->helper_items.u.o : NULL;
+        if (!h) return v_bool(0);
+        Value chunks = obj_get(h, "\001chunks");
+        Obj *arr = chunks.t == V_OBJ ? chunks.u.o : NULL;
+        Buf b; buf_init(&b);
+        if (argc > 0 && argv) tr_lcov_emit(vm, &b, argv[0]);
+        if (b.len > 0) { char *txt = buf_take(&b); if (txt && arr) array_push_raw(arr, v_str(txt)); free(txt); }
+        else free(b.data);
+        return v_bool(1);
+    }
+    if (mode >= 15266 && mode < 15268) return thisv;
     if (mode >= 15270 && mode < 15280) { /* sea methods */
         if (mode >= 15270 && mode < 15271) return v_bool(0);
         char msg[] = "Operation cannot be invoked when not in a single-executable application";
@@ -399,6 +563,7 @@ static Value mtrs_native(VM *vm, Value thisv, int argc, Value *argv, double mode
     return v_undef();
 }
 static void mtrs_gc_mark(void) {
+    if (g_lcov_proto) gc_mark_obj(g_lcov_proto);
     if (g_tr_iter_proto) gc_mark_obj(g_tr_iter_proto);
     if (g_tr_module) gc_mark_obj(g_tr_module);
     if (g_sea_module) gc_mark_obj(g_sea_module);
@@ -411,9 +576,6 @@ static Obj *mtr_make_reporters_module(VM *vm) {
     Value spec = modx_fn(vm, "value", 15203, v_undef()); function_define_meta(spec.t == V_OBJ ? spec.u.o : NULL, "value", 0); obj_set(m, "spec", spec);
     Value tap = modn_new_fn("tapReporter", 15201); function_define_meta(tap.t == V_OBJ ? tap.u.o : NULL, "tapReporter", 1); obj_set(m, "tap", tap);
     Value lv = tr_lcov_native(vm, v_undef(), 0, NULL, 0, "", NULL);
-    Obj *lc = lv.u.o;
-    obj_set(lc, "pipe", modn_new_fn("pipe", 15261));
-    obj_set(lc, "write", modn_new_fn("write", 15261));
     obj_set(m, "lcov", lv);
     g_tr_module = m;
     return m;
