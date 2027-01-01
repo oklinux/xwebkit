@@ -2281,6 +2281,11 @@ static Obj *mdce_make_module(VM *vm);
 static Value mdce_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *mahx_make_module(VM *vm);
 static Value mahx_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Obj *mdmn_make_module(VM *vm);
+static Value mdmn_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value modn_events_emit_raw(VM *vm, Value thisv, int argc, Value *argv);
+static int mdmn_emit_hook(VM *vm, Value thisv, int argc, Value *argv, Value *out);
+static void mdmn_ee_init(VM *vm, Obj *self);
 static Obj *modmore_make_tty(VM *vm);
 static Obj *modmore_make_domain(VM *vm);
 static Obj *modmore_make_stream_web(VM *vm);
@@ -2438,20 +2443,9 @@ static int modn_events_remove_one(VM *vm, Value thisv, const char *kb, Value lis
     }
     return 0;
 }
-static Value modn_events_method(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name) {
-    if (!strcmp(name, "on") || !strcmp(name, "addListener") || !strcmp(name, "off") || !strcmp(name, "removeListener")) {
-        if (!strcmp(name, "on") || !strcmp(name, "addListener")) return modn_events_add(vm, thisv, argc, argv, 0, 0);
-        if (argc < 2 || !modn_event_listener_ok(argv[1])) { vm_throw_type(vm, "The \"listener\" argument must be of type function"); return v_undef(); }
-        char *type = modn_arg(vm, argc, argv, 0); char kb[128]; modn_event_key(type, kb, sizeof(kb)); free(type);
-        modn_events_remove_one(vm, thisv, kb, argv[1], 0);
-        return thisv;
-    }
-    if (!strcmp(name, "once") || !strcmp(name, "prependOnceListener") || !strcmp(name, "prependListener")) {
-        if (!strcmp(name, "once")) return modn_events_add(vm, thisv, argc, argv, 1, 0);
-        if (!strcmp(name, "prependOnceListener")) return modn_events_add(vm, thisv, argc, argv, 1, 1);
-        return modn_events_add(vm, thisv, argc, argv, 0, 1);
-    }
-    if (!strcmp(name, "emit")) {
+static Value modn_events_emit_raw(VM *vm, Value thisv, int argc, Value *argv) {
+    if (!(argc > 0)) return v_bool(0);
+
         char *type = modn_arg(vm, argc, argv, 0); char kb[128]; modn_event_key(type, kb, sizeof(kb));
         Obj *evs = modn_events_obj(vm, thisv, 0);
         if (!evs) {
@@ -2485,6 +2479,25 @@ static Value modn_events_method(VM *vm, Value thisv, int argc, Value *argv, doub
         }
         free(snap);
         return vm_stopped(vm) ? v_undef() : v_bool(1);
+    return vm_stopped(vm) ? v_undef() : v_bool(1);
+}
+static Value modn_events_method(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name) {
+    if (!strcmp(name, "on") || !strcmp(name, "addListener") || !strcmp(name, "off") || !strcmp(name, "removeListener")) {
+        if (!strcmp(name, "on") || !strcmp(name, "addListener")) return modn_events_add(vm, thisv, argc, argv, 0, 0);
+        if (argc < 2 || !modn_event_listener_ok(argv[1])) { vm_throw_type(vm, "The \"listener\" argument must be of type function"); return v_undef(); }
+        char *type = modn_arg(vm, argc, argv, 0); char kb[128]; modn_event_key(type, kb, sizeof(kb)); free(type);
+        modn_events_remove_one(vm, thisv, kb, argv[1], 0);
+        return thisv;
+    }
+    if (!strcmp(name, "once") || !strcmp(name, "prependOnceListener") || !strcmp(name, "prependListener")) {
+        if (!strcmp(name, "once")) return modn_events_add(vm, thisv, argc, argv, 1, 0);
+        if (!strcmp(name, "prependOnceListener")) return modn_events_add(vm, thisv, argc, argv, 1, 1);
+        return modn_events_add(vm, thisv, argc, argv, 0, 1);
+    }
+    if (!strcmp(name, "emit")) {
+        Value hret = v_undef();
+        if (mdmn_emit_hook(vm, thisv, argc, argv, &hret)) return hret;
+        return modn_events_emit_raw(vm, thisv, argc, argv);
     }
     if (!strcmp(name, "listeners") || !strcmp(name, "rawListeners")) {
         char *type = modn_arg(vm, argc, argv, 0); char kb[128]; modn_event_key(type, kb, sizeof(kb)); free(type);
@@ -6397,7 +6410,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     else if (!strcmp(name, "vm")) exp = mve2_finalize_vm_module(vm, modmore_make_vm(vm));
     else if (!strcmp(name, "v8")) exp = mv8x_make_module(vm);
     else if (!strcmp(name, "tty")) exp = modmore_make_tty(vm);
-    else if (!strcmp(name, "domain")) exp = modmore_make_domain(vm);
+    else if (!strcmp(name, "domain")) exp = mdmn_make_module(vm);
     else if (!strcmp(name, "stream/web")) exp = modmore_make_stream_web(vm);
     else if (!strcmp(name, "async_hooks")) exp = mahx_make_module(vm);
     else if (!strcmp(name, "console")) exp = mctr_make_console_module(vm);
@@ -6734,6 +6747,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 16200 && mode < 16300) return mph_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 16300 && mode < 16400) return mdce_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 16400 && mode < 16500) return mahx_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 16500 && mode < 16600) return mdmn_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15300 && mode < 15400) return mnetx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12000 && mode < 12200) return modnet_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 11000 && mode < 11200) return modc_native(vm, thisv, argc, argv, mode, name, fn);
@@ -6878,6 +6892,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
             if (pv.t == V_OBJ && pv.u.o) self->proto = pv.u.o;
             if (thisv.t == V_OBJ && thisv.u.o && vm->native_constructing) self = thisv.u.o;
             modn_events_obj(vm, v_obj(self), 1);
+            mdmn_ee_init(vm, self);
             return v_obj(self);
         }
         return modn_events_method(vm, thisv, argc, argv, mode, name);
@@ -7742,3 +7757,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_perf_hooks_extra.inc.c"
 #include "node_diagnostics_channel_extra.inc.c"
 #include "node_async_hooks_extra.inc.c"
+#include "node_domain_extra.inc.c"
