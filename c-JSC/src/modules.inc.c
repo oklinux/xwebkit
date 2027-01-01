@@ -2219,6 +2219,8 @@ static Value mte_native(VM *vm, Value thisv, int argc, Value *argv, double mode,
 static Obj *mte_make_module(VM *vm);
 static Value mw_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value ninsp_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value mth_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Obj *mth_make_module(VM *vm, const char *name);
 static Obj *ninsp_make_module(VM *vm, int promises);
 static Value msw_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Value msw_ctor_value(VM *vm);
@@ -2254,7 +2256,7 @@ static Obj *modn_get_builtin_map(VM *vm) {
 static const char *mod_node_builtin_name(const char *spec) {
     if (!spec) return NULL;
     if (!strncmp(spec, "node:", 5)) spec += 5;
-    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events","wasi","_stream_readable","_stream_writable","_stream_duplex","_stream_transform","_stream_passthrough","_http_agent","_http_client","_http_common","_http_incoming","_http_outgoing","_http_server","inspector","inspector/promises","_stream_wrap",NULL};
+    static const char *names[] = {"fs","path","url","os","module","process","fs/promises","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events","wasi","_stream_readable","_stream_writable","_stream_duplex","_stream_transform","_stream_passthrough","_http_agent","_http_client","_http_common","_http_incoming","_http_outgoing","_http_server","inspector","inspector/promises","_stream_wrap","tls","https","_tls_common","_tls_wrap",NULL};
     for (int i = 0; names[i]; i++) if (!strcmp(spec, names[i])) return names[i];
     return NULL;
 }
@@ -2314,7 +2316,7 @@ static Obj *modn_make_os(VM *vm) {
 static Obj *modn_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     Obj *names = obj_new(OBJ_ARRAY);
-    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events","wasi","_stream_readable","_stream_writable","_stream_duplex","_stream_transform","_stream_passthrough","_http_agent","_http_client","_http_common","_http_incoming","_http_outgoing","_http_server","inspector","inspector/promises","_stream_wrap",NULL};
+    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","test","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events","wasi","_stream_readable","_stream_writable","_stream_duplex","_stream_transform","_stream_passthrough","_http_agent","_http_client","_http_common","_http_incoming","_http_outgoing","_http_server","inspector","inspector/promises","_stream_wrap","tls","https","_tls_common","_tls_wrap",NULL};
     for (int i = 0; bnames[i]; i++) array_push_raw(names, v_str(bnames[i]));
     obj_set(m, "builtinModules", v_obj(names));
     modn_def(m, "isBuiltin", 0);
@@ -6277,6 +6279,10 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
     else if (!strcmp(name, "child_process")) exp = modc_make_child_process_module(vm);
     else if (!strcmp(name, "net")) exp = modnet_make_module(vm);
     else if (!strcmp(name, "http")) exp = modhttp_make_module(vm);
+    else if (!strcmp(name, "tls")) exp = mth_make_module(vm, "tls");
+    else if (!strcmp(name, "https")) exp = mth_make_module(vm, "https");
+    else if (!strcmp(name, "_tls_common")) exp = mth_make_module(vm, "_tls_common");
+    else if (!strcmp(name, "_tls_wrap")) exp = mth_make_module(vm, "_tls_wrap");
     else if (!strcmp(name, "inspector")) exp = ninsp_make_module(vm, 0);
     else if (!strcmp(name, "inspector/promises")) exp = ninsp_make_module(vm, 1);
     else if (!strcmp(name, "_stream_wrap")) {
@@ -6489,6 +6495,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 14500 && mode < 14600) return mhe_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 14600 && mode < 14700) return ninsp_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 14700 && mode < 14800) return msw_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 14800 && mode < 14900) return mth_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 14000 && mode < 14100) return mutil_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13950 && mode < 14000) return ncleg_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 13800 && mode < 13900) return ncok_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7491,3 +7498,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_stream_internal.inc.c"
 #include "node_inspector_extra.inc.c"
 #include "node_stream_wrap.inc.c"
+#include "node_tls_https.inc.c"
