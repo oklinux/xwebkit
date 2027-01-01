@@ -2277,6 +2277,8 @@ static Obj *mve2_finalize_vm_module(VM *vm, Obj *m);
 static Value mve2_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *mph_make_module(VM *vm);
 static Value mph_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Obj *mdce_make_module(VM *vm);
+static Value mdce_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *modmore_make_tty(VM *vm);
 static Obj *modmore_make_domain(VM *vm);
 static Obj *modmore_make_stream_web(VM *vm);
@@ -6363,7 +6365,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
         modn_def(u, "encode", 10000.8);
         obj_set(exp, "ucs2", v_obj(u));
     }
-    else if (!strcmp(name, "diagnostics_channel")) exp = modn_make_diagnostics_channel(vm);
+    else if (!strcmp(name, "diagnostics_channel")) exp = mdce_make_module(vm);
     else if (!strcmp(name, "perf_hooks")) exp = mph_make_module(vm);
     else if (!strcmp(name, "child_process")) exp = modc_make_child_process_module(vm);
     else if (!strcmp(name, "net")) exp = modnet_make_module(vm);
@@ -6728,6 +6730,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 16000 && mode < 16100) return mte2_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 16100 && mode < 16200) return mve2_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 16200 && mode < 16300) return mph_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 16300 && mode < 16400) return mdce_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15300 && mode < 15400) return mnetx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12000 && mode < 12200) return modnet_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 11000 && mode < 11200) return modc_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7734,3 +7737,4 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_test_extra.inc.c"
 #include "node_vm_extra.inc.c"
 #include "node_perf_hooks_extra.inc.c"
+#include "node_diagnostics_channel_extra.inc.c"
