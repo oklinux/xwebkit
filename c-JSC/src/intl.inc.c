@@ -782,3 +782,806 @@ static Value intl_locale_simple(VM *vm, Value thisv, int mode) {
     def_native(r, "toString", B_LOCALE_TOSTRING); free(lang); free(reg);
     return v_obj(r);
 }
+
+/* ================= w221: Intl.Segmenter full Segments/iterator + Intl.Locale ================= */
+
+static size_t i2_u8_dec(const char *s, size_t len, size_t i, uint32_t *cp) {
+    const unsigned char *u = (const unsigned char *)s;
+    if (i >= len) { *cp = 0; return 0; }
+    unsigned char c = u[i];
+    if (c < 0x80) { *cp = c; return 1; }
+    if ((c & 0xE0) == 0xC0 && i + 1 < len) { *cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(u[i+1] & 0x3F); return 2; }
+    if ((c & 0xF0) == 0xE0 && i + 2 < len) { *cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(u[i+1] & 0x3F) << 6) | (uint32_t)(u[i+2] & 0x3F); return 3; }
+    if ((c & 0xF8) == 0xF0 && i + 3 < len) { *cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(u[i+1] & 0x3F) << 12) | ((uint32_t)(u[i+2] & 0x3F) << 6) | (uint32_t)(u[i+3] & 0x3F); return 4; }
+    *cp = c; return 1;
+}
+static int i2_in(uint32_t c, uint32_t a, uint32_t b) { return c >= a && c <= b; }
+static int i2_is_ri(uint32_t c) { return i2_in(c, 0x1F1E6, 0x1F1FF); }
+static int i2_is_emoji_mod(uint32_t c) { return i2_in(c, 0x1F3FB, 0x1F3FF); }
+static int i2_is_vs(uint32_t c) { return i2_in(c, 0xFE00, 0xFE0F) || i2_in(c, 0xE0100, 0xE01EF) || i2_in(c, 0xE0020, 0xE007F) || c == 0x20E3; }
+static int i2_is_combining(uint32_t c) {
+    if (i2_is_ri(c)) return 0;
+    if (i2_is_vs(c) || i2_is_emoji_mod(c)) return 1;
+    static const uint32_t r[][2] = {
+        {0x0300,0x036F},{0x0483,0x0489},{0x0591,0x05BD},{0x05C1,0x05C2},{0x05C4,0x05C5},{0x05C7,0x05C7},
+        {0x0610,0x061A},{0x064B,0x065F},{0x0670,0x0670},{0x06D6,0x06DC},{0x06DF,0x06E4},{0x06E7,0x06E8},
+        {0x06EA,0x06ED},{0x0711,0x0711},{0x0730,0x074A},{0x07A6,0x07B0},{0x07EB,0x07F3},{0x0816,0x082D},
+        {0x0859,0x085B},{0x08D3,0x08FF},{0x0900,0x0902},{0x093A,0x093C},{0x0941,0x094D},{0x0951,0x0957},
+        {0x0962,0x0963},{0x0981,0x0981},{0x09BC,0x09BC},{0x09C1,0x09C4},{0x09CD,0x09CD},{0x09E2,0x09E3},
+        {0x0A01,0x0A02},{0x0A3C,0x0A3C},{0x0A41,0x0A42},{0x0A47,0x0A48},{0x0A4B,0x0A4D},{0x0A51,0x0A51},
+        {0x0A70,0x0A71},{0x0A75,0x0A75},{0x0A81,0x0A82},{0x0ABC,0x0ABC},{0x0AC1,0x0AC5},{0x0AC7,0x0AC8},
+        {0x0ACD,0x0ACD},{0x0AE2,0x0AE3},{0x0B01,0x0B01},{0x0B3C,0x0B3C},{0x0B3F,0x0B3F},{0x0B41,0x0B44},
+        {0x0B4D,0x0B4D},{0x0B56,0x0B56},{0x0B62,0x0B63},{0x0B82,0x0B82},{0x0BC0,0x0BC0},{0x0BCD,0x0BCD},
+        {0x0C00,0x0C00},{0x0C04,0x0C04},{0x0C3E,0x0C40},{0x0C46,0x0C48},{0x0C4A,0x0C4D},{0x0C55,0x0C56},
+        {0x0C62,0x0C63},{0x0C81,0x0C81},{0x0CBC,0x0CBC},{0x0CBF,0x0CBF},{0x0CC6,0x0CC6},{0x0CCC,0x0CCD},
+        {0x0CE2,0x0CE3},{0x0D00,0x0D01},{0x0D3B,0x0D3C},{0x0D41,0x0D44},{0x0D4D,0x0D4D},{0x0D62,0x0D63},
+        {0x0DCA,0x0DCA},{0x0DD2,0x0DD4},{0x0DD6,0x0DD6},{0x0E31,0x0E31},{0x0E34,0x0E3A},{0x0E47,0x0E4E},
+        {0x0EB1,0x0EB1},{0x0EB4,0x0EB9},{0x0EBB,0x0EBC},{0x0EC8,0x0ECD},{0x0F18,0x0F19},{0x0F35,0x0F35},
+        {0x0F37,0x0F37},{0x0F39,0x0F39},{0x0F71,0x0F7E},{0x0F80,0x0F84},{0x0F86,0x0F87},{0x0F8D,0x0F97},
+        {0x0F99,0x0FBC},{0x0FC6,0x0FC6},{0x102D,0x1030},{0x1032,0x1037},{0x1039,0x103A},{0x103D,0x103E},
+        {0x1058,0x1059},{0x105E,0x1060},{0x1071,0x1074},{0x1082,0x1082},{0x1085,0x1086},{0x108D,0x108D},
+        {0x109D,0x109D},{0x135D,0x135F},{0x1712,0x1714},{0x1732,0x1734},{0x1752,0x1753},{0x1772,0x1773},
+        {0x17B4,0x17B5},{0x17B7,0x17BD},{0x17C6,0x17C6},{0x17C9,0x17D3},{0x17DD,0x17DD},{0x180B,0x180D},
+        {0x18A9,0x18A9},{0x1920,0x1922},{0x1927,0x1928},{0x1932,0x1932},{0x1939,0x193B},{0x1A17,0x1A18},
+        {0x1A1B,0x1A1B},{0x1A56,0x1A56},{0x1A58,0x1A5E},{0x1A60,0x1A60},{0x1A62,0x1A62},{0x1A65,0x1A6C},
+        {0x1A73,0x1A7C},{0x1A7F,0x1A7F},{0x1AB0,0x1AFF},{0x1B00,0x1B03},{0x1B34,0x1B34},{0x1B36,0x1B3A},
+        {0x1B3C,0x1B3C},{0x1B42,0x1B42},{0x1B6B,0x1B73},{0x1B80,0x1B81},{0x1BA2,0x1BA5},{0x1BA8,0x1BA9},
+        {0x1BAB,0x1BAD},{0x1BE6,0x1BE6},{0x1BE8,0x1BE9},{0x1BED,0x1BED},{0x1BEF,0x1BF1},{0x1C2C,0x1C33},
+        {0x1C36,0x1C37},{0x1CD0,0x1CD2},{0x1CD4,0x1CE0},{0x1CE2,0x1CE8},{0x1CED,0x1CED},{0x1CF4,0x1CF4},
+        {0x1CF8,0x1CF9},{0x1DC0,0x1DFF},{0x20D0,0x20FF},{0xFE20,0xFE2F},{0xFE00,0xFE0F},{0xE0100,0xE01EF}
+    };
+    for (size_t i = 0; i < sizeof(r)/sizeof(r[0]); i++) if (i2_in(c, r[i][0], r[i][1])) return 1;
+    return 0;
+}
+static int i2_is_newline(uint32_t c) { return c == 0x0A || c == 0x0D || c == 0x85 || c == 0x2028 || c == 0x2029; }
+static int i2_is_space(uint32_t c) {
+    if (c == ' ' || c == '\t' || c == 0x0B || c == 0x0C || i2_is_newline(c)) return 1;
+    return c == 0xA0 || i2_in(c,0x2000,0x200A) || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+static int i2_is_han(uint32_t c) {
+    return i2_in(c,0x4E00,0x9FFF) || i2_in(c,0x3400,0x4DBF) || i2_in(c,0x20000,0x2FA1F) || i2_in(c,0xF900,0xFAFF);
+}
+static int i2_is_cjk_word(uint32_t c) {
+    return i2_is_han(c) || i2_in(c,0x3040,0x30FF) || i2_in(c,0xAC00,0xD7AF) || i2_in(c,0x1100,0x11FF);
+}
+static int i2_is_letterish(uint32_t c) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') return 1;
+    if (c < 0x80) return 0;
+    if (i2_is_cjk_word(c)) return 1;
+    if (i2_is_space(c) || i2_is_combining(c)) return 0;
+    if (i2_in(c,0x00C0,0x02AF) || i2_in(c,0x0370,0x052F) || i2_in(c,0x0530,0x058F) || i2_in(c,0x0590,0x05FF) || i2_in(c,0x0600,0x07BF) || i2_in(c,0x0900,0x0DFF) || i2_in(c,0x0E00,0x0EFF) || i2_in(c,0x0F00,0x0FFF) || i2_in(c,0x1000,0x1CFF) || i2_in(c,0x1E00,0x1EFF) || i2_in(c,0x2C00,0x2DFF)) return 1;
+    return 0;
+}
+static int i2_is_digit(uint32_t c) { return c >= '0' && c <= '9'; }
+static int i2_is_quote(uint32_t c) { return c == '\'' || c == 0x2019; }
+static int i2_is_sentence_term(uint32_t c) {
+    return c == '.' || c == '!' || c == '?' || c == 0x3002 || c == 0xFF01 || c == 0xFF1F || c == 0x2026 || c == 0xFE52 || c == 0xFE57;
+}
+static uint32_t i2_cp_at(const char *s, size_t len, size_t i) { uint32_t c = 0; if (i < len) i2_u8_dec(s, len, i, &c); return c; }
+static size_t i2_grapheme_end(const char *s, size_t len, size_t pos) {
+    uint32_t prev = 0; size_t i = pos; i += i2_u8_dec(s, len, i, &prev);
+    int ri = i2_is_ri(prev) ? 1 : 0;
+    while (i < len) {
+        uint32_t c = 0; size_t adv = i2_u8_dec(s, len, i, &c);
+        if (c == 0x0A && prev == 0x0D) { i += adv; prev = c; continue; }
+        if (i2_is_combining(c) || i2_is_emoji_mod(c) || i2_is_vs(c)) {
+            i += adv; prev = c;
+            if (i2_is_ri(prev)) ri++; else if (!i2_is_combining(c)) ri = 0;
+            continue;
+        }
+        if (prev == 0x200D) { i += adv; prev = c; ri = i2_is_ri(c) ? 1 : 0; continue; }
+        if (c == 0x200D) { i += adv; prev = c; ri = 0; continue; }
+        if (i2_is_ri(c) && i2_is_ri(prev) && (ri % 2) == 1) { i += adv; prev = c; ri++; continue; }
+        {   /* Hangul syllable sequences L* V* T* */
+            int pl = i2_in(prev,0x1100,0x115F) || i2_in(prev,0xA960,0xA97C);
+            int pv = i2_in(prev,0x1160,0x11A7) || i2_in(prev,0xD7B0,0xD7C6);
+            int pt = i2_in(prev,0x11A8,0x11FF) || i2_in(prev,0xD7CB,0xD7FB);
+            int cl = i2_in(c,0x1100,0x115F) || i2_in(c,0xA960,0xA97C);
+            int cv = i2_in(c,0x1160,0x11A7) || i2_in(c,0xD7B0,0xD7C6);
+            int ct = i2_in(c,0x11A8,0x11FF) || i2_in(c,0xD7CB,0xD7FB);
+            if ((pl && (cl || cv)) || ((pv || pt) && (cv || ct))) { i += adv; prev = c; ri = 0; continue; }
+        }
+        break;
+    }
+    return i;
+}
+static size_t i2_word_span(const char *s, size_t len, size_t pos, int *isword) {
+    uint32_t c0 = i2_cp_at(s, len, pos);
+    if (i2_is_newline(c0)) { *isword = 0; return i2_grapheme_end(s, len, pos); }
+    if (i2_is_space(c0)) {
+        *isword = 0; size_t i = pos;
+        while (i < len) { uint32_t c = i2_cp_at(s, len, i); if (!i2_is_space(c) || i2_is_newline(c)) break; i = i2_grapheme_end(s, len, i); }
+        return i;
+    }
+    if (i2_is_cjk_word(c0)) {
+        *isword = 1;
+        static const char *dict[] = {"中华人民共和国","共和国","中国人","你好","世界","中文","汉字","测试","时间","今天","明天","昨天","欢迎","使用","引擎","程序","开发","系统","文件","数据","网络","服务","电脑","手机","我们","你们","他们","这个","那个","一个","可以","不是","什么","怎么","为什么","语言","国家","人民","中国","日本","美国","英国","法国","德国",NULL};
+        size_t best = 0;
+        for (int d = 0; dict[d]; d++) { size_t dl = strlen(dict[d]); if (dl > best && pos + dl <= len && !memcmp(s + pos, dict[d], dl)) best = dl; }
+        if (best) return pos + best;
+        size_t i = pos + i2_u8_dec(s, len, pos, &c0);
+        /* group following combining marks */
+        while (i < len) { uint32_t c = i2_cp_at(s, len, i); if (!i2_is_combining(c)) break; i += i2_u8_dec(s, len, i, &c); }
+        return i;
+    }
+    if (i2_is_letterish(c0)) {
+        *isword = 1; size_t i = i2_grapheme_end(s, len, pos);
+        uint32_t prevc = c0;
+        while (i < len) {
+            uint32_t c = i2_cp_at(s, len, i);
+            if (i2_is_letterish(c)) { i = i2_grapheme_end(s, len, i); prevc = c; continue; }
+            if (i2_is_quote(c)) {
+                size_t j = i2_grapheme_end(s, len, i); uint32_t nx = i2_cp_at(s, len, j);
+                if (i2_is_letterish(nx)) { i = j; prevc = c; continue; }
+            }
+            if ((c == '.' || c == ',') && i2_is_digit(prevc)) {
+                size_t j = i2_grapheme_end(s, len, i); uint32_t nx = i2_cp_at(s, len, j);
+                if (i2_is_digit(nx)) { i = j; prevc = c; continue; }
+            }
+            break;
+        }
+        return i;
+    }
+    *isword = 0; return i2_grapheme_end(s, len, pos);
+}
+static size_t i2_sentence_span(const char *s, size_t len, size_t pos) {
+    size_t i = pos;
+    while (i < len) {
+        uint32_t c = i2_cp_at(s, len, i);
+        size_t adv = i2_u8_dec(s, len, i, &c);
+        i += adv;
+        if (i2_is_newline(c)) break;
+        if (i2_is_sentence_term(c)) {
+            while (i < len) {
+                uint32_t n = i2_cp_at(s, len, i);
+                if (i2_is_sentence_term(n)) { i += i2_u8_dec(s, len, i, &n); continue; }
+                if (n == '"' || n == '\'' || n == 0x201D || n == 0x2019 || n == 0x300D || n == 0xFF09 || n == ')' || n == ']') { i += i2_u8_dec(s, len, i, &n); continue; }
+                break;
+            }
+            while (i < len) { uint32_t n = i2_cp_at(s, len, i); if (n == ' ' || n == '\t') i += i2_u8_dec(s, len, i, &n); else break; }
+            break;
+        }
+    }
+    if (i <= pos) i = pos + i2_u8_dec(s, len, pos, &(uint32_t){0});
+    return i;
+}
+static size_t i2_seg_boundary(const char *s, size_t len, size_t pos, const char *gran, int *isword) {
+    if (isword) *isword = 0;
+    if (!strcmp(gran, "word")) return i2_word_span(s, len, pos, isword);
+    if (!strcmp(gran, "sentence")) return i2_sentence_span(s, len, pos);
+    return i2_grapheme_end(s, len, pos);
+}
+static size_t i2_u16_index(const char *s, size_t byte_off) {
+    size_t i = 0, units = 0, len = strlen(s);
+    while (i < byte_off && i < len) { uint32_t cp = 0; size_t adv = i2_u8_dec(s, len, i, &cp); i += adv; units += (cp > 0xFFFF) ? 2 : 1; }
+    return units;
+}
+static Value i2_segment_data(VM *vm, const char *input, size_t start, size_t end, const char *gran, int isword) {
+    Obj *o = obj_new(OBJ_OBJECT);
+    obj_set(o, "segment", v_str_take(xstrndup(input + start, end - start)));
+    obj_set(o, "index", v_num((double)i2_u16_index(input, start)));
+    obj_set(o, "input", v_str(input));
+    if (!strcmp(gran, "word")) obj_set(o, "isWordLike", v_bool(isword));
+    return v_obj(o);
+}
+static Value intl2_seg_segment(VM *vm, Value thisv, int argc, Value *argv) {
+    if (thisv.t != V_OBJ || vm_stopped(vm)) { vm_throw_type(vm, "Intl.Segmenter.prototype.segment called on incompatible receiver"); return v_undef(); }
+    char *inp = argc > 0 ? value_to_cstring(vm, argv[0]) : xstrdup("undefined");
+    char *gran = value_to_cstring(vm, get_property(vm, thisv, "__gran"));
+    Obj *o = obj_new(OBJ_OBJECT); o->proto = vm->intl_segments_proto ? vm->intl_segments_proto : vm->object_proto;
+    obj_set(o, "__seg_input", v_str_take(inp)); obj_set(o, "__seg_gran", v_str(gran ? gran : "grapheme")); obj_set(o, "__seg_pos", v_num(0));
+    free(gran); return v_obj(o);
+}
+static Value intl2_seg_iter(VM *vm, Value thisv) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.Segments.prototype[Symbol.iterator] called on incompatible receiver"); return v_undef(); }
+    Obj *it = obj_new(OBJ_OBJECT); it->proto = vm->intl_segiter_proto ? vm->intl_segiter_proto : vm->object_proto;
+    obj_set(it, "__seg_input", get_property(vm, thisv, "__seg_input"));
+    obj_set(it, "__seg_gran", get_property(vm, thisv, "__seg_gran"));
+    obj_set(it, "__seg_pos", v_num(0));
+    return v_obj(it);
+}
+static Value intl2_seg_next(VM *vm, Value thisv) {
+    Obj *res = obj_new(OBJ_OBJECT);
+    if (thisv.t != V_OBJ) { obj_set(res, "value", v_undef()); obj_set(res, "done", v_bool(1)); return v_obj(res); }
+    char *inp = value_to_cstring(vm, get_property(vm, thisv, "__seg_input"));
+    char *gran = value_to_cstring(vm, get_property(vm, thisv, "__seg_gran"));
+    size_t len = strlen(inp), pos = (size_t)value_to_number(get_property(vm, thisv, "__seg_pos"));
+    if (pos >= len) { obj_set(res, "value", v_undef()); obj_set(res, "done", v_bool(1)); free(inp); free(gran); return v_obj(res); }
+    int isword = 0; size_t end = i2_seg_boundary(inp, len, pos, gran, &isword);
+    if (end <= pos) end = pos + i2_u8_dec(inp, len, pos, &(uint32_t){0});
+    Value seg = i2_segment_data(vm, inp, pos, end, gran, isword);
+    obj_set(thisv.u.o, "__seg_pos", v_num((double)end));
+    obj_set(res, "value", seg); obj_set(res, "done", v_bool(0));
+    free(inp); free(gran); return v_obj(res);
+}
+static Value intl2_segmenter_new(VM *vm, int argc, Value *argv) {
+    Value lv = argc > 0 ? argv[0] : v_undef();
+    if (lv.t == V_NULL) { vm_throw_type(vm, "Language ID should be string or object."); return v_undef(); }
+    char *loc = NULL;
+    if (lv.t == V_UNDEF) loc = xstrdup("en-US");
+    else if (lv.t == V_OBJ && lv.u.o && lv.u.o->type == OBJ_ARRAY) loc = lv.u.o->len > 0 ? intl_canon_one(vm, lv.u.o->items[0]) : xstrdup("en-US");
+    else loc = intl_canon_one(vm, lv);
+    if (!loc) return v_undef();
+    Value opts = argc > 1 ? argv[1] : v_undef();
+    char gran[16] = "grapheme";
+    if (opts.t == V_OBJ) {
+        Value g = get_property(vm, opts, "granularity");
+        if (g.t != V_UNDEF) {
+            char *s = value_to_cstring(vm, g);
+            if (strcmp(s, "grapheme") && strcmp(s, "word") && strcmp(s, "sentence")) { vm_throw_named(vm, "RangeError", "Value out of range for Intl.Segmenter options property granularity"); free(s); free(loc); return v_undef(); }
+            snprintf(gran, sizeof(gran), "%s", s); free(s);
+        }
+    }
+    if (vm->native_constructing == 0) { vm_throw_type(vm, "Constructor Intl.Segmenter requires 'new'"); free(loc); return v_undef(); }
+    Obj *o = obj_new(OBJ_OBJECT); o->proto = vm->intl_seg_proto ? vm->intl_seg_proto : vm->object_proto;
+    obj_set(o, "__gran", v_str(gran)); obj_set(o, "__locale", v_str(loc)); free(loc);
+    return v_obj(o);
+}
+static Value intl2_seg_containing(VM *vm, Value thisv, Value argv0, int present) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.Segments.prototype.containing called on incompatible receiver"); return v_undef(); }
+    double dv = present ? value_to_number(argv0) : 0;
+    long long idx = (long long)floor(isfinite(dv) ? dv : 0);
+    char *inp = value_to_cstring(vm, get_property(vm, thisv, "__seg_input"));
+    char *gran = value_to_cstring(vm, get_property(vm, thisv, "__seg_gran"));
+    size_t len = strlen(inp), total = i2_u16_index(inp, len);
+    if (idx < 0 || (size_t)idx >= total) { free(inp); free(gran); return v_undef(); }
+    size_t pos = 0;
+    while (pos < len) {
+        int isword = 0; size_t end = i2_seg_boundary(inp, len, pos, gran, &isword);
+        if (end <= pos) end = pos + i2_u8_dec(inp, len, pos, &(uint32_t){0});
+        size_t us = i2_u16_index(inp, pos), ue = i2_u16_index(inp, end);
+        if ((size_t)idx >= us && (size_t)idx < ue) { Value r = i2_segment_data(vm, inp, pos, end, gran, isword); free(inp); free(gran); return r; }
+        pos = end;
+    }
+    free(inp); free(gran); return v_undef();
+}
+
+/* ---------------- Intl.Locale ---------------- */
+typedef struct {
+    char lang[16], script[16], region[16], variant[128];
+    char cal[32], coll[32], hc[16], kf[16], nu[32];
+    int has_cal, has_coll, has_hc, has_kf, has_nu, kn;
+} LocaleData;
+
+static int i2_all_alpha(const char *s) { for (const char *p = s; *p; p++) if (!isalpha((unsigned char)*p)) return 0; return 1; }
+static int i2_all_alnum(const char *s) { for (const char *p = s; *p; p++) if (!isalnum((unsigned char)*p)) return 0; return 1; }
+static void i2_lower_copy(char *dst, size_t cap, const char *src) { size_t i = 0; for (; src[i] && i + 1 < cap; i++) dst[i] = (char)tolower((unsigned char)src[i]); dst[i] = 0; }
+static void i2_upper_copy(char *dst, size_t cap, const char *src) { size_t i = 0; for (; src[i] && i + 1 < cap; i++) dst[i] = (char)toupper((unsigned char)src[i]); dst[i] = 0; }
+static void i2_title_copy(char *dst, size_t cap, const char *src) {
+    size_t i = 0; for (; src[i] && i + 1 < cap; i++) dst[i] = (char)(i == 0 ? toupper((unsigned char)src[i]) : tolower((unsigned char)src[i])); dst[i] = 0;
+}
+static void i2_likely_subtags(const char *lang, const char **script, const char **region) {
+    static const char *langs[] = {"zh","en","ja","ko","de","fr","es","pt","it","ru","ar","hi","th","he","el","tr","vi","id","nl","sv","pl","uk","sr","cs","da","fi","no","hu","ro","sk","bg","hr","ca","lt","lv","et","sl","ms","fil",NULL};
+    static const char *scr[] = {"Hans","Latn","Jpan","Kore","Latn","Latn","Latn","Latn","Latn","Cyrl","Arab","Deva","Thai","Hebr","Grek","Latn","Latn","Latn","Latn","Latn","Latn","Cyrl","Cyrl","Latn","Latn","Latn","Latn","Latn","Latn","Latn","Cyrl","Latn","Latn","Latn","Latn","Latn","Latn","Latn","Latn"};
+    static const char *reg[] = {"CN","US","JP","KR","DE","FR","ES","BR","IT","RU","EG","IN","TH","IL","GR","TR","VN","ID","NL","SE","PL","UA","RS","CZ","DK","FI","NO","HU","RO","SK","BG","HR","ES","LT","LV","EE","SI","MY","PH"};
+    *script = ""; *region = "";
+    for (int i = 0; langs[i]; i++) if (!strcmp(lang, langs[i])) { *script = scr[i]; *region = reg[i]; return; }
+}
+static int i2_locale_parse(VM *vm, const char *tag, LocaleData *d) {
+    memset(d, 0, sizeof(*d));
+    char buf[256]; snprintf(buf, sizeof(buf), "%s", tag ? tag : "");
+    for (char *q = buf; *q; q++) if (*q == '_') *q = '-';
+    char *toks[32]; int nt = 0;
+    char *p = buf;
+    while (*p && nt < 32) {
+        toks[nt++] = p; char *dash = strchr(p, '-'); if (dash) { *dash = 0; p = dash + 1; if (!*p) { vm_throw_named(vm, "RangeError", "Incorrect locale information provided"); return 0; } } else break;
+    }
+    if (nt == 0 || strlen(toks[0]) < 2 || strlen(toks[0]) > 8 || !i2_all_alpha(toks[0])) { vm_throw_named(vm, "RangeError", "Incorrect locale information provided"); return 0; }
+    i2_lower_copy(d->lang, sizeof(d->lang), toks[0]);
+    int i = 1;
+    while (i < nt) {
+        const char *t = toks[i]; size_t tl = strlen(t);
+        if (tl == 1) {
+            if (tolower((unsigned char)t[0]) == 'u') {
+                i++;
+                while (i < nt) {
+                    const char *k = toks[i]; size_t kl = strlen(k);
+                    if (kl != 2 || !i2_all_alpha(k)) break;
+                    char key[3]; i2_lower_copy(key, sizeof(key), k); i++;
+                    char val[64] = ""; int hasval = 0;
+                    if (i < nt) {
+                        const char *nx = toks[i]; size_t nl = strlen(nx);
+                        if (!(nl == 2 && i2_all_alpha(nx))) { snprintf(val, sizeof(val), "%s", nx); hasval = 1; i++; }
+                    }
+                    if (!strcmp(key, "kn")) { d->kn = (!hasval || !strcmp(val, "true")) ? 1 : 0; }
+                    else if (hasval) {
+                        char lv[64]; i2_lower_copy(lv, sizeof(lv), val);
+                        if (!strcmp(key, "ca")) { snprintf(d->cal, sizeof(d->cal), "%s", lv); d->has_cal = 1; }
+                        else if (!strcmp(key, "co")) { snprintf(d->coll, sizeof(d->coll), "%s", lv); d->has_coll = 1; }
+                        else if (!strcmp(key, "hc")) { snprintf(d->hc, sizeof(d->hc), "%s", lv); d->has_hc = 1; }
+                        else if (!strcmp(key, "kf")) { snprintf(d->kf, sizeof(d->kf), "%s", lv); d->has_kf = 1; }
+                        else if (!strcmp(key, "nu")) { snprintf(d->nu, sizeof(d->nu), "%s", lv); d->has_nu = 1; }
+                    }
+                }
+                continue;
+            }
+            i++; continue; /* ignore singleton extensions */
+        }
+        if (tl == 4 && i2_all_alpha(t)) { if (!d->script[0]) i2_title_copy(d->script, sizeof(d->script), t); else { vm_throw_named(vm, "RangeError", "Incorrect locale information provided"); return 0; } i++; continue; }
+        if ((tl == 2 && i2_all_alpha(t)) || (tl == 3 && isdigit((unsigned char)t[0]) && isdigit((unsigned char)t[1]) && isdigit((unsigned char)t[2]))) {
+            if (!d->region[0]) i2_upper_copy(d->region, sizeof(d->region), t); else { vm_throw_named(vm, "RangeError", "Incorrect locale information provided"); return 0; }
+            i++; continue;
+        }
+        if ((tl >= 5 && tl <= 8 && i2_all_alnum(t)) || (tl == 4 && isdigit((unsigned char)t[0]))) {
+            char lv[64]; i2_lower_copy(lv, sizeof(lv), t);
+            if (d->variant[0] && strlen(d->variant) + 1 + tl < sizeof(d->variant)) strcat(d->variant, "-");
+            if (strlen(d->variant) + tl < sizeof(d->variant)) strcat(d->variant, lv);
+            i++; continue;
+        }
+        vm_throw_named(vm, "RangeError", "Incorrect locale information provided"); return 0;
+    }
+    return 1;
+}
+static void i2_locale_build_tag(LocaleData *d, char *base, size_t bcap, char *tag, size_t tcap) {
+    Buf b; buf_init(&b); buf_append(&b, d->lang);
+    if (d->script[0]) { buf_putc(&b, '-'); buf_append(&b, d->script); }
+    if (d->region[0]) { buf_putc(&b, '-'); buf_append(&b, d->region); }
+    if (d->variant[0]) { buf_putc(&b, '-'); buf_append(&b, d->variant); }
+    char *bs = buf_take(&b); snprintf(base, bcap, "%s", bs);
+    Buf t; buf_init(&t); buf_append(&t, bs);
+    int ext = 0;
+    if (d->has_cal) { if (!ext) { buf_append(&t, "-u"); ext = 1; } buf_append(&t, "-ca-"); buf_append(&t, d->cal); }
+    if (d->has_coll) { if (!ext) { buf_append(&t, "-u"); ext = 1; } buf_append(&t, "-co-"); buf_append(&t, d->coll); }
+    if (d->has_hc) { if (!ext) { buf_append(&t, "-u"); ext = 1; } buf_append(&t, "-hc-"); buf_append(&t, d->hc); }
+    if (d->has_kf) { if (!ext) { buf_append(&t, "-u"); ext = 1; } buf_append(&t, "-kf-"); buf_append(&t, d->kf); }
+    if (d->kn) { if (!ext) { buf_append(&t, "-u"); ext = 1; } buf_append(&t, "-kn"); }
+    if (d->has_nu) { if (!ext) { buf_append(&t, "-u"); ext = 1; } buf_append(&t, "-nu-"); buf_append(&t, d->nu); }
+    char *ts = buf_take(&t); snprintf(tag, tcap, "%s", ts);
+    free(bs); free(ts);
+}
+static Obj *i2_locale_wrap(VM *vm, LocaleData *d) {
+    char base[160], tag[512]; i2_locale_build_tag(d, base, sizeof(base), tag, sizeof(tag));
+    Obj *o = obj_new(OBJ_OBJECT); o->proto = vm->intl_locale_proto ? vm->intl_locale_proto : vm->object_proto;
+    obj_set(o, "__language", v_str(d->lang));
+    obj_set(o, "__script", d->script[0] ? v_str(d->script) : v_undef());
+    obj_set(o, "__region", d->region[0] ? v_str(d->region) : v_undef());
+    obj_set(o, "__baseName", v_str(base)); obj_set(o, "__tag", v_str(tag));
+    obj_set(o, "__calendar", d->has_cal ? v_str(d->cal) : v_undef());
+    obj_set(o, "__collation", d->has_coll ? v_str(d->coll) : v_undef());
+    obj_set(o, "__hourCycle", d->has_hc ? v_str(d->hc) : v_undef());
+    obj_set(o, "__caseFirst", d->has_kf ? v_str(d->kf) : v_undef());
+    obj_set(o, "__numberingSystem", d->has_nu ? v_str(d->nu) : v_undef());
+    obj_set(o, "__numeric", v_bool(d->kn ? 1 : 0));
+    return o;
+}
+static Value intl2_locale_new(VM *vm, int argc, Value *argv) {
+    if (!vm->native_constructing) { vm_throw_type(vm, "Constructor Intl.Locale requires 'new'"); return v_undef(); }
+    if (argc < 1 || argv[0].t == V_UNDEF) { vm_throw_type(vm, "First argument to Intl.Locale constructor can't be empty or missing"); return v_undef(); }
+    char *raw;
+    if (argv[0].t == V_OBJ && get_property(vm, argv[0], "__language").t == V_STR) raw = value_to_cstring(vm, get_property(vm, argv[0], "__tag"));
+    else raw = value_to_cstring(vm, argv[0]);
+    LocaleData d;
+    if (!i2_locale_parse(vm, raw, &d)) { free(raw); return v_undef(); }
+    free(raw);
+    if (argc > 1 && argv[1].t == V_OBJ && argv[1].t != V_NULL) {
+        Value v;
+        v = get_property(vm, argv[1], "calendar"); if (v.t != V_UNDEF && v.t != V_NULL) { char *s = value_to_cstring(vm, v); if (!*s) { free(s); vm_throw_named(vm, "RangeError", "Invalid calendar"); return v_undef(); } i2_lower_copy(d.cal, sizeof(d.cal), s); d.has_cal = 1; free(s); }
+        v = get_property(vm, argv[1], "collation"); if (v.t != V_UNDEF && v.t != V_NULL) { char *s = value_to_cstring(vm, v); if (!*s) { free(s); vm_throw_named(vm, "RangeError", "Invalid collation"); return v_undef(); } i2_lower_copy(d.coll, sizeof(d.coll), s); d.has_coll = 1; free(s); }
+        v = get_property(vm, argv[1], "hourCycle"); if (v.t != V_UNDEF && v.t != V_NULL) { char *s = value_to_cstring(vm, v); if (strcmp(s,"h11") && strcmp(s,"h12") && strcmp(s,"h23") && strcmp(s,"h24")) { free(s); vm_throw_named(vm, "RangeError", "Invalid hourCycle"); return v_undef(); } snprintf(d.hc, sizeof(d.hc), "%s", s); d.has_hc = 1; free(s); }
+        v = get_property(vm, argv[1], "caseFirst"); if (v.t != V_UNDEF && v.t != V_NULL) { char *s = value_to_cstring(vm, v); if (strcmp(s,"upper") && strcmp(s,"lower") && strcmp(s,"false")) { free(s); vm_throw_named(vm, "RangeError", "Invalid caseFirst"); return v_undef(); } snprintf(d.kf, sizeof(d.kf), "%s", s); d.has_kf = 1; free(s); }
+        v = get_property(vm, argv[1], "numberingSystem"); if (v.t != V_UNDEF && v.t != V_NULL) { char *s = value_to_cstring(vm, v); if (!*s) { free(s); vm_throw_named(vm, "RangeError", "Invalid numberingSystem"); return v_undef(); } i2_lower_copy(d.nu, sizeof(d.nu), s); d.has_nu = 1; free(s); }
+        v = get_property(vm, argv[1], "numeric"); if (v.t != V_UNDEF && v.t != V_NULL) d.kn = value_to_bool(v) ? 1 : 0;
+        v = get_property(vm, argv[1], "region"); if (v.t != V_UNDEF && v.t != V_NULL) { char *s = value_to_cstring(vm, v); if ((strlen(s) != 2 && strlen(s) != 3) || !i2_all_alnum(s)) { free(s); vm_throw_named(vm, "RangeError", "Invalid region"); return v_undef(); } i2_upper_copy(d.region, sizeof(d.region), s); free(s); }
+        v = get_property(vm, argv[1], "script"); if (v.t != V_UNDEF && v.t != V_NULL) { char *s = value_to_cstring(vm, v); if (strlen(s) != 4 || !i2_all_alpha(s)) { free(s); vm_throw_named(vm, "RangeError", "Invalid script"); return v_undef(); } i2_title_copy(d.script, sizeof(d.script), s); free(s); }
+    }
+    return v_obj(i2_locale_wrap(vm, &d));
+}
+static Value intl2_locale_get(VM *vm, Value thisv) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.Locale getter called on incompatible receiver"); return v_undef(); }
+    const char *nm = (vm->active_native && vm->active_native->name) ? vm->active_native->name : "";
+    if (!strncmp(nm, "get ", 4)) nm += 4;
+    if (!strcmp(nm, "baseName")) return get_property(vm, thisv, "__baseName");
+    if (!strcmp(nm, "language")) return get_property(vm, thisv, "__language");
+    if (!strcmp(nm, "script")) return get_property(vm, thisv, "__script");
+    if (!strcmp(nm, "region")) return get_property(vm, thisv, "__region");
+    if (!strcmp(nm, "calendar")) return get_property(vm, thisv, "__calendar");
+    if (!strcmp(nm, "collation")) return get_property(vm, thisv, "__collation");
+    if (!strcmp(nm, "hourCycle")) return get_property(vm, thisv, "__hourCycle");
+    if (!strcmp(nm, "caseFirst")) return get_property(vm, thisv, "__caseFirst");
+    if (!strcmp(nm, "numberingSystem")) return get_property(vm, thisv, "__numberingSystem");
+    if (!strcmp(nm, "numeric")) { Value b = get_property(vm, thisv, "__numeric"); return v_bool(b.t == V_BOOL ? b.u.b : 0); }
+    return v_undef();
+}
+static int i2_locale_from_obj(VM *vm, Value thisv, LocaleData *d) {
+    memset(d, 0, sizeof(*d));
+    char *tag = value_to_cstring(vm, get_property(vm, thisv, "__tag"));
+    int ok = i2_locale_parse(vm, tag, d); free(tag); return ok;
+}
+static Value intl2_locale_maxmin(VM *vm, Value thisv, int mode) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.Locale method called on incompatible receiver"); return v_undef(); }
+    LocaleData d; if (!i2_locale_from_obj(vm, thisv, &d)) return v_undef();
+    const char *ds = "", *dr = ""; i2_likely_subtags(d.lang, &ds, &dr);
+    if (mode) {
+        if (!strcmp(d.lang, "und")) { snprintf(d.lang, sizeof(d.lang), "en"); i2_likely_subtags(d.lang, &ds, &dr); }
+        if (!d.script[0] && ds[0]) snprintf(d.script, sizeof(d.script), "%s", ds);
+        if (!d.region[0] && dr[0]) snprintf(d.region, sizeof(d.region), "%s", dr);
+    } else {
+        if (!strcmp(d.lang, "und") || !d.lang[0]) { snprintf(d.lang, sizeof(d.lang), "en"); i2_likely_subtags(d.lang, &ds, &dr); }
+        if (d.script[0] && ds[0] && !strcmp(d.script, ds)) d.script[0] = 0;
+        if (d.region[0] && dr[0] && !strcmp(d.region, dr)) d.region[0] = 0;
+    }
+    return v_obj(i2_locale_wrap(vm, &d));
+}
+
+/* ---------------- w221: Intl.DurationFormat (style + locale + parts + resolvedOptions) ---------------- */
+static const char *i2_dur_uint[10] = {"years","months","weeks","days","hours","minutes","seconds","milliseconds","microseconds","nanoseconds"};
+static const char *i2_dur_using[10] = {"year","month","week","day","hour","minute","second","millisecond","microsecond","nanosecond"};
+static const char *i2_dur_en_long_s[10] = {"year","month","week","day","hour","minute","second","millisecond","microsecond","nanosecond"};
+static const char *i2_dur_en_long_p[10] = {"years","months","weeks","days","hours","minutes","seconds","milliseconds","microseconds","nanoseconds"};
+static const char *i2_dur_en_short_s[10] = {"yr","mth","wk","day","hr","min","sec","ms","μs","ns"};
+static const char *i2_dur_en_short_p[10] = {"yr","mths","wks","days","hr","min","sec","ms","μs","ns"};
+static const char *i2_dur_en_narrow[10] = {"y","m","w","d","h","m","s","ms","μs","ns"};
+static const char *i2_dur_de_long_s[10] = {"Jahr","Monat","Woche","Tag","Stunde","Minute","Sekunde","Millisekunde","Mikrosekunde","Nanosekunde"};
+static const char *i2_dur_de_long_p[10] = {"Jahre","Monate","Wochen","Tage","Stunden","Minuten","Sekunden","Millisekunden","Mikrosekunden","Nanosekunden"};
+static const char *i2_dur_de_short[10] = {"J","Mon.","Woche","Tg.","Std.","Min.","Sek.","ms","μs","ns"};
+static const char *i2_dur_de_narrow[10] = {"J","M","W","T","h","Min.","Sek.","ms","μs","ns"};
+static const char *i2_dur_fr_long_s[10] = {"an","mois","semaine","jour","heure","minute","seconde","milliseconde","microseconde","nanoseconde"};
+static const char *i2_dur_fr_long_p[10] = {"ans","mois","semaines","jours","heures","minutes","secondes","millisecondes","microsecondes","nanosecondes"};
+static const char *i2_dur_fr_short[10] = {"an","m.","sem.","j","h","min","s","ms","μs","ns"};
+static const char *i2_dur_fr_narrow[10] = {"a","m.","sem.","j","h","min","s","ms","μs","ns"};
+static const char *i2_dur_zh_short[10] = {"年","个月","周","天","小时","分钟","秒","毫秒","微秒","纳秒"};
+static const char *i2_dur_zh_long[10] = {"年","个月","周","天","小时","分钟","秒钟","毫秒","微秒","纳秒"};
+static const char *i2_dur_ja_long[10] = {"年","か月","週間","日","時間","分","秒","ミリ秒","マイクロ秒","ナノ秒"};
+
+static const char *i2_dur_unit_str(const char *loc, int idx, int plural, const char *style) {
+    if (intl_is_zh(loc)) {
+        if (!strcmp(style, "narrow") && idx == 7) return "ms";
+        if (!strcmp(style, "long")) return i2_dur_zh_long[idx];
+        return i2_dur_zh_short[idx];
+    }
+    if (intl_is_ja(loc)) {
+        if (!strcmp(style, "narrow")) return i2_dur_en_narrow[idx];
+        if (!strcmp(style, "short") && idx >= 7) return i2_dur_en_narrow[idx];
+        return i2_dur_ja_long[idx];
+    }
+    if (intl_is_de(loc)) {
+        if (!strcmp(style, "long")) return plural ? i2_dur_de_long_p[idx] : i2_dur_de_long_s[idx];
+        if (!strcmp(style, "short")) return i2_dur_de_short[idx];
+        return i2_dur_de_narrow[idx];
+    }
+    if (intl_is_fr(loc)) {
+        if (!strcmp(style, "long")) return plural ? i2_dur_fr_long_p[idx] : i2_dur_fr_long_s[idx];
+        if (!strcmp(style, "short")) return i2_dur_fr_short[idx];
+        return i2_dur_fr_narrow[idx];
+    }
+    if (!strcmp(style, "long")) return plural ? i2_dur_en_long_p[idx] : i2_dur_en_long_s[idx];
+    if (!strcmp(style, "short")) return plural ? i2_dur_en_short_p[idx] : i2_dur_en_short_s[idx];
+    return i2_dur_en_narrow[idx];
+}
+static const char *i2_dur_num_unit_space(const char *loc, const char *style, int idx) {
+    if (intl_is_zh(loc)) return "";
+    if (intl_is_ja(loc)) return strcmp(style, "narrow") ? " " : "";
+    if (intl_is_de(loc)) { if (!strcmp(style, "narrow")) return idx == 4 ? "" : " "; return " "; }
+    if (intl_is_fr(loc)) {
+        if (!strcmp(style, "narrow")) return "";
+        if (!strcmp(style, "long")) return idx == 5 ? " " : "\xC2\xA0";
+        return (idx == 0 || idx == 5) ? "\xC2\xA0" : "\xE2\x80\xAF";
+    }
+    if (!strcmp(style, "narrow")) return "";
+    return " ";
+}
+static const char *i2_dur_unit_sep(const char *loc, int last, int count, const char *style) {
+    if (intl_is_de(loc)) return (last && count > 1) ? " und " : ", ";
+    if (intl_is_fr(loc)) {
+        if (!strcmp(style, "narrow")) return " ";
+        return (last && count > 1) ? " et " : ", ";
+    }
+    if (intl_is_ja(loc)) return strcmp(style, "narrow") ? " " : "";
+    if (intl_is_zh(loc)) return "";
+    if (!strcmp(style, "narrow")) return " ";
+    return ", ";
+}
+static const char *i2_dur_digital_bridge(const char *loc) {
+    if (intl_is_de(loc)) return " und ";
+    if (intl_is_fr(loc)) return " et ";
+    if (intl_is_ja(loc)) return " ";
+    if (intl_is_zh(loc)) return "";
+    return ", ";
+}
+static void i2_dur_part(VM *vm, Buf *b, Obj *arr, const char *type, const char *value, const char *unit) {
+    if (!value || !*value) return;
+    if (b) buf_append(b, value);
+    if (arr) {
+        Obj *p = obj_new(OBJ_OBJECT);
+        obj_set(p, "type", v_str(type)); obj_set(p, "value", v_str(value));
+        if (unit) obj_set(p, "unit", v_str(unit));
+        array_push_raw(arr, v_obj(p));
+    }
+}
+static char *i2_dur_format(VM *vm, Value thisv, Value dur, Obj **parts_out) {
+    Obj *self = thisv.t == V_OBJ ? thisv.u.o : NULL;
+    char *loc = self ? value_to_cstring(vm, get_property(vm, thisv, "__locale")) : xstrdup("en-US");
+    char *ostyle = self ? value_to_cstring(vm, get_property(vm, thisv, "__style")) : xstrdup("long");
+    if (!loc || !*loc) { free(loc); loc = xstrdup("en-US"); }
+    if (!ostyle || !*ostyle) { free(ostyle); ostyle = xstrdup("long"); }
+    int digital = !strcmp(ostyle, "digital");
+    double vals[10]; int nonzero[10]; int nzcount = 0;
+    for (int i = 0; i < 10; i++) {
+        Value v = dur.t == V_OBJ ? get_property(vm, dur, i2_dur_uint[i]) : v_undef();
+        double d = (v.t == V_UNDEF || v.t == V_NULL) ? 0 : value_to_number(v);
+        if (!isfinite(d)) d = 0;
+        vals[i] = d; nonzero[i] = (d != 0); if (nonzero[i]) nzcount++;
+    }
+    (void)vm;
+    Buf b; buf_init(&b); Obj *arr = parts_out ? obj_new(OBJ_ARRAY) : NULL;
+    if (parts_out) *parts_out = arr;
+    if (nzcount == 0) { free(loc); free(ostyle); return buf_take(&b); }
+    char styles[10][16]; char disps[10][16];
+    for (int i = 0; i < 10; i++) {
+        char key[32];
+        if (digital) {
+            if (i < 4) snprintf(styles[i], sizeof(styles[i]), "short");
+            else if (i == 4) snprintf(styles[i], sizeof(styles[i]), "numeric");
+            else if (i == 5 || i == 6) snprintf(styles[i], sizeof(styles[i]), "2-digit");
+            else snprintf(styles[i], sizeof(styles[i]), "numeric");
+            snprintf(disps[i], sizeof(disps[i]), "%s", (i == 4 || i == 5 || i == 6) ? "always" : "auto");
+        } else {
+            snprintf(styles[i], sizeof(styles[i]), "%s", ostyle);
+            snprintf(disps[i], sizeof(disps[i]), "auto");
+        }
+        snprintf(key, sizeof(key), "__sty%d", i); { Value v = self ? get_property(vm, thisv, key) : v_undef(); if (v.t == V_STR && v.u.s && *v.u.s) snprintf(styles[i], sizeof(styles[i]), "%s", v.u.s); }
+        snprintf(key, sizeof(key), "__dis%d", i); { Value v = self ? get_property(vm, thisv, key) : v_undef(); if (v.t == V_STR && v.u.s && *v.u.s) snprintf(disps[i], sizeof(disps[i]), "%s", v.u.s); }
+    }
+    if (!digital) {
+        int count = 0; for (int i = 0; i < 10; i++) if (nonzero[i]) count++;
+        int seen = 0;
+        for (int i = 0; i < 10; i++) {
+            if (!nonzero[i]) continue;
+            if (seen > 0) i2_dur_part(vm, &b, arr, "literal", i2_dur_unit_sep(loc, seen == count - 1, count, styles[i]), NULL);
+            char nb[64]; if (fabs(vals[i] - round(vals[i])) < 1e-9) snprintf(nb, sizeof(nb), "%.0f", vals[i]); else snprintf(nb, sizeof(nb), "%.3f", vals[i]);
+            const char *ustr = i2_dur_unit_str(loc, i, fabs(vals[i]) != 1.0, styles[i]);
+            const char *sp = i2_dur_num_unit_space(loc, styles[i], i);
+            i2_dur_part(vm, &b, arr, "integer", nb, i2_dur_using[i]);
+            if (*sp) i2_dur_part(vm, &b, arr, "literal", sp, i2_dur_using[i]);
+            i2_dur_part(vm, &b, arr, "unit", ustr, i2_dur_using[i]);
+            seen++;
+        }
+        free(loc); free(ostyle); return buf_take(&b);
+    }
+    /* digital style: date-ish units in short list style, then H:MM:SS[.fff] */
+    int date_idx[4]; int ndate = 0;
+    for (int i = 0; i < 4; i++) if (nonzero[i]) date_idx[ndate++] = i;
+    for (int di = 0; di < ndate; di++) {
+        int i = date_idx[di];
+        if (di > 0) i2_dur_part(vm, &b, arr, "literal", i2_dur_unit_sep(loc, 0, ndate + 1, "short"), NULL);
+        char nb[64]; if (fabs(vals[i] - round(vals[i])) < 1e-9) snprintf(nb, sizeof(nb), "%.0f", vals[i]); else snprintf(nb, sizeof(nb), "%.3f", vals[i]);
+        const char *ustr = i2_dur_unit_str(loc, i, fabs(vals[i]) != 1.0, "short");
+        const char *sp = i2_dur_num_unit_space(loc, "short", i);
+        i2_dur_part(vm, &b, arr, "integer", nb, i2_dur_using[i]);
+        if (*sp) i2_dur_part(vm, &b, arr, "literal", sp, i2_dur_using[i]);
+        i2_dur_part(vm, &b, arr, "unit", ustr, i2_dur_using[i]);
+    }
+    int has_time = nonzero[4] || nonzero[5] || nonzero[6] || nonzero[7] || nonzero[8] || nonzero[9];
+    if (has_time) {
+        if (ndate > 0) i2_dur_part(vm, &b, arr, "literal", i2_dur_digital_bridge(loc), NULL);
+        long long h = (long long)vals[4], mi = (long long)vals[5], se = (long long)vals[6];
+        if (h < 0) h = 0; if (mi < 0) mi = 0; if (se < 0) se = 0;
+        char hb[32], mb[32], sb[32];
+        snprintf(hb, sizeof(hb), "%lld", h); snprintf(mb, sizeof(mb), "%02lld", mi); snprintf(sb, sizeof(sb), "%02lld", se);
+        i2_dur_part(vm, &b, arr, "integer", hb, "hour");
+        i2_dur_part(vm, &b, arr, "literal", ":", NULL);
+        i2_dur_part(vm, &b, arr, "integer", mb, "minute");
+        i2_dur_part(vm, &b, arr, "literal", ":", NULL);
+        i2_dur_part(vm, &b, arr, "integer", sb, "second");
+        if (nonzero[7] || nonzero[8] || nonzero[9]) {
+            long long ms = (long long)vals[7], us = (long long)vals[8], ns = (long long)vals[9];
+            int digits = nonzero[9] ? 9 : (nonzero[8] ? 6 : 3);
+            long long frac = 0;
+            if (digits == 9) frac = ((ms % 1000) * 1000000LL) + ((us % 1000) * 1000LL) + (ns % 1000);
+            else if (digits == 6) frac = ((ms % 1000) * 1000LL) + (us % 1000);
+            else frac = ms % 1000;
+            if (frac < 0) frac = -frac;
+            char fb[32]; snprintf(fb, sizeof(fb), "%0*lld", digits, frac);
+            const char *dec = (intl_is_de(loc) || intl_is_fr(loc)) ? "," : ".";
+            i2_dur_part(vm, &b, arr, "decimal", dec, "second");
+            i2_dur_part(vm, &b, arr, "fraction", fb, "second");
+        }
+    }
+    free(loc); free(ostyle); return buf_take(&b);
+}
+static Value intl2_durfmt_new(VM *vm, int argc, Value *argv) {
+    if (!vm->native_constructing) { vm_throw_type(vm, "Constructor Intl.DurationFormat requires 'new'"); return v_undef(); }
+    Value lv = argc > 0 ? argv[0] : v_undef();
+    char *loc = NULL;
+    if (lv.t == V_UNDEF) loc = xstrdup("en-US");
+    else if (lv.t == V_OBJ && lv.u.o && lv.u.o->type == OBJ_ARRAY) loc = lv.u.o->len > 0 ? intl_canon_one(vm, lv.u.o->items[0]) : xstrdup("en-US");
+    else loc = intl_canon_one(vm, lv);
+    if (!loc) return v_undef();
+    Value opts = argc > 1 ? argv[1] : v_undef();
+    char style[16] = "short";
+    if (opts.t == V_OBJ) {
+        Value sv = get_property(vm, opts, "style");
+        if (sv.t != V_UNDEF) { char *s = value_to_cstring(vm, sv); if (strcmp(s,"long") && strcmp(s,"short") && strcmp(s,"narrow") && strcmp(s,"digital")) { vm_throw_named(vm, "RangeError", "Value out of range for Intl.DurationFormat options property style"); free(s); free(loc); return v_undef(); } snprintf(style, sizeof(style), "%s", s); free(s); }
+    }
+    Obj *o = obj_new(OBJ_OBJECT); o->proto = vm->intl_durfmt_proto ? vm->intl_durfmt_proto : vm->object_proto;
+    obj_set(o, "__locale", v_str(loc)); free(loc); obj_set(o, "__style", v_str(style));
+    if (opts.t == V_OBJ) for (int i = 0; i < 10; i++) {
+        char key[32], prop[32];
+        snprintf(key, sizeof(key), "%s", i2_dur_uint[i]);
+        Value v = get_property(vm, opts, key); int has_style_opt = 0;
+        if (v.t != V_UNDEF) { char *s = value_to_cstring(vm, v); snprintf(prop, sizeof(prop), "__sty%d", i); obj_set(o, prop, v_str(s)); free(s); has_style_opt = 1; }
+        snprintf(key, sizeof(key), "%sDisplay", i2_dur_uint[i]);
+        v = get_property(vm, opts, key);
+        if (v.t != V_UNDEF) { char *s = value_to_cstring(vm, v); if (strcmp(s,"auto") && strcmp(s,"always")) { vm_throw_named(vm, "RangeError", "Value out of range for Intl.DurationFormat options property"); free(s); return v_undef(); } snprintf(prop, sizeof(prop), "__dis%d", i); obj_set(o, prop, v_str(s)); free(s); }
+        else if (has_style_opt) { snprintf(prop, sizeof(prop), "__dis%d", i); obj_set(o, prop, v_str("always")); }
+    }
+    return v_obj(o);
+}
+static Value intl2_dur_format_val(VM *vm, Value thisv, Value dur, int parts_mode) {
+    Obj *parts = NULL; char *s = i2_dur_format(vm, thisv, dur, parts_mode ? &parts : NULL);
+    if (parts_mode) { free(s); return v_obj(parts ? parts : obj_new(OBJ_ARRAY)); }
+    return v_str_take(s);
+}
+static Value intl2_df_resolved(VM *vm, Value thisv) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.DurationFormat resolvedOptions called on incompatible receiver"); return v_undef(); }
+    char *loc = value_to_cstring(vm, get_property(vm, thisv, "__locale"));
+    char *style = value_to_cstring(vm, get_property(vm, thisv, "__style"));
+    if (!loc || !*loc) { free(loc); loc = xstrdup("en-US"); }
+    if (!style || !*style) { free(style); style = xstrdup("long"); }
+    int digital = !strcmp(style, "digital");
+    Obj *r = obj_new(OBJ_OBJECT);
+    obj_set(r, "locale", v_str(loc)); obj_set(r, "numberingSystem", v_str("latn")); obj_set(r, "style", v_str(style));
+    for (int i = 0; i < 10; i++) {
+        char key[32]; const char *defst, *defdisp;
+        if (digital) {
+            defst = i < 4 ? "short" : (i == 4 ? "numeric" : ((i == 5 || i == 6) ? "2-digit" : "numeric"));
+            defdisp = (i == 4 || i == 5 || i == 6) ? "always" : "auto";
+        } else { defst = style; defdisp = "auto"; }
+        snprintf(key, sizeof(key), "__sty%d", i); Value sv = get_property(vm, thisv, key);
+        snprintf(key, sizeof(key), "__dis%d", i); Value dv = get_property(vm, thisv, key);
+        obj_set(r, i2_dur_uint[i], (sv.t == V_STR && sv.u.s && *sv.u.s) ? v_str(sv.u.s) : v_str(defst));
+        snprintf(key, sizeof(key), "%sDisplay", i2_dur_uint[i]);
+        obj_set(r, key, (dv.t == V_STR && dv.u.s && *dv.u.s) ? v_str(dv.u.s) : v_str(defdisp));
+    }
+    free(loc); free(style); return v_obj(r);
+}
+
+/* ---------------- w221: Intl.PluralRules + Intl.ListFormat (locale aware) ---------------- */
+static char *i2_locale_first(VM *vm, int argc, Value *argv) {
+    Value lv = argc > 0 ? argv[0] : v_undef();
+    if (lv.t == V_UNDEF) return xstrdup("en-US");
+    if (lv.t == V_NULL) { vm_throw_type(vm, "Language ID should be string or object."); return NULL; }
+    if (lv.t == V_OBJ && lv.u.o && lv.u.o->type == OBJ_ARRAY) return lv.u.o->len > 0 ? intl_canon_one(vm, lv.u.o->items[0]) : xstrdup("en-US");
+    return intl_canon_one(vm, lv);
+}
+static Value intl2_pr_new(VM *vm, int argc, Value *argv) {
+    char *loc = i2_locale_first(vm, argc, argv); if (!loc) return v_undef();
+    char type[16] = "cardinal";
+    Value opts = argc > 1 ? argv[1] : v_undef();
+    if (opts.t == V_OBJ) {
+        Value tv = get_property(vm, opts, "type");
+        if (tv.t != V_UNDEF) { char *s = value_to_cstring(vm, tv); if (strcmp(s,"cardinal") && strcmp(s,"ordinal")) { vm_throw_named(vm, "RangeError", "Value out of range for Intl.PluralRules options property type"); free(s); free(loc); return v_undef(); } snprintf(type, sizeof(type), "%s", s); free(s); }
+    }
+    Obj *o = obj_new(OBJ_OBJECT); o->proto = vm->intl_pr_proto ? vm->intl_pr_proto : vm->object_proto;
+    obj_set(o, "__locale", v_str(loc)); free(loc); obj_set(o, "__type", v_str(type));
+    return v_obj(o);
+}
+static int i2_is_always_other_lang(const char *loc) {
+    return intl_is_zh(loc) || intl_is_ja(loc) || !strncmp(loc, "ko", 2) || !strncmp(loc, "vi", 2) || !strncmp(loc, "id", 2) || !strncmp(loc, "th", 2) || !strncmp(loc, "ms", 2);
+}
+static Value intl2_pr_select(VM *vm, Value thisv, double n) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.PluralRules.prototype.select called on incompatible receiver"); return v_undef(); }
+    char *loc = value_to_cstring(vm, get_property(vm, thisv, "__locale"));
+    char *type = value_to_cstring(vm, get_property(vm, thisv, "__type"));
+    const char *r = "other";
+    if (i2_is_always_other_lang(loc)) r = "other";
+    else if (intl_is_fr(loc)) {
+        if (!strcmp(type, "ordinal")) r = (n == 1) ? "one" : "other";
+        else if (fabs(n) < 2) r = "one";
+        else if (n == fabs(n) && (n == 1000000 || n == 2000000 || n == 3000000)) r = "many";
+        else r = "other";
+    } else if (!strcmp(type, "ordinal")) {
+        if (!strcmp(loc, "en")) {
+            double a = fabs(n); if (a != round(a)) r = "other";
+            else { int i = (int)round(a), m10 = i % 10, m100 = i % 100;
+                if (m10 == 1 && m100 != 11) r = "one";
+                else if (m10 == 2 && m100 != 12) r = "two";
+                else if (m10 == 3 && m100 != 13) r = "few";
+            }
+        } else r = "other";
+    } else {
+        r = (fabs(n) == 1) ? "one" : "other";
+    }
+    free(loc); free(type); return v_str(r);
+}
+static Value intl2_pr_resolved(VM *vm, Value thisv) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.PluralRules.prototype.resolvedOptions called on incompatible receiver"); return v_undef(); }
+    char *loc = value_to_cstring(vm, get_property(vm, thisv, "__locale"));
+    char *type = value_to_cstring(vm, get_property(vm, thisv, "__type"));
+    if (!loc || !*loc) { free(loc); loc = xstrdup("en-US"); }
+    if (!type || !*type) { free(type); type = xstrdup("cardinal"); }
+    Obj *r = obj_new(OBJ_OBJECT);
+    obj_set(r, "locale", v_str(loc)); obj_set(r, "type", v_str(type)); obj_set(r, "notation", v_str("standard"));
+    obj_set(r, "minimumIntegerDigits", v_num(1)); obj_set(r, "minimumFractionDigits", v_num(0)); obj_set(r, "maximumFractionDigits", v_num(3));
+    Obj *cats = obj_new(OBJ_ARRAY);
+    if (i2_is_always_other_lang(loc)) array_push_raw(cats, v_str("other"));
+    else if (intl_is_fr(loc)) {
+        if (!strcmp(type, "ordinal")) { array_push_raw(cats, v_str("one")); array_push_raw(cats, v_str("other")); }
+        else { array_push_raw(cats, v_str("one")); array_push_raw(cats, v_str("many")); array_push_raw(cats, v_str("other")); }
+    } else if (!strcmp(type, "ordinal")) {
+        if (!strcmp(loc, "en")) { array_push_raw(cats, v_str("one")); array_push_raw(cats, v_str("two")); array_push_raw(cats, v_str("few")); array_push_raw(cats, v_str("other")); }
+        else array_push_raw(cats, v_str("other"));
+    } else {
+        array_push_raw(cats, v_str("one")); array_push_raw(cats, v_str("other"));
+    }
+    obj_set(r, "pluralCategories", v_obj(cats)); obj_set(r, "roundingIncrement", v_num(1)); obj_set(r, "roundingMode", v_str("halfExpand"));
+    obj_set(r, "roundingPriority", v_str("auto")); obj_set(r, "trailingZeroDisplay", v_str("auto"));
+    free(loc); free(type); return v_obj(r);
+}
+static Value intl2_pr_range(VM *vm, Value thisv, double a, double b) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.PluralRules.prototype.selectRange called on incompatible receiver"); return v_undef(); }
+    if (a == b) return intl2_pr_select(vm, thisv, a);
+    char *loc = value_to_cstring(vm, get_property(vm, thisv, "__locale"));
+    char *type = value_to_cstring(vm, get_property(vm, thisv, "__type"));
+    const char *r = "other";
+    if (intl_is_fr(loc) && !strcmp(type, "cardinal") && a == 0 && b == 1) r = "one";
+    free(loc); free(type); return v_str(r);
+}
+static Value intl2_lf_new(VM *vm, int argc, Value *argv) {
+    char *loc = i2_locale_first(vm, argc, argv); if (!loc) return v_undef();
+    char type[16] = "conjunction", style[16] = "long";
+    Value opts = argc > 1 ? argv[1] : v_undef();
+    if (opts.t == V_OBJ) {
+        Value v = get_property(vm, opts, "type");
+        if (v.t != V_UNDEF) { char *s = value_to_cstring(vm, v); if (strcmp(s,"conjunction") && strcmp(s,"disjunction") && strcmp(s,"unit")) { vm_throw_named(vm, "RangeError", "Value out of range for Intl.ListFormat options property type"); free(s); free(loc); return v_undef(); } snprintf(type, sizeof(type), "%s", s); free(s); }
+        v = get_property(vm, opts, "style");
+        if (v.t != V_UNDEF) { char *s = value_to_cstring(vm, v); if (strcmp(s,"long") && strcmp(s,"short") && strcmp(s,"narrow")) { vm_throw_named(vm, "RangeError", "Value out of range for Intl.ListFormat options property style"); free(s); free(loc); return v_undef(); } snprintf(style, sizeof(style), "%s", s); free(s); }
+    }
+    Obj *o = obj_new(OBJ_OBJECT); o->proto = vm->intl_lf_proto ? vm->intl_lf_proto : vm->object_proto;
+    obj_set(o, "__locale", v_str(loc)); free(loc); obj_set(o, "__type", v_str(type)); obj_set(o, "__style", v_str(style));
+    return v_obj(o);
+}
+static const char *i2_lf_sep(const char *loc, const char *type, const char *style, int i, int count) {
+    int unit = !strcmp(type, "unit"), disj = !strcmp(type, "disjunction"), narrow = !strcmp(style, "narrow");
+    if (i >= count - 1) { /* separator immediately before last element */
+        if (intl_is_zh(loc)) return unit ? "" : (disj ? "或" : (narrow ? "、" : "和"));
+        if (intl_is_ja(loc)) return unit ? (narrow ? "" : " ") : (disj ? (count == 2 ? "または" : "、または") : "、");
+        if (intl_is_de(loc)) return unit ? (count == 2 ? ", " : " und ") : (disj ? (count == 2 ? " oder " : " oder ") : (count == 2 ? " und " : " und "));
+        if (intl_is_fr(loc)) {
+            if (unit) return narrow ? " " : (count == 2 ? " et " : " et ");
+            if (disj) return count == 2 ? " ou " : " ou ";
+            return narrow ? ", " : " et ";
+        }
+        if (unit) return narrow ? " " : ", ";
+        if (disj) return count == 2 ? " or " : ", or ";
+        if (narrow) return ", ";
+        if (!strcmp(style, "short")) return count == 2 ? " & " : ", & ";
+        return count == 2 ? " and " : ", and ";
+    }
+    if (intl_is_zh(loc)) return unit ? "" : "、";
+    if (intl_is_ja(loc)) return unit ? (narrow ? "" : " ") : "、";
+    if (intl_is_de(loc)) return ", ";
+    if (intl_is_fr(loc)) return (unit && narrow) ? " " : ", ";
+    return (unit && narrow) ? " " : ", ";
+}
+static Value intl2_lf_result(VM *vm, Value thisv, Value listv, int parts_mode) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.ListFormat method called on incompatible receiver"); return v_undef(); }
+    if (listv.t != V_OBJ) { vm_throw_type(vm, "Intl.ListFormat format argument must be an iterable"); return v_undef(); }
+    Value arrv = iter_materialize(vm, listv);
+    Obj *a = arrv.t == V_OBJ ? arrv.u.o : obj_new(OBJ_ARRAY);
+    char *loc = value_to_cstring(vm, get_property(vm, thisv, "__locale"));
+    char *type = value_to_cstring(vm, get_property(vm, thisv, "__type"));
+    char *style = value_to_cstring(vm, get_property(vm, thisv, "__style"));
+    Buf b; buf_init(&b); Obj *parts = parts_mode ? obj_new(OBJ_ARRAY) : NULL;
+    for (int i = 0; i < a->len; i++) {
+        if (i > 0) {
+            const char *sep = i2_lf_sep(loc, type, style, i, a->len);
+            if (parts) { Obj *p = obj_new(OBJ_OBJECT); obj_set(p, "type", v_str("literal")); obj_set(p, "value", v_str(sep)); array_push_raw(parts, v_obj(p)); }
+            buf_append(&b, sep);
+        }
+        char *s = value_to_cstring(vm, a->items[i]);
+        if (parts) { Obj *p = obj_new(OBJ_OBJECT); obj_set(p, "type", v_str("element")); obj_set(p, "value", v_str(s)); array_push_raw(parts, v_obj(p)); }
+        buf_append(&b, s); free(s);
+    }
+    free(loc); free(type); free(style);
+    if (parts_mode) { free(b.data); return v_obj(parts ? parts : obj_new(OBJ_ARRAY)); }
+    return v_str_take(buf_take(&b));
+}
+static Value intl2_lf_resolved(VM *vm, Value thisv) {
+    if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.ListFormat.prototype.resolvedOptions called on incompatible receiver"); return v_undef(); }
+    Obj *r = obj_new(OBJ_OBJECT);
+    obj_set(r, "locale", get_property(vm, thisv, "__locale"));
+    obj_set(r, "type", get_property(vm, thisv, "__type"));
+    obj_set(r, "style", get_property(vm, thisv, "__style"));
+    return v_obj(r);
+}

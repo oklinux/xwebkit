@@ -464,6 +464,8 @@ struct VM {
     Obj *intl_dn_proto;
     Obj *intl_rtf_proto;
     Obj *intl_seg_proto;
+    Obj *intl_segments_proto;
+    Obj *intl_segiter_proto;
     Obj *intl_locale_proto;
     Obj *intl_durfmt_proto;
     Obj *dom_exception_proto;

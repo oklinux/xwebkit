@@ -836,6 +836,14 @@ static void init_builtins(VM *vm) {
     def_native(vm->intl_locale_proto, "toString", B_LOCALE_TOSTRING);
     def_native(vm->intl_locale_proto, "maximize", B_LOCALE_MAX);
     def_native(vm->intl_locale_proto, "minimize", B_LOCALE_MIN);
+    {
+        const char *lprops[] = {"baseName","language","script","region","calendar","collation","hourCycle","numberingSystem","caseFirst","numeric"};
+        for (int li = 0; li < 10; li++) {
+            char gname[64]; snprintf(gname, sizeof(gname), "get %s", lprops[li]);
+            obj_define_accessor(vm->intl_locale_proto, lprops[li], make_native_value(B_LOCALE_GET, gname), v_undef());
+            Prop *lp = obj_find_prop(vm->intl_locale_proto, lprops[li]); if (lp) lp->enumerable = 0;
+        }
+    }
     XCJS_INTL_CTOR(df_ctor, B_INTL_DURFMT, "DurationFormat", vm->intl_durfmt_proto, 0);
     def_native(vm->intl_durfmt_proto, "format", B_DF_FORMAT);
     def_native(vm->intl_durfmt_proto, "formatToParts", B_DF_PARTS);
@@ -1608,6 +1616,15 @@ static void init_builtins(VM *vm) {
         { Prop *tp = obj_find_prop(ip, "Symbol.\037toStringTag"); if (tp) { tp->enumerable = 0; tp->configurable = 1; } }
         obj_set(iter_glob, "prototype", v_obj(ip));
         vm->iterator_proto = ip;
+        if (vm->intl_seg_proto) {
+            Obj *sp = obj_new(OBJ_OBJECT); sp->proto = ip;
+            def_native(sp, "containing", B_SEG_CONTAINING);
+            def_native(sp, "Symbol.\037iterator", B_SEG_ITER);
+            vm->intl_segments_proto = sp;
+            Obj *sip = obj_new(OBJ_OBJECT); sip->proto = ip;
+            def_native(sip, "next", B_SEG_NEXT);
+            vm->intl_segiter_proto = sip;
+        }
         Obj *wip = obj_new(OBJ_OBJECT); wip->proto = ip;
         def_native(wip, "next", B_IH_NEXT);
         def_native(wip, "return", B_IH_RETURN);

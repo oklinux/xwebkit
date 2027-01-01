@@ -14587,13 +14587,16 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
     case B_RTF_FORMAT: return rtf_format(vm, thisv, argc ? value_to_number(argv[0]) : 0, argc > 1 ? argv[1] : v_str("day"));
     case B_RTF_PARTS: return rtf_parts(vm, thisv, argc ? value_to_number(argv[0]) : 0, argc > 1 ? argv[1] : v_str("day"));
     case B_RTF_RESOLVED: return rtf_resolved(vm, thisv);
-    case B_INTL_PLURALRULES: return intl_plural_new(vm, argc, argv);
-    case B_INTL_LISTFORMAT: return intl_list_new(vm, argc, argv);
-    case B_PR_SELECT: return pr_select(vm, thisv, argc ? value_to_number(argv[0]) : 0);
-    case B_PR_RESOLVED: return pr_resolved(vm, thisv);
-    case B_LF_FORMAT: return lf_format(vm, thisv, argc ? argv[0] : v_undef());
-    case B_INTL_SEGMENTER: return intl_segmenter_new(vm, argc, argv);
-    case B_SEG_SEGMENT: return seg_segment(vm, thisv, argc, argv);
+    case B_INTL_PLURALRULES: return intl2_pr_new(vm, argc, argv);
+    case B_INTL_LISTFORMAT: return intl2_lf_new(vm, argc, argv);
+    case B_PR_SELECT: return intl2_pr_select(vm, thisv, argc ? value_to_number(argv[0]) : 0);
+    case B_PR_RESOLVED: return intl2_pr_resolved(vm, thisv);
+    case B_LF_FORMAT: return intl2_lf_result(vm, thisv, argc ? argv[0] : v_undef(), 0);
+    case B_INTL_SEGMENTER: return intl2_segmenter_new(vm, argc, argv);
+    case B_SEG_SEGMENT: return intl2_seg_segment(vm, thisv, argc, argv);
+    case B_SEG_ITER: return intl2_seg_iter(vm, thisv);
+    case B_SEG_NEXT: return intl2_seg_next(vm, thisv);
+    case B_SEG_CONTAINING: return intl2_seg_containing(vm, thisv, argc > 0 ? argv[0] : v_undef(), argc > 0);
     case B_SEG_RESOLVED: {
         Obj *o = obj_new(OBJ_OBJECT);
         obj_set(o, "granularity", thisv.t == V_OBJ ? get_property(vm, thisv, "__gran") : v_str("grapheme"));
@@ -14601,17 +14604,9 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
         obj_set(o, "lineBreak", v_str("word"));
         return v_obj(o);
     }
-    case B_INTL_DURFMT: return intl_durfmt_new(vm, argc, argv);
-    case B_DF_FORMAT: {
-        Value d = argc ? argv[0] : v_undef();
-        char *r = dur_format_value(vm, thisv, d, NULL);
-        return v_str_take(r);
-    }
-    case B_DF_PARTS: {
-        Value d = argc ? argv[0] : v_undef(); Obj *parts = NULL;
-        char *r = dur_format_value(vm, thisv, d, &parts); free(r);
-        return v_obj(parts ? parts : obj_new(OBJ_ARRAY));
-    }
+    case B_INTL_DURFMT: return intl2_durfmt_new(vm, argc, argv);
+    case B_DF_FORMAT: return intl2_dur_format_val(vm, thisv, argc ? argv[0] : v_undef(), 0);
+    case B_DF_PARTS: return intl2_dur_format_val(vm, thisv, argc ? argv[0] : v_undef(), 1);
     case B_INTL_NF: return intl2_nf_new(vm, argc, argv);
     case B_INTL_DTF: return intl2_dtf_new(vm, argc, argv);
     case B_INTL_COLLATOR: return intl_collator_new(vm, argc, argv);
@@ -14626,14 +14621,15 @@ static Value native_dispatch(VM *vm, Value thisv, int argc, Value *argv, int id)
     case B_DTF_RANGE_PARTS: return intl_dtf_range(vm, thisv, argc, argv, 1);
     case B_COLL_COMPARE_GET: return intl_coll_compare_get(vm, thisv);
     case B_COLL_RESOLVED: return intl_coll_resolved(vm, thisv);
-    case B_LF_PARTS: return intl_lf_parts(vm, thisv, argc ? argv[0] : v_undef());
-    case B_LF_RESOLVED: return intl_lf_resolved(vm, thisv);
-    case B_PR_RANGE: return intl_pr_range(vm, thisv, argc > 0 ? value_to_number(argv[0]) : 0, argc > 1 ? value_to_number(argv[1]) : 0);
+    case B_LF_PARTS: return intl2_lf_result(vm, thisv, argc ? argv[0] : v_undef(), 1);
+    case B_LF_RESOLVED: return intl2_lf_resolved(vm, thisv);
+    case B_PR_RANGE: return intl2_pr_range(vm, thisv, argc > 0 ? value_to_number(argv[0]) : 0, argc > 1 ? value_to_number(argv[1]) : 0);
     case B_DN_RESOLVED: return intl_dn_resolved(vm, thisv);
-    case B_DF_RESOLVED: return intl_df_resolved(vm, thisv);
+    case B_DF_RESOLVED: return intl2_df_resolved(vm, thisv);
     case B_INTL_CANON: return intl_canon_locales(vm, argc, argv);
-    case B_LOCALE_MAX: return intl_locale_simple(vm, thisv, 1);
-    case B_LOCALE_MIN: return intl_locale_simple(vm, thisv, 0);
+    case B_LOCALE_MAX: return intl2_locale_maxmin(vm, thisv, 1);
+    case B_LOCALE_MIN: return intl2_locale_maxmin(vm, thisv, 0);
+    case B_LOCALE_GET: return intl2_locale_get(vm, thisv);
     case B_COLL_COMPARE: {
         char *a = argc ? value_to_cstring(vm, argv[0]) : xstrdup("");
         char *b = argc > 1 ? value_to_cstring(vm, argv[1]) : xstrdup("");
@@ -19376,12 +19372,10 @@ double w = 0, h = 0; if (argc > 0 && argv[0].t == V_OBJ) { Value wv = get_proper
     case B_STREAM_STUB: {
         Obj *o = obj_new(OBJ_OBJECT); Value rr = transform_new(vm, 0, NULL); obj_set(o, "readable", get_property(vm, rr, "readable")); obj_set(o, "writable", get_property(vm, rr, "writable")); obj_set(o, "encoding", v_str("utf-8")); obj_set(o, "format", argc > 0 ? value_to_string(vm, argv[0]) : v_str("gzip")); return v_obj(o);
     }
-    case B_INTL_LOCALE: return intl_locale_new(vm, argc, argv);
+    case B_INTL_LOCALE: return intl2_locale_new(vm, argc, argv);
     case B_LOCALE_TOSTRING: {
-        if (thisv.t != V_OBJ) return v_str("und");
+        if (thisv.t != V_OBJ) { vm_throw_type(vm, "Intl.Locale.prototype.toString called on incompatible receiver"); return v_undef(); }
         Value t = get_property(vm, thisv, "__tag");
-        if (t.t == V_STR) return t;
-        t = get_property(vm, thisv, "baseName");
         return t.t == V_STR ? t : v_str("und");
     }
     case B_INTL_SUPPORTED: return intl_supported(vm, argc, argv);

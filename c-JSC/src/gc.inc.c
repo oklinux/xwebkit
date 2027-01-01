@@ -143,7 +143,7 @@ static void gc_mark_roots(VM *vm) {
     }
     gc_mark_obj(vm->array_proto); gc_mark_obj(vm->ta_proto); gc_mark_obj(vm->ta_ctor); for (int ti = 1; ti < 13; ti++) { gc_mark_obj(vm->ta_protos[ti]); gc_mark_obj(vm->ta_ctors[ti]); } for (int ci = 1; ci < 4; ci++) gc_mark_obj(vm->coll_protos[ci]);
     gc_mark_obj(vm->blob_proto); gc_mark_obj(vm->file_proto); gc_mark_obj(vm->filereader_proto);
-    gc_mark_obj(vm->intl_nf_proto); gc_mark_obj(vm->intl_dtf_proto); gc_mark_obj(vm->intl_coll_proto); gc_mark_obj(vm->intl_pr_proto); gc_mark_obj(vm->intl_lf_proto); gc_mark_obj(vm->intl_dn_proto); gc_mark_obj(vm->intl_rtf_proto); gc_mark_obj(vm->intl_seg_proto); gc_mark_obj(vm->intl_locale_proto); gc_mark_obj(vm->intl_durfmt_proto);
+    gc_mark_obj(vm->intl_nf_proto); gc_mark_obj(vm->intl_dtf_proto); gc_mark_obj(vm->intl_coll_proto); gc_mark_obj(vm->intl_pr_proto); gc_mark_obj(vm->intl_lf_proto); gc_mark_obj(vm->intl_dn_proto); gc_mark_obj(vm->intl_rtf_proto); gc_mark_obj(vm->intl_seg_proto); gc_mark_obj(vm->intl_segments_proto); gc_mark_obj(vm->intl_segiter_proto); gc_mark_obj(vm->intl_locale_proto); gc_mark_obj(vm->intl_durfmt_proto);
     gc_mark_obj(vm->formdata_proto); gc_mark_obj(vm->headers_proto); gc_mark_obj(vm->usp_proto);
     gc_mark_obj(vm->url_proto); gc_mark_obj(vm->textencoder_proto); gc_mark_obj(vm->textdecoder_proto);
     gc_mark_obj(vm->crypto_proto); gc_mark_obj(vm->subtle_proto); gc_mark_obj(vm->cryptokey_proto);
