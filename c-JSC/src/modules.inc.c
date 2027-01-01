@@ -2584,6 +2584,20 @@ static Obj *modn_make_events(VM *vm) {
     obj_set(fn, "defaultMaxListeners", v_num(10));
     obj_set(fn, "captureRejections", v_bool(0));
     obj_set(fn, "errorMonitor", v_obj(obj_new(OBJ_SYMBOL)));
+    {
+        Value symfn = env_get(vm->global, "Symbol");
+        if (symfn.t == V_OBJ && value_is_callable_value(symfn)) {
+            const char *sdesc[2] = {"events.maxEventTargetListeners", "events.maxEventTargetListenersWarned"};
+            const char *skeys[2] = {"kMaxEventTargetListeners", "kMaxEventTargetListenersWarned"};
+            for (int si = 0; si < 2; si++) {
+                Value dv = v_str(sdesc[si]);
+                Value sv = call_value(vm, symfn, v_undef(), 1, &dv);
+                if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); break; }
+                obj_set(fn, skeys[si], sv);
+                Prop *sp = obj_find_prop(fn, skeys[si]); if (sp) sp->enumerable = 0;
+            }
+        }
+    }
     mutil_augment_events(vm, fn);
     return fn;
 }
