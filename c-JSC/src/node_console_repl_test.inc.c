@@ -3,6 +3,7 @@
 static Value mctr_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *mctr_make_console_module(VM *vm);
 static Obj *mctr_make_repl_module(VM *vm);
+static void mma_fn_meta(Obj *f, const char *name, double length);
 static Obj *mctr_make_test_module(VM *vm);
 static void mte2_augment_ctx(VM *vm, Obj *ctx);
 static void mte2_on_finish_ctx(VM *vm, Value ctx, Value err);
@@ -420,6 +421,30 @@ static Obj *mctr_make_console_module(VM *vm) {
     }
     obj_set(m, "Console", ctor);
     modn_def(m, "timeStamp", 12821);
+    {
+        Value h1 = modx_fn(vm, "", 16936, v_undef());
+        Value h2 = modx_fn(vm, "", 16937, v_undef());
+        if (h1.t == V_OBJ && h1.u.o) mma_fn_meta(h1.u.o, "", 1);
+        if (h2.t == V_OBJ && h2.u.o) mma_fn_meta(h2.u.o, "", 1);
+        obj_define_data(m, "_stdoutErrorHandler", h1, 1, 0, 1);
+        obj_define_data(m, "_stderrErrorHandler", h2, 1, 0, 1);
+        obj_define_data(m, "_ignoreErrors", v_bool(1), 1, 0, 1);
+        Obj *times = obj_new(OBJ_OBJECT);
+        if (vm->object_proto) times->proto = vm->object_proto;
+        obj_define_data(m, "_times", v_obj(times), 1, 0, 1);
+        Value gso = modx_fn(vm, "get", 16932, v_undef());
+        Value sso = modx_fn(vm, "set", 16933, v_undef());
+        Value gse = modx_fn(vm, "get", 16934, v_undef());
+        Value sse = modx_fn(vm, "set", 16935, v_undef());
+        if (gso.t == V_OBJ && gso.u.o) mma_fn_meta(gso.u.o, "get", 0);
+        if (sso.t == V_OBJ && sso.u.o) mma_fn_meta(sso.u.o, "set", 1);
+        if (gse.t == V_OBJ && gse.u.o) mma_fn_meta(gse.u.o, "get", 0);
+        if (sse.t == V_OBJ && sse.u.o) mma_fn_meta(sse.u.o, "set", 1);
+        obj_define_accessor(m, "_stdout", gso, sso);
+        obj_define_accessor(m, "_stderr", gse, sse);
+        Prop *p = obj_find_prop(m, "_stdout"); if (p) { p->enumerable = 0; p->configurable = 1; }
+        p = obj_find_prop(m, "_stderr"); if (p) { p->enumerable = 0; p->configurable = 1; }
+    }
     return m;
 }
 

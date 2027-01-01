@@ -903,8 +903,22 @@ static void msc_augment_module(VM *vm, const char *name, Obj *m) {
                 obj_define_data(msc_recov_proto, "constructor", msc_recov_ctor, 1, 0, 1);
             }
         }
-        if (op) op->enumerable = 0;
-        obj_set(m, "writer", modx_fn(vm, "writer", 15802, v_undef()));
+        if (op) {
+            Prop **pp = &m->props;
+            while (*pp) {
+                if (!strcmp((*pp)->key, "ReplServer")) {
+                    Prop *dead = *pp;
+                    *pp = dead->next;
+                    free(dead->key); free(dead);
+                    break;
+                }
+                pp = &(*pp)->next;
+            }
+            op = NULL;
+        }
+        Value wfn = modx_fn(vm, "writer", 15802, v_undef());
+        if (wfn.t == V_OBJ && wfn.u.o) mma_fn_meta(wfn.u.o, "writer", 1);
+        obj_set(m, "writer", wfn);
         if (oldc.t == V_OBJ && oldc.u.o) {
             function_define_meta(oldc.u.o, "REPLServer", 6);
             oldc.u.o->name = xstrdup("REPLServer");
@@ -926,8 +940,25 @@ static void msc_augment_module(VM *vm, const char *name, Obj *m) {
         }
         obj_set(m, "REPL_MODE_SLOPPY", sloppy.t != V_UNDEF ? sloppy : v_undef());
         obj_set(m, "REPL_MODE_STRICT", strict.t != V_UNDEF ? strict : v_undef());
+        if (msc_recov_ctor.t == V_OBJ && msc_recov_ctor.u.o) mma_fn_meta(msc_recov_ctor.u.o, "Recoverable", 1);
         obj_set(m, "Recoverable", msc_recov_ctor);
-        obj_set(m, "isValidSyntax", modx_fn(vm, "isValidSyntax", 15803, v_undef()));
+        Value isv = modx_fn(vm, "isValidSyntax", 15803, v_undef());
+        if (isv.t == V_OBJ && isv.u.o) mma_fn_meta(isv.u.o, "isValidSyntax", 1);
+        obj_set(m, "isValidSyntax", isv);
+        {
+            Value gbm = modx_fn(vm, "get", 16943, v_undef());
+            Value sbm = modx_fn(vm, "set", 16944, v_undef());
+            Value gbl = modx_fn(vm, "get", 16945, v_undef());
+            Value sbl = modx_fn(vm, "set", 16946, v_undef());
+            if (gbm.t == V_OBJ && gbm.u.o) mma_fn_meta(gbm.u.o, "", 0);
+            if (sbm.t == V_OBJ && sbm.u.o) mma_fn_meta(sbm.u.o, "", 1);
+            if (gbl.t == V_OBJ && gbl.u.o) mma_fn_meta(gbl.u.o, "", 0);
+            if (sbl.t == V_OBJ && sbl.u.o) mma_fn_meta(sbl.u.o, "", 1);
+            obj_define_accessor(m, "builtinModules", gbm, sbm);
+            obj_define_accessor(m, "_builtinLibs", gbl, sbl);
+            Prop *p = obj_find_prop(m, "builtinModules"); if (p) { p->enumerable = 0; p->configurable = 1; }
+            p = obj_find_prop(m, "_builtinLibs"); if (p) { p->enumerable = 0; p->configurable = 1; }
+        }
     } else if (!strcmp(name, "async_hooks")) {
         Prop *a1 = obj_find_prop(m, "asyncId"); if (a1) a1->enumerable = 0;
         Prop *a2 = obj_find_prop(m, "async_hooks"); if (a2) a2->enumerable = 0;

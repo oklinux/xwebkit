@@ -724,6 +724,8 @@ static Obj *mme_get_sourcemap_ctor(VM *vm) {
     return mme_classes[0];
 }
 
+static Obj *mma_augment_module(VM *vm, Obj *old);
+
 static Obj *mme_build_module(VM *vm) {
     static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events","wasi","_stream_readable","_stream_writable","_stream_duplex","_stream_transform","_stream_passthrough","_http_agent","_http_client","_http_common","_http_incoming","_http_outgoing","_http_server","inspector","inspector/promises","_stream_wrap","tls","https","_tls_common","_tls_wrap","http2","cluster",NULL};
     Obj *m = obj_new(OBJ_OBJECT);
@@ -778,5 +780,5 @@ static Obj *mme_build_module(VM *vm) {
     obj_set(m, "SourceMap", v_obj(smc));
     obj_set(m, "getSourceMapsSupport", modn_new_fn("getSourceMapsSupport", 15711));
     obj_set(m, "setSourceMapsSupport", modn_new_fn("setSourceMapsSupport", 15712));
-    return m;
+    return mma_augment_module(vm, m);
 }

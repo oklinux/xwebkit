@@ -2246,6 +2246,7 @@ static Value mtrs_native(VM *vm, Value thisv, int argc, Value *argv, double mode
 static Value mzx_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static void mzx_gc_mark(void);
 static Value mme_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value mma_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static void mme_gc_mark(void);
 static Obj *mtr_make_reporters_module(VM *vm);
 static Obj *msea_make_module(VM *vm);
@@ -2898,6 +2899,16 @@ static Obj *modn_make_assert(VM *vm) {
     obj_set(strict, "partialDeepStrictEqual", modn_new_fn("partialDeepStrictEqual", 6000));
     obj_set(strict, "strict", v_obj(strict));
     obj_set(fn, "strict", v_obj(strict));
+    {
+        Obj *ap = obj_new(OBJ_OBJECT);
+        if (vm->object_proto) ap->proto = vm->object_proto;
+        obj_define_data(ap, "constructor", v_obj(fn), 1, 0, 1);
+        obj_define_data(fn, "prototype", v_obj(ap), 1, 0, 0);
+        Obj *sp = obj_new(OBJ_OBJECT);
+        if (vm->object_proto) sp->proto = vm->object_proto;
+        obj_define_data(sp, "constructor", v_obj(strict), 1, 0, 1);
+        obj_define_data(strict, "prototype", v_obj(sp), 1, 0, 0);
+    }
     return fn;
 }
 
@@ -6778,6 +6789,7 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 16600 && mode < 16700) return mrdl_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 16700 && mode < 16800) return msr_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 16800 && mode < 16900) return msp_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 16900 && mode < 17000) return mma_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15300 && mode < 15400) return mnetx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12000 && mode < 12200) return modnet_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 11000 && mode < 11200) return modc_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7780,6 +7792,7 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_test_reporters_sea.inc.c"
 #include "node_zlib_extra.inc.c"
 #include "node_module_extra.inc.c"
+#include "node_module_api.inc.c"
 #include "node_misc_extra.inc.c"
 #include "node_v8_extra.inc.c"
 #include "node_test_extra.inc.c"
