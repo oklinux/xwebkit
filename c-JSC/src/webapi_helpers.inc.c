@@ -1212,6 +1212,61 @@ static unsigned char *crypto_aes_ctr_run(const unsigned char *key, size_t kn, co
     }
     *out_n = n; return out;
 }
+
+/* ---------- w227: WebCrypto AES-KW (RFC 3394, pure C) ---------- */
+static const char *const crypto_aes_kw_usage[] = { "wrapKey", "unwrapKey", NULL };
+static unsigned char *crypto_aes_kw_wrap(const unsigned char *kek, size_t kn, const unsigned char *plain, size_t n, size_t *out_n, const char **ename, const char **emsg) {
+    if (n < 16 || (n % 8) != 0) { *ename = "OperationError"; *emsg = "The operation failed for an operation-specific reason"; return NULL; }
+    int nk = kn == 32 ? 8 : kn == 24 ? 6 : 4, nr = nk + 6;
+    unsigned char rk[240]; aes_expand(kek, nk, rk);
+    size_t nblk = n / 8;
+    unsigned char *out = (unsigned char *)malloc(n + 8);
+    if (!out) { *ename = "OperationError"; *emsg = "Out of memory"; return NULL; }
+    unsigned char a[8] = {0xA6,0xA6,0xA6,0xA6,0xA6,0xA6,0xA6,0xA6};
+    memcpy(out + 8, plain, n);
+    for (int j = 0; j < 6; j++) {
+        for (size_t i = 0; i < nblk; i++) {
+            unsigned char blk[16], enc[16];
+            memcpy(blk, a, 8); memcpy(blk + 8, out + 8 + i * 8, 8);
+            aes_encrypt_block(rk, nr, blk, enc);
+            uint64_t t = (uint64_t)nblk * (uint64_t)j + (uint64_t)i + 1;
+            for (int q = 0; q < 8; q++) a[q] = (unsigned char)(enc[q] ^ (unsigned char)(t >> (56 - 8 * q)));
+            memcpy(out + 8 + i * 8, enc + 8, 8);
+        }
+    }
+    memcpy(out, a, 8);
+    *out_n = n + 8;
+    return out;
+}
+static unsigned char *crypto_aes_kw_unwrap(const unsigned char *kek, size_t kn, const unsigned char *ct, size_t n, size_t *out_n, const char **ename, const char **emsg) {
+    if (n < 24 || (n % 8) != 0) { *ename = "OperationError"; *emsg = "The operation failed for an operation-specific reason"; return NULL; }
+    int nk = kn == 32 ? 8 : kn == 24 ? 6 : 4, nr = nk + 6;
+    unsigned char rk[240]; aes_expand(kek, nk, rk);
+    size_t nblk = (n - 8) / 8;
+    unsigned char *out = (unsigned char *)malloc(n);
+    if (!out) { *ename = "OperationError"; *emsg = "Out of memory"; return NULL; }
+    unsigned char a[8]; memcpy(a, ct, 8);
+    memcpy(out + 8, ct + 8, n - 8);
+    for (int j = 5; j >= 0; j--) {
+        for (size_t idx = nblk; idx > 0; idx--) {
+            size_t i = idx - 1;
+            uint64_t t = (uint64_t)nblk * (uint64_t)j + (uint64_t)idx;
+            unsigned char blk[16], dec[16];
+            for (int q = 0; q < 8; q++) blk[q] = (unsigned char)(a[q] ^ (unsigned char)(t >> (56 - 8 * q)));
+            memcpy(blk + 8, out + 8 + i * 8, 8);
+            aes_decrypt_block(rk, nr, blk, dec);
+            memcpy(a, dec, 8);
+            memcpy(out + 8 + i * 8, dec + 8, 8);
+        }
+    }
+    static const unsigned char iv[8] = {0xA6,0xA6,0xA6,0xA6,0xA6,0xA6,0xA6,0xA6};
+    unsigned char diff = 0;
+    for (int i = 0; i < 8; i++) diff |= (unsigned char)(a[i] ^ iv[i]);
+    if (diff) { free(out); *ename = "OperationError"; *emsg = "The operation failed for an operation-specific reason"; return NULL; }
+    memmove(out, out + 8, n - 8);
+    *out_n = n - 8;
+    return out;
+}
 static unsigned char *crypto_hkdf_run(int hw, const unsigned char *key, size_t kn, const unsigned char *salt, size_t saltn, const unsigned char *info, size_t infon, size_t outlen, const char **ename, const char **emsg) {
     int hlen = crypto_hash_len(hw);
     if (outlen > (size_t)255 * (size_t)hlen) { *ename = "OperationError"; *emsg = "HKDF output length exceeds 255 * hash length"; return NULL; }
@@ -1384,6 +1439,37 @@ static int crypto_parse_usages(VM *vm, Value uv, const char *const *allowed, int
         free(u);
     }
     if (a->len == 0 && !allow_empty) { *ename = "SyntaxError"; *emsg = "Usages cannot be empty when creating a key."; return 0; }
+    *out = v_obj(a);
+    return 1;
+}
+static int crypto_parse_usages_label(VM *vm, Value uv, const char *const *allowed, const char *label, int import_empty, Value *out, const char **ename, const char **emsg) {
+    if (uv.t != V_OBJ || !uv.u.o || uv.u.o->type != OBJ_ARRAY) {
+        *ename = "TypeError"; *emsg = "Usages must be a sequence of key usages"; return 0;
+    }
+    Obj *a = obj_new(OBJ_ARRAY);
+    for (int i = 0; i < uv.u.o->len; i++) {
+        char *u = value_to_cstring(vm, uv.u.o->items[i]);
+        if (vm_stopped(vm)) { free(u); *ename = "TypeError"; *emsg = "Invalid key usage value"; return 0; }
+        if (!u) continue;
+        if (!crypto_usage_allowed(u, allowed)) {
+            free(u); *ename = "SyntaxError";
+            static char buf[128];
+            snprintf(buf, sizeof(buf), "Unsupported key usage for %s key", label);
+            *emsg = buf; return 0;
+        }
+        int dup = 0;
+        for (int j = 0; j < a->len; j++) {
+            const char *e = a->items[j].t == V_STR ? a->items[j].u.s : "";
+            if (!strcmp(e, u)) { dup = 1; break; }
+        }
+        if (!dup) array_push_raw(a, v_str(u));
+        free(u);
+    }
+    if (a->len == 0) {
+        *ename = "SyntaxError";
+        *emsg = import_empty ? "Usages cannot be empty when importing a secret key." : "Usages cannot be empty when creating a key.";
+        return 0;
+    }
     *out = v_obj(a);
     return 1;
 }
@@ -2974,6 +3060,14 @@ static int ec_ecdh_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, char *al
             outbits = bits;
             if (!crypto_parse_usages(vm, argv[4], ec_aes_usage, 0, &usages, &ename, &emsg)) { free(dalg_up); free(xb); return crypto_reject(vm, p, ename, emsg), 1; }
             strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+        } else if (!strcmp(dalg_up, "AES-KW")) {
+            Value lv = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
+            if (lv.t == V_UNDEF) { free(dalg_up); free(xb); return crypto_reject(vm, p, "TypeError", "AesDerivedKeyParams.length is required"), 1; }
+            int bits = (int)value_to_number(lv);
+            if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); free(xb); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256"), 1; }
+            outbits = bits;
+            if (!crypto_parse_usages_label(vm, argv[4], crypto_aes_kw_usage, "AES-KW", 1, &usages, &ename, &emsg)) { free(dalg_up); free(xb); return crypto_reject(vm, p, ename, emsg), 1; }
+            strncpy(dalg, dalg_up, 15); dalg[15] = 0;
         } else { free(dalg_up); free(xb); return crypto_reject(vm, p, "NotSupportedError", "Unsupported derived key algorithm"), 1; }
         free(dalg_up);
         if (outbits > c.bytes * 8) { free(xb); return crypto_reject(vm, p, "OperationError", "derived bit length is too small"), 1; }
@@ -3747,6 +3841,14 @@ static int x25519_derive_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, ch
             outbits = bits;
             if (!crypto_parse_usages(vm, argv[4], xw_aes_usage, 0, &usages, &ename, &emsg)) { free(dalg_up); return crypto_reject(vm, p, ename, emsg), 1; }
             strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+        } else if (!strcmp(dalg_up, "AES-KW")) {
+            Value lv = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
+            if (lv.t == V_UNDEF) { free(dalg_up); return crypto_reject(vm, p, "TypeError", "AesDerivedKeyParams.length is required"), 1; }
+            int bits = (int)value_to_number(lv);
+            if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256 bits"), 1; }
+            outbits = bits;
+            if (!crypto_parse_usages_label(vm, argv[4], crypto_aes_kw_usage, "AES-KW", 1, &usages, &ename, &emsg)) { free(dalg_up); return crypto_reject(vm, p, ename, emsg), 1; }
+            strncpy(dalg, dalg_up, 15); dalg[15] = 0;
         } else { free(dalg_up); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"), 1; }
         free(dalg_up);
         if (outbits > 256) return crypto_reject(vm, p, "OperationError", "derived bit length is too small"), 1;
@@ -3772,6 +3874,75 @@ static int x25519_derive_op(VM *vm, Obj *p, int iskey, int argc, Value *argv, ch
     promise_settle(vm, p, 1, v_obj(nk)); return 1;
 }
 
+static int aeskw_import_jwk(VM *vm, Obj *p, int argc, Value *argv, char *alg) {
+    free(alg);
+    Value jv = argv[1];
+    if (jv.t != V_OBJ || !jv.u.o) return crypto_reject(vm, p, "TypeError", "Failed to execute 'importKey' on 'SubtleCrypto': 2nd argument cannot be converted to dictionary."), 1;
+    Value kty = get_property(vm, jv, "kty");
+    char *ktys = kty.t == V_UNDEF ? NULL : value_to_cstring(vm, kty);
+    if (!ktys || strcmp(ktys, "oct")) { free(ktys); return crypto_reject(vm, p, "DataError", "Invalid JWK \"kty\" Parameter"), 1; }
+    free(ktys);
+    Value kv = get_property(vm, jv, "k");
+    if (kv.t != V_STR || !kv.u.s) return crypto_reject(vm, p, "DataError", "Invalid keyData"), 1;
+    size_t n = 0; unsigned char *raw = rsa_b64url_dec(kv.u.s, &n);
+    if (!raw || !(n == 16 || n == 24 || n == 32)) { free(raw); return crypto_reject(vm, p, "DataError", "Invalid key length"), 1; }
+    Value av = get_property(vm, jv, "alg");
+    if (av.t != V_UNDEF && av.t != V_NULL) {
+        char *as = value_to_cstring(vm, av);
+        const char *want = n == 16 ? "A128KW" : n == 24 ? "A192KW" : "A256KW";
+        if (!as || strcmp(as, want)) { free(as); free(raw); return crypto_reject(vm, p, "DataError", "JWK \"alg\" does not match the requested algorithm"), 1; }
+        free(as);
+    }
+    int extractable = value_to_bool(argv[3]);
+    Value ev = get_property(vm, jv, "ext");
+    if (ev.t != V_UNDEF && !value_to_bool(ev) && extractable) { free(raw); return crypto_reject(vm, p, "DataError", "JWK \"ext\" Parameter and extractable mismatch"), 1; }
+    Value opsv = get_property(vm, jv, "key_ops");
+    if (opsv.t != V_UNDEF && (opsv.t != V_OBJ || !opsv.u.o || opsv.u.o->type != OBJ_ARRAY)) {
+        free(raw); return crypto_reject(vm, p, "TypeError", "Failed to execute 'importKey' on 'SubtleCrypto': key_ops in 2nd argument cannot be converted to sequence."), 1;
+    }
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!crypto_parse_usages_label(vm, argv[4], crypto_aes_kw_usage, "AES-KW", 1, &usages, &ename, &emsg)) { free(raw); return crypto_reject(vm, p, ename, emsg), 1; }
+    if (opsv.t == V_OBJ && opsv.u.o) {
+        for (int i = 0; i < usages.u.o->len; i++) {
+            Value u = usages.u.o->items[i];
+            int found = 0;
+            for (int j = 0; j < opsv.u.o->len; j++) {
+                char *o = value_to_cstring(vm, opsv.u.o->items[j]);
+                int eq = o && u.t == V_STR && !strcmp(o, u.u.s);
+                free(o);
+                if (eq) { found = 1; break; }
+            }
+            if (!found) { free(raw); return crypto_reject(vm, p, "DataError", "Key operations and usage mismatch"), 1; }
+        }
+    }
+    Obj *k = crypto_new_key(vm, "secret", "AES-KW", -1, (int)(n * 8), raw, n, extractable, usages);
+    obj_set(k, "__fmt", v_str("jwk"));
+    obj_set(k, "__ext", argv[3]);
+    free(raw);
+    promise_settle(vm, p, 1, v_obj(k));
+    return 1;
+}
+static int aeskw_export_jwk(VM *vm, Obj *p, Value keyv, char *fmt) {
+    free(fmt);
+    if (!crypto_key_valid(keyv)) return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey"), 1;
+    if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    size_t n = 0; unsigned char *raw = crypto_key_raw_copy(keyv, &n);
+    if (!raw || !(n == 16 || n == 24 || n == 32)) { free(raw); return crypto_reject(vm, p, "OperationError", "Invalid AES-KW key"), 1; }
+    const char *alg = n == 16 ? "A128KW" : n == 24 ? "A192KW" : "A256KW";
+    Obj *jwk = obj_new(OBJ_OBJECT);
+    Obj *ops = obj_new(OBJ_ARRAY);
+    Value uv = get_property(vm, keyv, "usages");
+    if (uv.t == V_OBJ && uv.u.o && uv.u.o->type == OBJ_ARRAY) for (int i = 0; i < uv.u.o->len; i++) array_push_raw(ops, uv.u.o->items[i]);
+    obj_set(jwk, "key_ops", v_obj(ops));
+    obj_set(jwk, "ext", v_bool(1));
+    obj_set(jwk, "alg", v_str(alg));
+    obj_set(jwk, "kty", v_str("oct"));
+    char *b = rsa_b64url_enc(raw, n);
+    obj_set(jwk, "k", v_str(b));
+    free(b); free(raw);
+    promise_settle(vm, p, 1, v_obj(jwk));
+    return 1;
+}
 static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
     Obj *p = promise_new(vm);
     if (!(thisv.t == V_OBJ && thisv.u.o && thisv.u.o->is_subtle)) return crypto_reject(vm, p, "TypeError", "Illegal invocation");
@@ -3823,6 +3994,20 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
             promise_settle(vm, p, 1, v_obj(k));
             return v_obj(p);
         }
+        if (!strcmp(alg, "AES-KW")) {
+            Value lv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "length") : v_undef();
+            if (lv.t == V_UNDEF) { free(alg); return crypto_reject(vm, p, "TypeError", "AesKeyGenParams.length is required"); }
+            int bits = (int)value_to_number(lv);
+            if (!(bits == 128 || bits == 192 || bits == 256)) { free(alg); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256 bits"); }
+            Value usages = v_undef();
+            if (!crypto_parse_usages_label(vm, argv[2], crypto_aes_kw_usage, "AES-KW", 0, &usages, &ename, &emsg)) { free(alg); return crypto_reject(vm, p, ename, emsg); }
+            size_t n = (size_t)(bits / 8);
+            unsigned char rnd[32]; crypto_random_bytes(rnd, n);
+            Obj *k = crypto_new_key(vm, "secret", "AES-KW", -1, bits, rnd, n, extractable, usages);
+            free(alg);
+            promise_settle(vm, p, 1, v_obj(k));
+            return v_obj(p);
+        }
         if (!strcmp(alg, "AES-GCM") || !strcmp(alg, "AES-CBC") || !strcmp(alg, "AES-CTR")) {
             Value lv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "length") : v_undef();
             if (lv.t == V_UNDEF) { free(alg); return crypto_reject(vm, p, "TypeError", "AesKeyGenParams.length is required"); }
@@ -3851,6 +4036,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         int extractable = value_to_bool(argv[3]);
         int fk = crypto_format_kind(fmt);
         if (fk == 0) { free(fmt); free(alg); return crypto_reject(vm, p, "TypeError", "Invalid KeyFormat enum value"); }
+        if (!strcmp(fmt, "jwk") && !strcmp(alg, "AES-KW")) { aeskw_import_jwk(vm, p, argc, argv, alg); return v_obj(p); }
         if (!strcmp(alg, "X25519")) { if (x25519_import_any(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
         if (!strcmp(alg, "ED25519")) { if (ed_import_any(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
         if (!strcmp(alg, "ECDSA") || !strcmp(alg, "ECDH")) { if (ec_import_any(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
@@ -3879,6 +4065,9 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         } else if (!strcmp(alg, "AES-GCM") || !strcmp(alg, "AES-CBC") || !strcmp(alg, "AES-CTR")) {
             if (!(n == 16 || n == 24 || n == 32)) { free(raw); free(fmt); free(alg); return crypto_reject(vm, p, "DataError", "AES key data must be 128, 192, or 256 bits"); }
             if (!crypto_parse_usages(vm, argv[4], aes_usage, 0, &usages, &ename, &emsg)) { free(raw); free(fmt); free(alg); return crypto_reject(vm, p, ename, emsg); }
+        } else if (!strcmp(alg, "AES-KW")) {
+            if (!(n == 16 || n == 24 || n == 32)) { free(raw); free(fmt); free(alg); return crypto_reject(vm, p, "DataError", "Invalid key length"); }
+            if (!crypto_parse_usages_label(vm, argv[4], crypto_aes_kw_usage, "AES-KW", 1, &usages, &ename, &emsg)) { free(raw); free(fmt); free(alg); return crypto_reject(vm, p, ename, emsg); }
         } else if (!strcmp(alg, "PBKDF2") || !strcmp(alg, "HKDF")) {
             if (!crypto_parse_usages(vm, argv[4], derive_usage, 0, &usages, &ename, &emsg)) { free(raw); free(fmt); free(alg); return crypto_reject(vm, p, ename, emsg); }
         } else {
@@ -3900,7 +4089,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         { int ek_, ec_, ep_, edp_, exp_; int isec_ = crypto_key_valid(argv[1]) && ec_key_info(vm, argv[1], &ek_, &ec_, &ep_);
           int ised_ = crypto_key_valid(argv[1]) && ed_key_info(vm, argv[1], &edp_);
           int isx_ = crypto_key_valid(argv[1]) && x25519_key_info(vm, argv[1], &exp_);
-          if (!strcmp(fmt, "jwk")) { if (isx_) { if (x25519_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (ised_) { if (ed_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (isec_) { if (ec_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (rsa_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); }
+          if (!strcmp(fmt, "jwk")) { if (crypto_key_alg(vm, argv[1], "AES-KW")) { if (aeskw_export_jwk(vm, p, argv[1], xstrdup(fmt))) return v_obj(p); } else if (isx_) { if (x25519_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (ised_) { if (ed_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (isec_) { if (ec_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); } else if (rsa_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); }
           if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8")) { if (isx_) { if (x25519_export_der(vm, p, argv[1], fmt)) return v_obj(p); } else if (ised_) { if (ed_export_der(vm, p, argv[1], fmt)) return v_obj(p); } else if (isec_) { if (ec_export_der(vm, p, argv[1], fmt)) return v_obj(p); } else if (rsa_export_der(vm, p, argv[1], fmt)) return v_obj(p); }
           if (fk == 1) { char *fd_ = xstrdup(fmt); if (isx_ && x25519_export_raw(vm, p, argv[1], fd_)) return v_obj(p); if (ised_ && ed_export_raw(vm, p, argv[1], fd_)) return v_obj(p); if (!ised_ && !isx_) { char *fd2_ = xstrdup(fmt); if (ec_export_raw(vm, p, argv[1], fd2_)) return v_obj(p); } }
         }
@@ -3951,6 +4140,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         if (argc < 3) return crypto_reject(vm, p, "TypeError", isdec ? "Failed to execute 'decrypt' on 'SubtleCrypto': 3 arguments required" : "Failed to execute 'encrypt' on 'SubtleCrypto': 3 arguments required");
         char *alg = crypto_alg_upper(vm, argv[0]);
         if (!strcmp(alg, "RSA-OAEP")) { if (rsa_oaep_op(vm, p, isdec, argc, argv, alg)) return v_obj(p); }
+        if (!strcmp(alg, "AES-KW")) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name"); }
         int algkind = !strcmp(alg, "AES-GCM") ? 0 : !strcmp(alg, "AES-CBC") ? 1 : !strcmp(alg, "AES-CTR") ? 2 : -1;
         if (algkind < 0) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported encryption algorithm"); }
         if (!crypto_key_alg(vm, argv[1], alg)) { free(alg); return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"); }
@@ -4070,6 +4260,14 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
                     outbits = bits;
                     if (!crypto_parse_usages(vm, argv[4], aes_usage, 0, &usages, &ename, &emsg)) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, ename, emsg); }
                     strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+                } else if (!strcmp(dalg_up, "AES-KW")) {
+                    Value lv = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
+                    if (lv.t == V_UNDEF) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, "TypeError", "AesDerivedKeyParams.length is required"); }
+                    int bits = (int)value_to_number(lv);
+                    if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256"); }
+                    outbits = bits;
+                    if (!crypto_parse_usages_label(vm, argv[4], crypto_aes_kw_usage, "AES-KW", 1, &usages, &ename, &emsg)) { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, ename, emsg); }
+                    strncpy(dalg, dalg_up, 15); dalg[15] = 0;
                 } else { free(dalg_up); free(salt); free(info); free(keyraw); return crypto_reject(vm, p, "NotSupportedError", "Unsupported derived key algorithm"); }
                 free(dalg_up);
             }
@@ -4140,6 +4338,14 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
                 outbits = bits;
                 if (!crypto_parse_usages(vm, argv[4], aes_usage, 0, &usages, &ename, &emsg)) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, ename, emsg); }
                 strncpy(dalg, dalg_up, 15); dalg[15] = 0;
+            } else if (!strcmp(dalg_up, "AES-KW")) {
+                Value lv = dv.t == V_OBJ ? get_property(vm, dv, "length") : v_undef();
+                if (lv.t == V_UNDEF) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, "TypeError", "AesDerivedKeyParams.length is required"); }
+                int bits = (int)value_to_number(lv);
+                if (!(bits == 128 || bits == 192 || bits == 256)) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, "OperationError", "AES key length must be 128, 192, or 256"); }
+                outbits = bits;
+                if (!crypto_parse_usages_label(vm, argv[4], crypto_aes_kw_usage, "AES-KW", 1, &usages, &ename, &emsg)) { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, ename, emsg); }
+                strncpy(dalg, dalg_up, 15); dalg[15] = 0;
             } else { free(dalg_up); free(salt); free(keyraw); return crypto_reject(vm, p, "NotSupportedError", "Unsupported derived key algorithm"); }
             free(dalg_up);
         }
@@ -4166,32 +4372,45 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         if (fk == 0) { free(fmt); return crypto_reject(vm, p, "TypeError", "Invalid KeyFormat enum value"); }
         if (fk != 1) { free(fmt); return crypto_reject(vm, p, "NotSupportedError", "Unsupported key format"); }
         free(fmt);
-        Value wrapkey = isunwrap ? argv[2] : argv[2];
-        Value algv = isunwrap ? argv[3] : argv[3];
-        Value inkey = isunwrap ? argv[1] : argv[1];
-        if (!crypto_key_alg(vm, wrapkey, "AES-GCM")) return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch");
-        if (!crypto_key_has_usage(vm, wrapkey, isunwrap ? "unwrapKey" : "wrapKey")) return crypto_reject(vm, p, "InvalidAccessError", isunwrap ? "Unable to use this key to unwrapKey" : "Unable to use this key to wrapKey");
-        size_t kn = 0; if (!crypto_aes_key_len(wrapkey, &kn)) return crypto_reject(vm, p, "OperationError", "Invalid AES-GCM key length");
-        unsigned char *key = crypto_key_raw_copy(wrapkey, &kn);
-        if (!key || !(kn == 16 || kn == 24 || kn == 32)) { free(key); return crypto_reject(vm, p, "OperationError", "Invalid AES-GCM key"); }
+        Value wrapkey = argv[2];
+        Value algv = argv[3];
+        Value inkey = argv[1];
+        char *walg = crypto_alg_upper(vm, algv);
+        int walg_gcm = !strcmp(walg, "AES-GCM");
+        int walg_kw = !strcmp(walg, "AES-KW");
+        if (!walg_gcm && !walg_kw) {
+            if (!crypto_key_alg(vm, wrapkey, walg)) { free(walg); return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"); }
+            free(walg);
+            return crypto_reject(vm, p, "NotSupportedError", "Unrecognized algorithm name");
+        }
+        const char *want_alg = walg_gcm ? "AES-GCM" : "AES-KW";
+        if (!crypto_key_alg(vm, wrapkey, want_alg)) { free(walg); return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"); }
+        if (!crypto_key_has_usage(vm, wrapkey, isunwrap ? "unwrapKey" : "wrapKey")) { free(walg); return crypto_reject(vm, p, "InvalidAccessError", isunwrap ? "Unable to use this key to unwrapKey" : "Unable to use this key to wrapKey"); }
+        size_t kn = 0; if (!crypto_aes_key_len(wrapkey, &kn)) { free(walg); return crypto_reject(vm, p, "OperationError", walg_kw ? "Invalid AES-KW key length" : "Invalid AES-GCM key length"); }
+        size_t rawn = 0; unsigned char *key = crypto_key_raw_copy(wrapkey, &rawn);
+        if (!key || !(rawn == 16 || rawn == 24 || rawn == 32) || rawn != kn) { free(key); free(walg); return crypto_reject(vm, p, "OperationError", walg_kw ? "Invalid AES-KW key" : "Invalid AES-GCM key"); }
         unsigned char *iv = NULL, *aad = NULL; size_t ivn = 0, aadn = 0; int taglen = 16; const char *ename = NULL, *emsg = NULL;
-        if (!crypto_gcm_parse(vm, algv, &iv, &ivn, &aad, &aadn, &taglen, &ename, &emsg)) { free(key); return crypto_reject(vm, p, ename, emsg); }
+        if (walg_gcm && !crypto_gcm_parse(vm, algv, &iv, &ivn, &aad, &aadn, &taglen, &ename, &emsg)) { free(key); free(walg); return crypto_reject(vm, p, ename, emsg); }
         if (!isunwrap) {
-            if (!crypto_key_valid(inkey)) { free(key); free(iv); free(aad); return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey"); }
-            if (!value_to_bool(get_property(vm, inkey, "extractable"))) { free(key); free(iv); free(aad); return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"); }
+            if (!crypto_key_valid(inkey)) { free(key); free(walg); free(iv); free(aad); return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey"); }
+            if (!value_to_bool(get_property(vm, inkey, "extractable"))) { free(key); free(walg); free(iv); free(aad); return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"); }
             size_t dn = 0; unsigned char *data = crypto_key_raw_copy(inkey, &dn);
-            if (!data) { free(key); free(iv); free(aad); return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"); }
-            size_t on = 0; unsigned char *out = crypto_gcm_encrypt(key, kn, iv, ivn, aad, aadn, taglen, data, dn, &on);
-            free(key); free(iv); free(aad); free(data);
-            if (!out) return crypto_reject(vm, p, "OperationError", "AES-GCM wrap failed");
+            if (!data) { free(key); free(walg); free(iv); free(aad); return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"); }
+            size_t on = 0; unsigned char *out = NULL;
+            if (walg_kw) out = crypto_aes_kw_wrap(key, rawn, data, dn, &on, &ename, &emsg);
+            else out = crypto_gcm_encrypt(key, rawn, iv, ivn, aad, aadn, taglen, data, dn, &on);
+            free(key); free(walg); free(iv); free(aad); free(data);
+            if (!out) return crypto_reject(vm, p, ename ? ename : "OperationError", emsg ? emsg : "AES-KW wrap failed");
             Value res = ab_from_bytes(vm, (const char *)out, (int)on); free(out);
             promise_settle(vm, p, 1, res); return v_obj(p);
         }
         size_t dn = 0; unsigned char *data = crypto_bs_copy(inkey, &dn);
-        if (!data) { free(key); free(iv); free(aad); return crypto_reject(vm, p, "TypeError", "wrappedKey is not a BufferSource"); }
-        size_t on = 0; unsigned char *plain = crypto_gcm_decrypt(key, kn, iv, ivn, aad, aadn, taglen, data, dn, &on, &ename, &emsg);
-        free(key); free(iv); free(aad); free(data);
-        if (!plain) return crypto_reject(vm, p, ename ? ename : "OperationError", emsg ? emsg : "AES-GCM unwrap failed");
+        if (!data) { free(key); free(walg); free(iv); free(aad); return crypto_reject(vm, p, "TypeError", "wrappedKey is not a BufferSource"); }
+        size_t on = 0; unsigned char *plain = NULL;
+        if (walg_kw) plain = crypto_aes_kw_unwrap(key, rawn, data, dn, &on, &ename, &emsg);
+        else plain = crypto_gcm_decrypt(key, rawn, iv, ivn, aad, aadn, taglen, data, dn, &on, &ename, &emsg);
+        free(key); free(walg); free(iv); free(aad); free(data);
+        if (!plain) return crypto_reject(vm, p, ename ? ename : "OperationError", emsg ? emsg : "AES-KW unwrap failed");
         Value outalg = argv[4];
         char *ualg = crypto_alg_upper(vm, outalg);
         int uhw = -1, ubits = (int)(on * 8); Value usages = v_undef();
@@ -4210,11 +4429,22 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
                 }
             }
             if (!crypto_parse_usages(vm, argv[6], hmac_usage, 0, &usages, &ename, &emsg)) { free(ualg); free(plain); return crypto_reject(vm, p, ename, emsg); }
-        } else if (!strcmp(ualg, "AES-GCM")) {
-            if (!(on == 16 || on == 24 || on == 32)) { free(ualg); free(plain); return crypto_reject(vm, p, "DataError", "AES-GCM key data must be 128, 192, or 256 bits"); }
-            if (!crypto_parse_usages(vm, argv[6], aes_usage, 0, &usages, &ename, &emsg)) { free(ualg); free(plain); return crypto_reject(vm, p, ename, emsg); }
+        } else if (!strcmp(ualg, "AES-GCM") || !strcmp(ualg, "AES-CBC") || !strcmp(ualg, "AES-CTR") || !strcmp(ualg, "AES-KW")) {
+            if (!(on == 16 || on == 24 || on == 32)) { free(ualg); free(plain); return crypto_reject(vm, p, "DataError", "AES key data must be 128, 192, or 256 bits"); }
+            if (!strcmp(ualg, "AES-KW")) {
+                if (!crypto_parse_usages_label(vm, argv[6], crypto_aes_kw_usage, "AES-KW", 1, &usages, &ename, &emsg)) { free(ualg); free(plain); return crypto_reject(vm, p, ename, emsg); }
+            } else if (!crypto_parse_usages_label(vm, argv[6], aes_usage, ualg, 1, &usages, &ename, &emsg)) { free(ualg); free(plain); return crypto_reject(vm, p, ename, emsg); }
         } else { free(ualg); free(plain); return crypto_reject(vm, p, "NotSupportedError", "Unsupported unwrapped key algorithm"); }
         Obj *nk = crypto_new_key(vm, "secret", ualg, uhw, ubits, plain, on, value_to_bool(argv[5]), usages);
+        if (!strcmp(ualg, "HMAC") && uhw >= 0) {
+            Obj *al = obj_new(OBJ_OBJECT);
+            obj_set(al, "name", v_str("HMAC"));
+            obj_set(al, "length", v_num((double)ubits));
+            Obj *ho = obj_new(OBJ_OBJECT);
+            obj_set(ho, "name", v_str(crypto_hash_canon(uhw)));
+            obj_set(al, "hash", v_obj(ho));
+            obj_set(nk, "algorithm", v_obj(al));
+        }
         free(ualg); free(plain);
         promise_settle(vm, p, 1, v_obj(nk));
         return v_obj(p);
