@@ -14,6 +14,7 @@ static int dns_default_ready = 0;
 static DnRes *dns_resolvers[DN_MAX_RESOLVERS];
 static int dns_resolver_count = 0;
 static unsigned short dns_txid = 0x4a11;
+static char dn_result_order[16] = "verbatim";
 
 static void dns_load_resolv(void) {
     if (dns_default_ready) return;
@@ -211,6 +212,7 @@ static int dn_qtype_from_name(const char *s) {
     if (!strcasecmp(s, "ANY")) return 255;
     if (!strcasecmp(s, "CAA")) return 257;
     if (!strcasecmp(s, "NAPTR")) return 35;
+    if (!strcasecmp(s, "TLSA")) return 52;
     return -1;
 }
 static const char *dn_qtype_label(int t) {
@@ -325,6 +327,16 @@ static int dn_exec_query(VM *vm, DnRes *res, const char *host, int qtype, int wi
             if (dn_read_name(resp, rlen, &np, ex, sizeof(ex)) == 0) {
                 Obj *o = obj_new(OBJ_OBJECT); obj_set(o, "priority", v_num(pref)); obj_set(o, "exchange", v_str(ex)); item = v_obj(o);
             }
+        } else if (type == 52 && rdlen >= 4) {
+            Obj *o = obj_new(OBJ_OBJECT);
+            obj_set(o, "usage", v_num((unsigned)resp[rdoff]));
+            obj_set(o, "selector", v_num((unsigned)resp[rdoff + 1]));
+            obj_set(o, "matchingType", v_num((unsigned)resp[rdoff + 2]));
+            int clen = rdlen - 3;
+            Value cert = modb_alloc_raw(vm, clen);
+            if (cert.t == V_OBJ && cert.u.o) for (int ci = 0; ci < clen; ci++) modb_byte_set(cert.u.o, ci, resp[rdoff + 3 + ci]);
+            obj_set(o, "certificate", cert);
+            item = v_obj(o);
         } else if (type == 16) {
             dn_append_txt(vm, arr, resp, rdlen, rdoff);
             saw_match = 1;
@@ -618,6 +630,7 @@ static Value dn_op(VM *vm, DnRes *res, const char *fn, int argc, Value *argv, in
             else if (!strcmp(nm, "resolveTxt")) qtype = 16;
             else if (!strcmp(nm, "resolveCaa")) qtype = 257;
             else if (!strcmp(nm, "resolveNaptr")) qtype = 35;
+            else if (!strcmp(nm, "resolveTlsa")) qtype = 52;
             if ((qtype == 1 || qtype == 28) && na > 1 && argv[1].t == V_OBJ && argv[1].u.o) {
                 Value tv = get_property(vm, argv[1], "ttl");
                 if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
@@ -721,7 +734,7 @@ static Value moddn_native(VM *vm, Value thisv, int argc, Value *argv, double mod
             return v_undef();
         }
         if (!strcmp(name, "cancel")) return v_undef();
-        const char *ops[] = {"resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTxt","resolveCaa","resolveNaptr","reverse"};
+        const char *ops[] = {"resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTlsa","resolveTxt","resolveCaa","resolveNaptr","reverse"};
         for (int i = 0; i < (int)(sizeof(ops)/sizeof(ops[0])); i++) if (!strcmp(name, ops[i])) return dn_op(vm, r, name, argc, argv, 1, v_undef());
         return v_undef();
     }
@@ -748,19 +761,42 @@ static Value moddn_native(VM *vm, Value thisv, int argc, Value *argv, double mod
             return v_undef();
         }
         if (!strcmp(name, "cancel")) return v_undef();
-        const char *ops[] = {"resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTxt","resolveCaa","resolveNaptr","reverse"};
+        const char *ops[] = {"resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTlsa","resolveTxt","resolveCaa","resolveNaptr","reverse"};
         for (int i = 0; i < (int)(sizeof(ops)/sizeof(ops[0])); i++) if (!strcmp(name, ops[i])) return dn_op(vm, r, name, argc, argv, 0, v_undef());
         return v_undef();
     }
     if (mode >= 12503 && mode < 12504) {
         DnRes *r = dn_get_default(vm);
-        const char *ops[] = {"lookup","lookupService","resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTxt","resolveCaa","resolveNaptr","reverse"};
+        if (!strcmp(name, "getDefaultResultOrder")) return v_str(dn_result_order);
+        if (!strcmp(name, "setDefaultResultOrder")) {
+            if (argc < 1 || argv[0].t != V_STR || !argv[0].u.s || (strcmp(argv[0].u.s, "verbatim") && strcmp(argv[0].u.s, "ipv4first") && strcmp(argv[0].u.s, "ipv6first"))) {
+                modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_VALUE", "The argument 'order' must be a string. Received undefined");
+                return v_undef();
+            }
+            snprintf(dn_result_order, sizeof(dn_result_order), "%s", argv[0].u.s);
+            return v_undef();
+        }
+        if (!strcmp(name, "getServers")) {
+            Obj *arr = obj_new(OBJ_ARRAY);
+            for (int i = 0; i < r->nservers; i++) array_push_raw(arr, v_str(r->servers[i]));
+            return v_obj(arr);
+        }
+        if (!strcmp(name, "setServers")) {
+            if (argc < 1 || argv[0].t != V_OBJ || !argv[0].u.o || argv[0].u.o->type != OBJ_ARRAY) {
+                modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"servers\" argument must be an instance of Array");
+                return v_undef();
+            }
+            Obj *arr = argv[0].u.o; r->nservers = 0;
+            for (int i = 0; i < arr->len && r->nservers < DN_MAX_SERVERS; i++) if (arr->items[i].t == V_STR && arr->items[i].u.s) snprintf(r->servers[r->nservers++], 64, "%s", arr->items[i].u.s);
+            return v_undef();
+        }
+        const char *ops[] = {"lookup","lookupService","resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTlsa","resolveTxt","resolveCaa","resolveNaptr","reverse"};
         for (int i = 0; i < (int)(sizeof(ops)/sizeof(ops[0])); i++) if (!strcmp(name, ops[i])) return dn_op(vm, r, name, argc, argv, 1, v_undef());
         return v_undef();
     }
     if (mode >= 12502 && mode < 12503) {
         DnRes *r = dn_get_default(vm);
-        const char *ops[] = {"lookup","lookupService","resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTxt","resolveCaa","resolveNaptr","reverse"};
+        const char *ops[] = {"lookup","lookupService","resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTlsa","resolveTxt","resolveCaa","resolveNaptr","reverse"};
         for (int i = 0; i < (int)(sizeof(ops)/sizeof(ops[0])); i++) if (!strcmp(name, ops[i])) return dn_op(vm, r, name, argc, argv, 0, v_undef());
         return v_undef();
     }
@@ -785,9 +821,16 @@ static Value moddn_native(VM *vm, Value thisv, int argc, Value *argv, double mod
             }
             return v_undef();
         }
-        if (!strcmp(name, "getDefaultResultOrder")) return v_str("verbatim");
-        if (!strcmp(name, "setDefaultResultOrder")) return v_undef();
-        const char *ops[] = {"lookup","lookupService","resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTxt","resolveCaa","resolveNaptr","reverse"};
+        if (!strcmp(name, "getDefaultResultOrder")) return v_str(dn_result_order);
+        if (!strcmp(name, "setDefaultResultOrder")) {
+            if (argc < 1 || argv[0].t != V_STR || !argv[0].u.s || (strcmp(argv[0].u.s, "verbatim") && strcmp(argv[0].u.s, "ipv4first") && strcmp(argv[0].u.s, "ipv6first"))) {
+                modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_VALUE", "The argument 'order' must be a string. Received undefined");
+                return v_undef();
+            }
+            snprintf(dn_result_order, sizeof(dn_result_order), "%s", argv[0].u.s);
+            return v_undef();
+        }
+        const char *ops[] = {"lookup","lookupService","resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTlsa","resolveTxt","resolveCaa","resolveNaptr","reverse"};
         for (int i = 0; i < (int)(sizeof(ops)/sizeof(ops[0])); i++) if (!strcmp(name, ops[i])) return dn_op(vm, r, name, argc, argv, 0, v_undef());
         return v_undef();
     }
@@ -798,25 +841,44 @@ static Obj *moddn_resolver_proto(VM *vm) {
     if (pv.t == V_OBJ && pv.u.o) return pv.u.o;
     Obj *p = obj_new(OBJ_OBJECT);
     p->proto = vm->object_proto;
-    const char *meths[] = {"resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTxt","resolveCaa","resolveNaptr","reverse","getServers","setServers","cancel",NULL};
+    const char *meths[] = {"resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTlsa","resolveTxt","resolveCaa","resolveNaptr","reverse","getServers","setServers","cancel",NULL};
     for (int i = 0; meths[i]; i++) modn_def(p, meths[i], 12505);
     Value ctor = modx_fn(vm, "Resolver", 12504, v_undef());
     if (ctor.t == V_OBJ && ctor.u.o) { obj_set(p, "constructor", ctor); obj_set(ctor.u.o, "prototype", v_obj(p)); }
     env_define(vm->global, "\001dns_Resolver_proto", v_obj(p));
     return p;
 }
-static void dn_define_api(Obj *m, double mode) {
-    const char *fns[] = {"lookup","lookupService","resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTxt","resolveCaa","resolveNaptr","reverse","getServers","setServers","getDefaultResultOrder","setDefaultResultOrder",NULL};
-    for (int i = 0; fns[i]; i++) modn_def(m, fns[i], mode);
+static void dn_add_error_consts(Obj *m) {
+    static const struct { const char *n; const char *v; } ec[] = {
+        {"NODATA","ENODATA"},{"FORMERR","EFORMERR"},{"SERVFAIL","ESERVFAIL"},{"NOTFOUND","ENOTFOUND"},
+        {"NOTIMP","ENOTIMP"},{"REFUSED","EREFUSED"},{"BADQUERY","EBADQUERY"},{"BADNAME","EBADNAME"},
+        {"BADFAMILY","EBADFAMILY"},{"BADRESP","EBADRESP"},{"CONNREFUSED","ECONNREFUSED"},{"TIMEOUT","ETIMEOUT"},
+        {"EOF","EOF"},{"FILE","EFILE"},{"NOMEM","ENOMEM"},{"DESTRUCTION","EDESTRUCTION"},{"BADSTR","EBADSTR"},
+        {"BADFLAGS","EBADFLAGS"},{"NONAME","ENONAME"},{"BADHINTS","EBADHINTS"},{"NOTINITIALIZED","ENOTINITIALIZED"},
+        {"LOADIPHLPAPI","ELOADIPHLPAPI"},{"ADDRGETNETWORKPARAMS","EADDRGETNETWORKPARAMS"},{"CANCELLED","ECANCELLED"},
+        {NULL,NULL}
+    };
+    for (int i = 0; ec[i].n; i++) obj_set(m, ec[i].n, v_str(ec[i].v));
 }
 static Obj *moddn_make_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     if (vm->object_proto) m->proto = vm->object_proto;
-    dn_define_api(m, 12501);
+    const char *pre[] = {"lookup","lookupService",NULL};
+    for (int i = 0; pre[i]; i++) modn_def(m, pre[i], 12501);
     Value pv = v_obj(moddn_resolver_proto(vm));
     Value ctor = get_property(vm, pv, "constructor");
     if (!vm_stopped(vm) && ctor.t == V_OBJ) obj_set(m, "Resolver", ctor);
     if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+    const char *mid[] = {"getDefaultResultOrder","setDefaultResultOrder","setServers",NULL};
+    for (int i = 0; mid[i]; i++) modn_def(m, mid[i], 12501);
+    obj_set(m, "ADDRCONFIG", v_num(32));
+    obj_set(m, "ALL", v_num(16));
+    obj_set(m, "V4MAPPED", v_num(8));
+    dn_add_error_consts(m);
+    const char *post[] = {"getServers","resolve","resolve4","resolve6","resolveAny","resolveCaa","resolveCname","resolveMx","resolveNaptr","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTlsa","resolveTxt","reverse",NULL};
+    for (int i = 0; post[i]; i++) modn_def(m, post[i], 12501);
+    Obj *pm = moddn_make_promises_module(vm);
+    obj_set(m, "promises", v_obj(pm));
     return m;
 }
 static Obj *moddn_prom_resolver_proto(VM *vm) {
@@ -824,7 +886,7 @@ static Obj *moddn_prom_resolver_proto(VM *vm) {
     if (pv.t == V_OBJ && pv.u.o) return pv.u.o;
     Obj *p = obj_new(OBJ_OBJECT);
     p->proto = vm->object_proto;
-    const char *meths[] = {"resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTxt","resolveCaa","resolveNaptr","reverse","getServers","setServers","cancel",NULL};
+    const char *meths[] = {"resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTlsa","resolveTxt","resolveCaa","resolveNaptr","reverse","getServers","setServers","cancel",NULL};
     for (int i = 0; meths[i]; i++) modn_def(p, meths[i], 12507);
     Value ctor = modx_fn(vm, "Resolver", 12506, v_undef());
     if (ctor.t == V_OBJ && ctor.u.o) { obj_set(p, "constructor", ctor); obj_set(ctor.u.o, "prototype", v_obj(p)); }
@@ -834,11 +896,16 @@ static Obj *moddn_prom_resolver_proto(VM *vm) {
 static Obj *moddn_make_promises_module(VM *vm) {
     Obj *m = obj_new(OBJ_OBJECT);
     if (vm->object_proto) m->proto = vm->object_proto;
-    const char *fns[] = {"lookup","lookupService","resolve","resolve4","resolve6","resolveAny","resolveCname","resolveMx","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTxt","resolveCaa","resolveNaptr","reverse",NULL};
-    for (int i = 0; fns[i]; i++) modn_def(m, fns[i], 12503);
+    const char *pre[] = {"lookup","lookupService",NULL};
+    for (int i = 0; pre[i]; i++) modn_def(m, pre[i], 12503);
     Value pp = v_obj(moddn_prom_resolver_proto(vm));
     Value ctor = get_property(vm, pp, "constructor");
     if (!vm_stopped(vm) && ctor.t == V_OBJ) obj_set(m, "Resolver", ctor);
     if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+    const char *mid[] = {"getDefaultResultOrder","setDefaultResultOrder","setServers",NULL};
+    for (int i = 0; mid[i]; i++) modn_def(m, mid[i], 12503);
+    dn_add_error_consts(m);
+    const char *post[] = {"getServers","resolve","resolve4","resolve6","resolveAny","resolveCaa","resolveCname","resolveMx","resolveNaptr","resolveNs","resolvePtr","resolveSoa","resolveSrv","resolveTlsa","resolveTxt","reverse",NULL};
+    for (int i = 0; post[i]; i++) modn_def(m, post[i], 12503);
     return m;
 }

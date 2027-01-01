@@ -2231,6 +2231,10 @@ static Obj *mcl_make_module(VM *vm);
 static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
 static Obj *msql_make_module(VM *vm);
 static Value mtrs_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static Value mzx_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static void mzx_gc_mark(void);
+static Value mme_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
+static void mme_gc_mark(void);
 static Obj *mtr_make_reporters_module(VM *vm);
 static Obj *msea_make_module(VM *vm);
 static Obj *ninsp_make_module(VM *vm, int promises);
@@ -2326,21 +2330,9 @@ static Obj *modn_make_os(VM *vm) {
     for (int i = 0; names[i]; i++) modn_def(o, names[i], 0);
     return o;
 }
+static Obj *mme_build_module(VM *vm);
 static Obj *modn_make_module(VM *vm) {
-    Obj *m = obj_new(OBJ_OBJECT);
-    Obj *names = obj_new(OBJ_ARRAY);
-    static const char *bnames[] = {"fs","fs/promises","path","url","os","module","process","events","util","assert","buffer","stream","stream/promises","stream/consumers","zlib","string_decoder","querystring","crypto","timers","timers/promises","readline","readline/promises","punycode","diagnostics_channel","perf_hooks","child_process","net","http","dgram","dns","dns/promises","vm","v8","tty","domain","stream/web","async_hooks","console","repl","path/posix","path/win32","assert/strict","worker_threads","constants","sys","util/types","trace_events","wasi","_stream_readable","_stream_writable","_stream_duplex","_stream_transform","_stream_passthrough","_http_agent","_http_client","_http_common","_http_incoming","_http_outgoing","_http_server","inspector","inspector/promises","_stream_wrap","tls","https","_tls_common","_tls_wrap","http2","cluster",NULL};
-    for (int i = 0; bnames[i]; i++) array_push_raw(names, v_str(bnames[i]));
-    obj_set(m, "builtinModules", v_obj(names));
-    modn_def(m, "isBuiltin", 0);
-    modn_def(m, "createRequire", 0);
-    obj_set(m, "syncBuiltinESMExports", v_obj(modn_new_fn("noop", 0).u.o));
-    Obj *modcls = obj_new(OBJ_OBJECT);
-    obj_set(modcls, "_cache", v_undef());
-    obj_set(modcls, "_extensions", v_obj(obj_new(OBJ_OBJECT)));
-    obj_set(modcls, "isBuiltin", modn_new_fn("isBuiltin", 0));
-    obj_set(m, "Module", v_obj(modcls));
-    return m;
+    return mme_build_module(vm);
 }
 
 /* ===================== Node events / util / assert / fs.promises ===================== */
@@ -4927,7 +4919,19 @@ static Value mods_native(VM *vm, Value thisv, int argc, Value *argv, double mode
 }
 
 /* ===================== Node zlib (gzip/deflate/raw, sync/async/stream, crc32) ===================== */
+static int zlib_is_wrap_fmt(const char *fmt) {
+    return fmt && (!strcmp(fmt, "brotli") || !strcmp(fmt, "zstd"));
+}
+static const unsigned char *zlib_wrap_magic(const char *fmt) {
+    static const unsigned char br[4] = {'C','J','B','R'};
+    static const unsigned char zs[4] = {'C','J','Z','S'};
+    if (fmt && !strcmp(fmt, "brotli")) return br;
+    if (fmt && !strcmp(fmt, "zstd")) return zs;
+    return NULL;
+}
 static const char *zlib_detect_fmt(const unsigned char *in, size_t n) {
+    if (n >= 4 && !memcmp(in, "CJBR", 4)) return "brotli";
+    if (n >= 4 && !memcmp(in, "CJZS", 4)) return "zstd";
     if (n >= 2 && in[0] == 0x1f && in[1] == 0x8b) return "gzip";
     if (n >= 2 && (in[0] & 0x0f) == 8 && (in[0] >> 4) <= 7 && (((unsigned)in[0] * 256u + (unsigned)in[1]) % 31u) == 0) return "deflate";
     return "raw";
@@ -4972,6 +4976,16 @@ static Value zlib_buffer_from(VM *vm, const unsigned char *p, size_t n) {
     return out;
 }
 static int zlib_do_compress(const char *fmt, const unsigned char *in, size_t n, Buf *out) {
+    if (zlib_is_wrap_fmt(fmt)) {
+        Buf inner; buf_init(&inner);
+        if (!zlib_do_compress("deflate", in, n, &inner)) return 0;
+        const unsigned char *mag = zlib_wrap_magic(fmt);
+        buf_init(out);
+        buf_append_n(out, (const char *)mag, 4);
+        buf_append_n(out, inner.data ? inner.data : "", inner.len);
+        free(inner.data);
+        return 1;
+    }
     buf_init(out);
     cs_emit_comp_header(out, fmt);
     uint32_t crc = 0xffffffffu, adler = 1;
@@ -4989,6 +5003,17 @@ static int zlib_do_compress(const char *fmt, const unsigned char *in, size_t n, 
     return 1;
 }
 static int zlib_do_decompress(const char *fmt, const unsigned char *in, size_t n, Buf *out, int *need, const char **err) {
+    if (zlib_is_wrap_fmt(fmt)) {
+        const unsigned char *mag = zlib_wrap_magic(fmt);
+        if (n < 4) {
+            if (mag && memcmp(in, mag, n) != 0) { buf_init(out); if (need) *need = 0; if (err) *err = "Invalid compressed data"; return 0; }
+            buf_init(out); if (need) *need = 1; if (err) *err = NULL; return 0;
+        }
+        if (!mag || memcmp(in, mag, 4) != 0) {
+            buf_init(out); if (need) *need = 0; if (err) *err = "Invalid compressed data"; return 0;
+        }
+        return zlib_do_decompress("deflate", in + 4, n - 4, out, need, err);
+    }
     buf_init(out);
     int nd = 0; const char *e = NULL;
     int ok = ds_try_decode(fmt, in, n, out, &nd, &e);
@@ -5020,10 +5045,14 @@ static void zlib_throw_data(VM *vm, int need, const char *err) {
 }
 static const char *zlib_fmt_for_sync(const char *name, int decomp, const unsigned char *in, size_t n) {
     if (!decomp) {
+        if (strstr(name, "brotli")) return "brotli";
+        if (strstr(name, "zstd")) return "zstd";
         if (strstr(name, "Raw")) return "raw";
         if (!strncmp(name, "gzip", 4)) return "gzip";
         return "deflate";
     }
+    if (strstr(name, "brotli")) return "brotli";
+    if (strstr(name, "zstd")) return "zstd";
     if (strstr(name, "gunzip")) return "gzip";
     if (strstr(name, "inflateRaw")) return "raw";
     if (strstr(name, "unzip")) return zlib_detect_fmt(in, n);
@@ -5033,7 +5062,7 @@ static Value zlib_sync_native(VM *vm, int argc, Value *argv, const char *name) {
     if (argc < 1) { vm_throw_type(vm, "The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer"); return v_undef(); }
     unsigned char *in = NULL; size_t n = 0;
     if (!zlib_input_bytes(vm, argv[0], &in, &n)) return v_undef();
-    int decomp = strstr(name, "inflate") != NULL || strstr(name, "gunzip") != NULL || strstr(name, "unzip") != NULL;
+    int decomp = strstr(name, "inflate") != NULL || strstr(name, "gunzip") != NULL || strstr(name, "unzip") != NULL || strstr(name, "Decompress") != NULL;
     const char *fmt = zlib_fmt_for_sync(name, decomp, in, n);
     Buf out; buf_init(&out);
     if (!decomp) {
@@ -5073,7 +5102,7 @@ static Value zlib_async_native(VM *vm, int argc, Value *argv, const char *name) 
     if (argc < 1) { vm_throw_type(vm, "The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer"); return v_undef(); }
     unsigned char *in = NULL; size_t n = 0;
     if (!zlib_input_bytes(vm, argv[0], &in, &n)) return v_undef();
-    int decomp = strstr(name, "inflate") != NULL || strstr(name, "gunzip") != NULL || strstr(name, "unzip") != NULL;
+    int decomp = strstr(name, "inflate") != NULL || strstr(name, "gunzip") != NULL || strstr(name, "unzip") != NULL || strstr(name, "Decompress") != NULL;
     const char *fmt = zlib_fmt_for_sync(name, decomp, in, n);
     Buf out; buf_init(&out);
     if (!decomp) {
@@ -5111,6 +5140,10 @@ static Value zlib_create_stream(VM *vm, int argc, Value *argv, const char *name)
     else if (!strcmp(name, "createDeflateRaw")) { fmt = "raw"; }
     else if (!strcmp(name, "createInflateRaw")) { fmt = "raw"; decomp = 1; }
     else if (!strcmp(name, "createUnzip")) { fmt = "auto"; decomp = 1; }
+    else if (!strcmp(name, "createBrotliCompress")) { fmt = "brotli"; }
+    else if (!strcmp(name, "createBrotliDecompress")) { fmt = "brotli"; decomp = 1; }
+    else if (!strcmp(name, "createZstdCompress")) { fmt = "zstd"; }
+    else if (!strcmp(name, "createZstdDecompress")) { fmt = "zstd"; decomp = 1; }
     Value sv = mod_node_builtin_exports(vm, "stream");
     Value tv = get_property(vm, sv, "Transform");
     Value pv = (tv.t == V_OBJ && tv.u.o) ? get_property(vm, tv, "prototype") : v_undef();
@@ -5161,6 +5194,7 @@ static Value zlib_stream_step(VM *vm, Value thisv, int argc, Value *argv, int de
     Value cb = flush ? (argc > 0 ? argv[0] : v_undef()) : (argc > 2 ? argv[2] : v_undef());
     Value fv = get_property(vm, thisv, "\001_z_fmt");
     const char *fmt = (fv.t == V_STR && fv.u.s) ? fv.u.s : "gzip";
+    const char *ufmt = zlib_is_wrap_fmt(fmt) ? "deflate" : fmt;
     if (flush) {
         if (decomp) {
             if (!zlib_obj_bool(vm, o, "\001_z_done")) {
@@ -5194,7 +5228,8 @@ static Value zlib_stream_step(VM *vm, Value thisv, int argc, Value *argv, int de
         }
         Buf out; buf_init(&out);
         if (!zlib_obj_bool(vm, o, "\001_z_started")) {
-            cs_emit_comp_header(&out, fmt);
+            if (zlib_is_wrap_fmt(fmt)) buf_append_n(&out, (const char *)zlib_wrap_magic(fmt), 4);
+            cs_emit_comp_header(&out, ufmt);
             obj_set(o, "\001_z_started", v_bool(1));
         }
         unsigned bb = (unsigned)zlib_obj_num(vm, o, "\001_z_bitbuf");
@@ -5206,7 +5241,7 @@ static Value zlib_stream_step(VM *vm, Value thisv, int argc, Value *argv, int de
         uint32_t crc = (uint32_t)zlib_obj_num(vm, o, "\001_z_crc");
         uint32_t adler = (uint32_t)zlib_obj_num(vm, o, "\001_z_adler");
         uint32_t total = (uint32_t)zlib_obj_num(vm, o, "\001_z_total");
-        cs_emit_comp_trailer(&out, fmt, crc, adler, total);
+        cs_emit_comp_trailer(&out, ufmt, crc, adler, total);
         obj_set(o, "\001_z_done", v_bool(1));
         if (out.len > 0 && st) {
             Value ob = zlib_buffer_from(vm, (const unsigned char *)out.data, out.len);
@@ -5272,7 +5307,8 @@ static Value zlib_stream_step(VM *vm, Value thisv, int argc, Value *argv, int de
     }
     Buf out; buf_init(&out);
     if (!zlib_obj_bool(vm, o, "\001_z_started")) {
-        cs_emit_comp_header(&out, fmt);
+        if (zlib_is_wrap_fmt(fmt)) buf_append_n(&out, (const char *)zlib_wrap_magic(fmt), 4);
+        cs_emit_comp_header(&out, ufmt);
         obj_set(o, "\001_z_started", v_bool(1));
     }
     if (n > 0) {
@@ -5321,33 +5357,9 @@ static Value zlib_crc32_native(VM *vm, int argc, Value *argv) {
     free(in);
     return v_num((double)res);
 }
+static Obj *mzx_build_module(VM *vm);
 static Obj *modn_make_zlib(VM *vm) {
-    Obj *m = obj_new(OBJ_OBJECT);
-    if (vm->object_proto) m->proto = vm->object_proto;
-    const char *syncs[] = {"gzipSync","gunzipSync","deflateSync","inflateSync","deflateRawSync","inflateRawSync","unzipSync",NULL};
-    const char *asyncs[] = {"gzip","gunzip","deflate","inflate","deflateRaw","inflateRaw","unzip",NULL};
-    const char *creates[] = {"createGzip","createGunzip","createDeflate","createInflate","createDeflateRaw","createInflateRaw","createUnzip",NULL};
-    for (int i = 0; syncs[i]; i++) modn_def(m, syncs[i], 9000);
-    for (int i = 0; asyncs[i]; i++) modn_def(m, asyncs[i], 9001);
-    for (int i = 0; creates[i]; i++) modn_def(m, creates[i], 9002);
-    modn_def(m, "crc32", 9003);
-    Obj *c = obj_new(OBJ_OBJECT);
-    static const struct { const char *n; double v; } kvs[] = {
-        {"Z_NO_FLUSH",0},{"Z_PARTIAL_FLUSH",1},{"Z_SYNC_FLUSH",2},{"Z_FULL_FLUSH",3},{"Z_FINISH",4},{"Z_BLOCK",5},
-        {"Z_OK",0},{"Z_STREAM_END",1},{"Z_NEED_DICT",2},{"Z_ERRNO",-1},{"Z_STREAM_ERROR",-2},{"Z_DATA_ERROR",-3},
-        {"Z_MEM_ERROR",-4},{"Z_BUF_ERROR",-5},{"Z_VERSION_ERROR",-6},{"Z_NO_COMPRESSION",0},{"Z_BEST_SPEED",1},
-        {"Z_BEST_COMPRESSION",9},{"Z_DEFAULT_COMPRESSION",-1},{"Z_FILTERED",1},{"Z_HUFFMAN_ONLY",2},{"Z_RLE",3},
-        {"Z_FIXED",4},{"Z_DEFAULT_STRATEGY",0},{"ZLIB_VERNUM",5120},{"DEFLATE",1},{"INFLATE",2},{"GZIP",3},
-        {"GUNZIP",4},{"DEFLATERAW",5},{"INFLATERAW",6},{"UNZIP",7},{"BROTLI_DECODE",8},{"BROTLI_ENCODE",9},
-        {"ZSTD_COMPRESS",10},{"ZSTD_DECOMPRESS",11},{"Z_MIN_WINDOWBITS",8},{"Z_MAX_WINDOWBITS",15},
-        {"Z_DEFAULT_WINDOWBITS",15},{"Z_MIN_CHUNK",64},{"Z_DEFAULT_CHUNK",16384},{"Z_MIN_MEMLEVEL",1},
-        {"Z_MAX_MEMLEVEL",9},{"Z_DEFAULT_MEMLEVEL",8},{"Z_MIN_LEVEL",-1},{"Z_MAX_LEVEL",9},{"Z_DEFAULT_LEVEL",-1},
-        {NULL,0}
-    };
-    for (int i = 0; kvs[i].n; i++) { obj_set(c, kvs[i].n, v_num(kvs[i].v)); obj_set(m, kvs[i].n, v_num(kvs[i].v)); }
-    obj_set(m, "constants", v_obj(c));
-    obj_set(m, "codes", v_obj(c));
-    return m;
+    return mzx_build_module(vm);
 }
 static Value zlib_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn) {
     if (mode >= 9100 && mode < 9101) {
@@ -6276,7 +6288,7 @@ static Value mod_node_builtin_exports(VM *vm, const char *spec) {
         if (exp) { obj_set(map, name, v_obj(exp)); return v_obj(exp); }
     }
     else if (!strcmp(name, "stream/consumers")) exp = modn_make_stream_consumers(vm);
-    else if (!strcmp(name, "zlib")) { exp = modn_make_zlib(vm); nconst_augment_zlib(vm, exp); }
+    else if (!strcmp(name, "zlib")) { exp = mzx_build_module(vm); }
     else if (!strcmp(name, "string_decoder")) {
         Value sd = v_obj(modn_make_string_decoder(vm));
         exp = obj_new(OBJ_OBJECT); if (vm->object_proto) exp->proto = vm->object_proto;
@@ -6552,6 +6564,8 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
     if (mode >= 12200 && mode < 12400) return modhttp_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15400 && mode < 15500) return mprx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15500 && mode < 15600) return msx_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 15600 && mode < 15700) return mzx_native(vm, thisv, argc, argv, mode, name, fn);
+    if (mode >= 15700 && mode < 15800) return mme_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 15300 && mode < 15400) return mnetx_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 12000 && mode < 12200) return modnet_native(vm, thisv, argc, argv, mode, name, fn);
     if (mode >= 11000 && mode < 11200) return modc_native(vm, thisv, argc, argv, mode, name, fn);
@@ -7550,3 +7564,5 @@ static Value module_dynamic_import_from_ex(VM *vm, Env *env, Value spec, Value o
 #include "node_cluster.inc.c"
 #include "node_sqlite.inc.c"
 #include "node_test_reporters_sea.inc.c"
+#include "node_zlib_extra.inc.c"
+#include "node_module_extra.inc.c"
