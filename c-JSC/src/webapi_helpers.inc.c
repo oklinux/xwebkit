@@ -1581,6 +1581,720 @@ static int crypto_format_kind(const char *fmt) {
     if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8") || !strcmp(fmt, "jwk")) return 2;
     return 0;
 }
+/* ---------- w223: WebCrypto RSA bigint + JWK import/export + PKCS1/PSS/OAEP ---------- */
+#define RB_MAX 140
+typedef struct { uint32_t d[RB_MAX]; int n; } RBig;
+static void rb_norm(RBig *a) { while (a->n > 0 && a->d[a->n - 1] == 0) a->n--; }
+static void rb_zero(RBig *a) { memset(a, 0, sizeof(*a)); }
+static void rb_from_u32(RBig *a, uint32_t v) { rb_zero(a); if (v) { a->d[0] = v; a->n = 1; } }
+static int rb_cmp(const RBig *a, const RBig *b) {
+    if (a->n != b->n) return a->n < b->n ? -1 : 1;
+    for (int i = a->n - 1; i >= 0; i--) if (a->d[i] != b->d[i]) return a->d[i] < b->d[i] ? -1 : 1;
+    return 0;
+}
+static void rb_sub(RBig *a, const RBig *b) {
+    uint64_t borrow = 0;
+    for (int i = 0; i < a->n; i++) {
+        uint64_t bv = (i < b->n ? b->d[i] : 0) + borrow;
+        uint64_t av = a->d[i];
+        if (av >= bv) { a->d[i] = (uint32_t)(av - bv); borrow = 0; }
+        else { a->d[i] = (uint32_t)((1ULL << 32) + av - bv); borrow = 1; }
+    }
+    rb_norm(a);
+}
+static void rb_add(RBig *a, const RBig *b) {
+    uint64_t carry = 0; int n = a->n > b->n ? a->n : b->n;
+    for (int i = 0; i < n; i++) {
+        uint64_t s = carry + (i < a->n ? a->d[i] : 0) + (i < b->n ? b->d[i] : 0);
+        a->d[i] = (uint32_t)s; carry = s >> 32;
+    }
+    a->n = n; if (carry && n < RB_MAX) a->d[a->n++] = (uint32_t)carry;
+}
+static void rb_from_bytes(RBig *a, const unsigned char *p, size_t len) {
+    rb_zero(a); while (len > 0 && *p == 0) { p++; len--; }
+    int n = (int)((len + 3) / 4);
+    if (n > RB_MAX) n = RB_MAX;
+    for (int i = 0; i < n; i++) {
+        size_t end = len - (size_t)i * 4; size_t start = end >= 4 ? end - 4 : 0;
+        uint32_t v = 0; for (size_t j = start; j < end; j++) v = (v << 8) | p[j];
+        a->d[i] = v;
+    }
+    a->n = n; rb_norm(a);
+}
+static void rb_to_bytes(const RBig *a, unsigned char *out, size_t len) {
+    memset(out, 0, len);
+    for (size_t i = 0; i < len; i++) {
+        int limb = (int)(i / 4); int sh = (int)((i % 4) * 8);
+        /* out is big-endian: byte i from left corresponds to little-endian limb index len-1-i */
+        size_t pos = len - 1 - i; int li = (int)(pos / 4); int b = (int)((pos % 4) * 8);
+        if (li < a->n) out[i] = (unsigned char)((a->d[li] >> b) & 0xFF);
+    }
+}
+static int rb_bitlen(const RBig *a) {
+    if (a->n == 0) return 0;
+    uint32_t v = a->d[a->n - 1]; int b = 0; while (v) { b++; v >>= 1; }
+    return (a->n - 1) * 32 + b;
+}
+static int rb_getbit(const RBig *a, int bit) {
+    int i = bit / 32; if (i >= a->n) return 0;
+    return (int)((a->d[i] >> (bit % 32)) & 1);
+}
+static void rb_shl1(RBig *a) {
+    uint32_t carry = 0;
+    for (int i = 0; i < a->n; i++) { uint32_t nc = a->d[i] >> 31; a->d[i] = (a->d[i] << 1) | carry; carry = nc; }
+    if (carry && a->n < RB_MAX) a->d[a->n++] = carry;
+}
+static void rb_pow2mod(RBig *out, int bits, const RBig *m) {
+    RBig r; rb_from_u32(&r, 1);
+    for (int i = 0; i < bits; i++) { rb_shl1(&r); if (rb_cmp(&r, m) >= 0) rb_sub(&r, m); }
+    *out = r;
+}
+static void rb_mont_mul(const RBig *a, const RBig *b, const RBig *m, uint32_t inv, RBig *out) {
+    int k = m->n;
+    uint32_t t[2 * RB_MAX + 4]; memset(t, 0, sizeof(uint32_t) * (size_t)(2 * k + 2));
+    for (int i = 0; i < k; i++) {
+        uint64_t carry = 0;
+        for (int j = 0; j < k; j++) {
+            uint64_t cur = (uint64_t)t[i + j] + (uint64_t)a->d[i] * b->d[j] + carry;
+            t[i + j] = (uint32_t)cur; carry = cur >> 32;
+        }
+        int p = i + k;
+        while (carry) { uint64_t cur = (uint64_t)t[p] + carry; t[p] = (uint32_t)cur; carry = cur >> 32; p++; }
+    }
+    for (int i = 0; i < k; i++) {
+        uint32_t m0 = (uint32_t)(0u - (uint32_t)((uint64_t)t[i] * inv));
+        uint64_t carry = 0;
+        for (int j = 0; j < k; j++) {
+            uint64_t cur = (uint64_t)t[i + j] + (uint64_t)m0 * m->d[j] + carry;
+            t[i + j] = (uint32_t)cur; carry = cur >> 32;
+        }
+        int p = i + k;
+        while (carry) { uint64_t cur = (uint64_t)t[p] + carry; t[p] = (uint32_t)cur; carry = cur >> 32; p++; }
+    }
+    rb_zero(out); out->n = k + 1;
+    for (int i = 0; i <= k; i++) out->d[i] = t[k + i];
+    rb_norm(out);
+    while (rb_cmp(out, m) >= 0) rb_sub(out, m);
+}
+static int rb_modpow(const RBig *base, const RBig *exp, const RBig *mod, RBig *out) {
+    if (mod->n == 0 || !(mod->d[0] & 1)) return 0;
+    int k = mod->n;
+    uint32_t inv = 1; for (int i = 0; i < 5; i++) inv *= (uint32_t)(2u - mod->d[0] * inv);
+    RBig R, R2, b; rb_pow2mod(&R, 32 * k, mod); rb_pow2mod(&R2, 64 * k, mod);
+    b = *base;
+    while (rb_cmp(&b, mod) >= 0) rb_sub(&b, mod);
+    RBig bm; rb_mont_mul(&b, &R2, mod, inv, &bm);
+    RBig acc = R; int bl = rb_bitlen(exp);
+    for (int i = bl - 1; i >= 0; i--) {
+        rb_mont_mul(&acc, &acc, mod, inv, &acc);
+        if (rb_getbit(exp, i)) rb_mont_mul(&acc, &bm, mod, inv, &acc);
+    }
+    RBig one; rb_from_u32(&one, 1);
+    rb_mont_mul(&acc, &one, mod, inv, out);
+    return 1;
+}
+static char *rsa_b64url_enc(const unsigned char *p, size_t n) {
+    static const char *tab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    size_t olen = (n * 4 + 2) / 3; char *o = (char *)malloc(olen + 1); size_t oi = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)p[i] << 16; if (i + 1 < n) v |= (uint32_t)p[i + 1] << 8; if (i + 2 < n) v |= p[i + 2];
+        o[oi++] = tab[(v >> 18) & 63]; o[oi++] = tab[(v >> 12) & 63];
+        if (i + 1 < n) o[oi++] = tab[(v >> 6) & 63]; if (i + 2 < n) o[oi++] = tab[v & 63];
+    }
+    o[oi] = 0; return o;
+}
+static int rsa_b64val(int c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A'; if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52; if (c == '-' || c == '+') return 62; if (c == '_' || c == '/') return 63; return -1;
+}
+static unsigned char *rsa_b64url_dec(const char *s, size_t *outn) {
+    *outn = 0; if (!s) return NULL; size_t sl = strlen(s); unsigned char *o = (unsigned char *)malloc(sl * 3 / 4 + 4); size_t oi = 0; uint32_t acc = 0; int bits = 0;
+    for (size_t i = 0; i < sl; i++) {
+        int v = rsa_b64val((unsigned char)s[i]); if (v < 0) { if (s[i] == '=') break; free(o); return NULL; }
+        acc = (acc << 6) | (uint32_t)v; bits += 6;
+        if (bits >= 8) { bits -= 8; o[oi++] = (unsigned char)((acc >> bits) & 0xFF); }
+    }
+    *outn = oi; return o;
+}
+static char *rsa_prop_str(VM *vm, Obj *o, const char *name) {
+    Value v = get_property(vm, v_obj(o), name);
+    if (v.t == V_UNDEF || v.t == V_NULL) return NULL;
+    return value_to_cstring(vm, v);
+}
+static int rsa_big_prop(Obj *key, const char *name, RBig *out, size_t *rawlen) {
+    Value v = obj_get(key, name);
+    if (v.t != V_STR || !v.u.s) return 0;
+    size_t n = 0; unsigned char *b = rsa_b64url_dec(v.u.s, &n); if (!b) return 0;
+    rb_from_bytes(out, b, n); if (rawlen) *rawlen = n; free(b); return 1;
+}
+static int rsa_alg_kind_upper(const char *s) {
+    if (!s) return -1;
+    if (!strcmp(s, "RSASSA-PKCS1-V1_5") || !strcmp(s, "RSASSA-PKCS1-V1_5")) return 0;
+    if (!strcmp(s, "RSA-PSS")) return 1;
+    if (!strcmp(s, "RSA-OAEP")) return 2;
+    return -1;
+}
+static const char *rsa_alg_canon(int kind) { return kind == 0 ? "RSASSA-PKCS1-v1_5" : kind == 1 ? "RSA-PSS" : "RSA-OAEP"; }
+static int rsa_key_kind(VM *vm, Value key) {
+    if (!crypto_key_valid(key)) return -1;
+    Value av = get_property(vm, key, "algorithm"); if (av.t != V_OBJ) return -1;
+    Value nv = get_property(vm, av, "name"); if (nv.t != V_STR) return -1;
+    char up[64]; size_t n = strlen(nv.u.s); if (n >= sizeof(up)) return -1;
+    for (size_t i = 0; i <= n; i++) up[i] = (char)toupper((unsigned char)nv.u.s[i]);
+    return rsa_alg_kind_upper(up);
+}
+static void rsa_key_type(VM *vm, Value key, char *out, size_t cap) {
+    Value tv = get_property(vm, key, "type"); char *s = value_to_cstring(vm, tv); snprintf(out, cap, "%s", s ? s : ""); free(s);
+}
+static const char *rsa_digest_prefix(int hw, size_t *plen) {
+    static const unsigned char p1[] = {0x30,0x21,0x30,0x09,0x06,0x05,0x2b,0x0e,0x03,0x02,0x1a,0x05,0x00,0x04,0x14};
+    static const unsigned char p256[] = {0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20};
+    static const unsigned char p384[] = {0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30};
+    static const unsigned char p512[] = {0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40};
+    if (hw == 0) { *plen = sizeof(p1); return (const char *)p1; }
+    if (hw == 1) { *plen = sizeof(p256); return (const char *)p256; }
+    if (hw == 2) { *plen = sizeof(p384); return (const char *)p384; }
+    *plen = sizeof(p512); return (const char *)p512;
+}
+static void rsa_mgf1(int hw, const unsigned char *seed, size_t seedlen, unsigned char *out, size_t outlen) {
+    int hlen = crypto_hash_len(hw); size_t done = 0; uint32_t counter = 0;
+    unsigned char *buf = (unsigned char *)malloc(seedlen + 4);
+    while (done < outlen) {
+        memcpy(buf, seed, seedlen); buf[seedlen] = (unsigned char)(counter >> 24); buf[seedlen+1] = (unsigned char)(counter >> 16); buf[seedlen+2] = (unsigned char)(counter >> 8); buf[seedlen+3] = (unsigned char)counter;
+        unsigned char dig[64]; size_t dl = 0; crypto_hash_bytes(hw, buf, seedlen + 4, dig, &dl);
+        size_t take = outlen - done < (size_t)hlen ? outlen - done : (size_t)hlen;
+        memcpy(out + done, dig, take); done += take; counter++;
+    }
+    free(buf);
+}
+static void rsa_jwk_set_bytes(Obj *jwk, const char *name, const unsigned char *p, size_t n) {
+    char *s = rsa_b64url_enc(p, n); obj_set(jwk, name, v_str(s)); free(s);
+}
+
+static void rb_shr1(RBig *a) {
+    uint32_t carry = 0;
+    for (int i = a->n - 1; i >= 0; i--) { uint32_t nc = a->d[i] & 1u; a->d[i] = (a->d[i] >> 1) | (carry << 31); carry = nc; }
+    rb_norm(a);
+}
+static uint32_t rb_mod_small(const RBig *a, uint32_t m) {
+    uint64_t r = 0;
+    for (int i = a->n - 1; i >= 0; i--) r = ((r << 32) | a->d[i]) % m;
+    return (uint32_t)r;
+}
+static void rb_mul_small(RBig *a, uint32_t m) {
+    uint64_t carry = 0;
+    for (int i = 0; i < a->n; i++) { uint64_t cur = (uint64_t)a->d[i] * m + carry; a->d[i] = (uint32_t)cur; carry = cur >> 32; }
+    while (carry) { if (a->n >= RB_MAX) break; a->d[a->n++] = (uint32_t)carry; carry >>= 32; }
+}
+static uint32_t rb_div_small(RBig *a, uint32_t d) {
+    uint64_t rem = 0;
+    for (int i = a->n - 1; i >= 0; i--) { uint64_t cur = (rem << 32) | a->d[i]; a->d[i] = (uint32_t)(cur / d); rem = cur % d; }
+    rb_norm(a); return (uint32_t)rem;
+}
+static void rb_add_small(RBig *a, uint32_t v) { RBig t; rb_from_u32(&t, v); rb_add(a, &t); }
+static void rb_sub_small(RBig *a, uint32_t v) { RBig t; rb_from_u32(&t, v); rb_sub(a, &t); }
+static void rb_mul_full(const RBig *a, const RBig *b, RBig *out) {
+    rb_zero(out);
+    for (int i = 0; i < a->n; i++) {
+        uint64_t carry = 0;
+        for (int j = 0; j < b->n; j++) {
+            uint64_t cur = (uint64_t)out->d[i + j] + (uint64_t)a->d[i] * b->d[j] + carry;
+            out->d[i + j] = (uint32_t)cur; carry = cur >> 32;
+        }
+        int pos = i + b->n;
+        while (carry) { uint64_t cur = (uint64_t)out->d[pos] + carry; out->d[pos] = (uint32_t)cur; carry = cur >> 32; pos++; }
+    }
+    out->n = a->n + b->n; rb_norm(out);
+}
+static int rb_is_one(const RBig *a) { return a->n == 1 && a->d[0] == 1; }
+static int rb_is_probable_prime(const RBig *n) {
+    static const uint32_t smalls[] = {3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59,61,67,71,73,79,83,89,97,101,103,107,109,113,127,131,137,139,149,151,157,163,167,173,179,181,191,193,197,199,211,223,227,229,233,239,241,251,257,263,269,271,277,281,283,293,307,311,313,317,331,337,347,349,353,359,367,373,379,383,389,397,401,409,419,421,431,433,439,443,449,457,461,463,467,479,487,491,499,503,509,521,523,541,547,557,563,569,571,577,587,593,599,601,607,613,617,619,631,641,643,647,653,659,661,673,677,683,691,701,709,719,727,733,739,743,751,757,761,769,773,787,797,809,811,821,823,827,829,839,853,857,859,863,877,881,883,887,907,911,919,929,937,941,947,953,967,971,977,983,991,997};
+    for (size_t i = 0; i < sizeof(smalls) / sizeof(smalls[0]); i++) if (rb_mod_small(n, smalls[i]) == 0) return 0;
+    RBig nm1 = *n; rb_sub_small(&nm1, 1);
+    RBig d = nm1; int s = 0; while (d.n > 0 && !(d.d[0] & 1u)) { rb_shr1(&d); s++; }
+    static const uint32_t bases[] = {2,3,5,7,11,13,17,19,23,29,31,37,41,43};
+    RBig two; rb_from_u32(&two, 2);
+    for (size_t bi = 0; bi < sizeof(bases) / sizeof(bases[0]); bi++) {
+        RBig b; rb_from_u32(&b, bases[bi]); if (rb_cmp(&b, n) >= 0) continue;
+        RBig x; if (!rb_modpow(&b, &d, n, &x)) return 0;
+        if (rb_is_one(&x) || rb_cmp(&x, &nm1) == 0) continue;
+        int passed = 0;
+        for (int r = 1; r < s; r++) {
+            RBig x2; if (!rb_modpow(&x, &two, n, &x2)) return 0; x = x2;
+            if (rb_cmp(&x, &nm1) == 0) { passed = 1; break; }
+            if (rb_is_one(&x)) return 0;
+        }
+        if (!passed) return 0;
+    }
+    return 1;
+}
+static void rb_random_candidate(RBig *out, int bits) {
+    int bytes = (bits + 7) / 8; unsigned char *b = (unsigned char *)malloc((size_t)bytes);
+    crypto_random_bytes(b, (size_t)bytes);
+    int top = bits & 7; if (top) b[0] &= (unsigned char)((1u << top) - 1);
+    b[0] |= (unsigned char)(1u << ((top ? top : 8) - 1));
+    b[bytes - 1] |= 1; b[bytes - 1] |= 2;
+    rb_from_bytes(out, b, (size_t)bytes); free(b);
+}
+static unsigned char *rb_to_be_alloc(const RBig *a, size_t *outlen) {
+    int bl = rb_bitlen(a); size_t len = (size_t)((bl + 7) / 8);
+    unsigned char *b = (unsigned char *)malloc(len ? len : 1);
+    rb_to_bytes(a, b, len); *outlen = len; return b;
+}
+static void rsa_store_big(Obj *k, const char *name, const RBig *v) {
+    size_t n = 0; unsigned char *b = rb_to_be_alloc(v, &n); rsa_jwk_set_bytes(k, name, b, n); free(b);
+}
+static int rb_inv_mod_small_e(const RBig *a, uint32_t e, RBig *out) {
+    uint32_t am = rb_mod_small(a, e), t = 0;
+    for (uint32_t i = 1; i < e; i++) { if (((1ULL + (uint64_t)i * am) % e) == 0) { t = i; break; } }
+    if (!t) return 0;
+    *out = *a; rb_mul_small(out, t); rb_add_small(out, 1); rb_div_small(out, e); return 1;
+}
+static Obj *rsa_build_key(VM *vm, int kind, int hw, int is_priv, int extractable, Value usages, int bits,
+                          const RBig *N, const RBig *E, const RBig *D, const RBig *P, const RBig *Q, const RBig *DP, const RBig *DQ, const RBig *QI) {
+    Obj *k = crypto_new_key(vm, is_priv ? "private" : "public", rsa_alg_canon(kind), hw, bits, (const unsigned char *)"", 0, extractable, usages);
+    obj_set(k, "__rsa_kind", v_num(kind));
+    obj_set(k, "__rsa_bytes", v_num(bits / 8));
+    rsa_store_big(k, "__rsa_n", N); rsa_store_big(k, "__rsa_e", E);
+    if (is_priv) {
+        rsa_store_big(k, "__rsa_d", D); rsa_store_big(k, "__rsa_p", P); rsa_store_big(k, "__rsa_q", Q);
+        rsa_store_big(k, "__rsa_dp", DP); rsa_store_big(k, "__rsa_dq", DQ); rsa_store_big(k, "__rsa_qi", QI);
+    }
+    Obj *al2 = obj_new(OBJ_OBJECT);
+    obj_set(al2, "name", v_str(rsa_alg_canon(kind)));
+    Obj *ho = obj_new(OBJ_OBJECT); obj_set(ho, "name", v_str(crypto_hash_canon(hw))); obj_set(al2, "hash", v_obj(ho));
+    obj_set(al2, "modulusLength", v_num(bits));
+    size_t en = 0; unsigned char *eb = rb_to_be_alloc(E, &en);
+    Value abv = ab_from_bytes(vm, (const char *)eb, (int)en); free(eb);
+    if (abv.t == V_OBJ && abv.u.o) obj_set(al2, "publicExponent", v_obj(ta_new_view(vm, 1, abv.u.o, 0, (int)en)));
+    obj_set(k, "algorithm", v_obj(al2));
+    return k;
+}
+static int rsa_generate_key(VM *vm, Obj *p, int argc, Value *argv, char *alg) {
+    int kind = rsa_alg_kind_upper(alg); free(alg);
+    if (kind < 0) return 0;
+    if (argc < 3) return crypto_reject(vm, p, "TypeError", "Failed to execute 'generateKey' on 'SubtleCrypto': 3 arguments required"), 1;
+    Value hv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "hash") : v_undef();
+    if (hv.t == V_UNDEF || hv.t == V_NULL) return crypto_reject(vm, p, "TypeError", "RsaHashedKeyGenParams.hash is required"), 1;
+    char canon[16]; int hw = crypto_hash_from_value(vm, hv, canon);
+    if (hw < 0) return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"), 1;
+    Value lv = argv[0].t == V_OBJ ? get_property(vm, argv[0], "modulusLength") : v_undef();
+    if (lv.t == V_UNDEF) return crypto_reject(vm, p, "TypeError", "RsaHashedKeyGenParams.modulusLength is required"), 1;
+    double dmod = value_to_number(lv); int bits = (int)dmod;
+    if (!(dmod == (double)bits) || bits < 512 || (bits & 1)) return crypto_reject(vm, p, "OperationError", "RSA modulus length must be an even integer of at least 512 bits"), 1;
+    uint32_t e = 65537;
+    Value ev = argv[0].t == V_OBJ ? get_property(vm, argv[0], "publicExponent") : v_undef();
+    if (ev.t != V_UNDEF && ev.t != V_NULL) {
+        size_t en = 0; unsigned char *eb = crypto_bs_copy(ev, &en);
+        if (!eb) return crypto_reject(vm, p, "TypeError", "publicExponent is not a BufferSource"), 1;
+        if (en == 0 || en > 4) { free(eb); return crypto_reject(vm, p, "OperationError", "RSA publicExponent must be between 3 and 2^32-1"), 1; }
+        e = 0; for (size_t i = 0; i < en; i++) e = (e << 8) | eb[i]; free(eb);
+        if (e < 3 || !(e & 1)) return crypto_reject(vm, p, "OperationError", "RSA publicExponent must be an odd integer greater than 1"), 1;
+        if (e > 1000000u) return crypto_reject(vm, p, "NotSupportedError", "RSA publicExponent is too large"), 1;
+    }
+    if (argv[2].t != V_OBJ || argv[2].u.o->type != OBJ_ARRAY) return crypto_reject(vm, p, "TypeError", "Usages must be a sequence of key usages"), 1;
+    Obj *pubu = obj_new(OBJ_ARRAY), *privu = obj_new(OBJ_ARRAY);
+    for (int i = 0; i < argv[2].u.o->len; i++) {
+        char *u = value_to_cstring(vm, argv[2].u.o->items[i]); if (!u) continue;
+        int ispub = 0, ispriv = 0;
+        if (kind == 2) { ispub = !strcmp(u, "encrypt") || !strcmp(u, "wrapKey"); ispriv = !strcmp(u, "decrypt") || !strcmp(u, "unwrapKey"); }
+        else { ispub = !strcmp(u, "verify"); ispriv = !strcmp(u, "sign"); }
+        if (!ispub && !ispriv) { free(u); return crypto_reject(vm, p, "SyntaxError", "Unsupported key usage for the key algorithm"), 1; }
+        if (ispub) array_push_raw(pubu, v_str(u)); if (ispriv) array_push_raw(privu, v_str(u)); free(u);
+    }
+    int extractable = value_to_bool(argv[1]);
+    int pbits = bits / 2;
+    RBig P, Q, N, PM1, QM1, PHI, D, DP, DQ, QI, E; rb_from_u32(&E, e);
+    for (;;) {
+        for (;;) {
+            rb_random_candidate(&P, pbits);
+            if (rb_mod_small(&P, e) == 1) continue;
+            if (rb_is_probable_prime(&P)) break;
+        }
+        for (;;) {
+            rb_random_candidate(&Q, pbits);
+            if (rb_cmp(&Q, &P) == 0) continue;
+            if (rb_mod_small(&Q, e) == 1) continue;
+            if (rb_is_probable_prime(&Q)) break;
+        }
+        rb_mul_full(&P, &Q, &N); if (rb_bitlen(&N) == bits) break;
+    }
+    PM1 = P; rb_sub_small(&PM1, 1); QM1 = Q; rb_sub_small(&QM1, 1);
+    rb_mul_full(&PM1, &QM1, &PHI);
+    if (!rb_inv_mod_small_e(&PHI, e, &D) || !rb_inv_mod_small_e(&PM1, e, &DP) || !rb_inv_mod_small_e(&QM1, e, &DQ)) return crypto_reject(vm, p, "OperationError", "RSA key generation failed"), 1;
+    RBig PM2 = P; rb_sub_small(&PM2, 2);
+    if (!rb_modpow(&Q, &PM2, &P, &QI)) return crypto_reject(vm, p, "OperationError", "RSA key generation failed"), 1;
+    Obj *priv = rsa_build_key(vm, kind, hw, 1, extractable, v_obj(privu), bits, &N, &E, &D, &P, &Q, &DP, &DQ, &QI);
+    Obj *pub = rsa_build_key(vm, kind, hw, 0, 1, v_obj(pubu), bits, &N, &E, &D, &P, &Q, &DP, &DQ, &QI);
+    Obj *pair = obj_new(OBJ_OBJECT); obj_set(pair, "publicKey", v_obj(pub)); obj_set(pair, "privateKey", v_obj(priv));
+    promise_settle(vm, p, 1, v_obj(pair)); return 1;
+}
+
+
+typedef struct { unsigned char *d; size_t n, cap; } DerBuf;
+static void derb_begin(DerBuf *b) { b->d = NULL; b->n = 0; b->cap = 0; }
+static void derb_free(DerBuf *b) { free(b->d); b->d = NULL; b->n = b->cap = 0; }
+static void derb_raw(DerBuf *b, const unsigned char *p, size_t n) {
+    if (b->n + n > b->cap) { size_t nc = b->cap ? b->cap * 2 : 128; while (nc < b->n + n) nc *= 2; b->d = (unsigned char *)realloc(b->d, nc); b->cap = nc; }
+    memcpy(b->d + b->n, p, n); b->n += n;
+}
+static void derb_put(DerBuf *b, int tag, const unsigned char *p, size_t n) {
+    unsigned char hdr[8]; size_t hi = 0; hdr[hi++] = (unsigned char)tag;
+    if (n < 128) hdr[hi++] = (unsigned char)n;
+    else { int nb = 0; size_t t = n; while (t) { nb++; t >>= 8; } hdr[hi++] = (unsigned char)(0x80 | nb); for (int i = nb - 1; i >= 0; i--) hdr[hi++] = (unsigned char)((n >> (8 * i)) & 0xFF); }
+    derb_raw(b, hdr, hi); derb_raw(b, p, n);
+}
+static void derb_put_int(DerBuf *b, const RBig *a) {
+    size_t bn = 0; unsigned char *raw = rb_to_be_alloc(a, &bn);
+    int pad = (bn > 0 && (raw[0] & 0x80)) ? 1 : 0;
+    size_t clen = bn + (size_t)pad; unsigned char *c = (unsigned char *)malloc(clen ? clen : 1);
+    if (clen == 0) { c[0] = 0; clen = 1; }
+    else { if (pad) c[0] = 0; memcpy(c + pad, raw, bn); }
+    derb_put(b, 0x02, c, clen); free(c); free(raw);
+}
+static int der_next(const unsigned char **pp, const unsigned char *end, int *tag, const unsigned char **val, size_t *len) {
+    const unsigned char *p = *pp; if (p >= end) return 0;
+    *tag = *p++; if (p >= end) return 0;
+    size_t l = *p++;
+    if (l & 0x80) { int n = (int)(l & 0x7f); if (n == 0 || n > 4 || p + n > end) return 0; l = 0; for (int i = 0; i < n; i++) l = (l << 8) | *p++; }
+    if (p + l > end) return 0; *val = p; *len = l; *pp = p + l; return 1;
+}
+static int der_parse_int(const unsigned char **pp, const unsigned char *end, RBig *out) {
+    int tag; const unsigned char *v; size_t l;
+    if (!der_next(pp, end, &tag, &v, &l) || tag != 2 || l == 0 || l > RB_MAX * 4) return 0;
+    rb_from_bytes(out, v, l); return 1;
+}
+static const unsigned char rsa_algid_der[] = {0x30,0x0d,0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01,0x05,0x00};
+static int rsa_check_algid(const unsigned char *v, size_t l) {
+    return l >= 11 && v[0] == 0x06 && v[1] == 0x09 && memcmp(v + 2, rsa_algid_der + 4, 9) == 0;
+}
+static int rsa_export_der(VM *vm, Obj *p, Value keyv, char *fmt) {
+    int is_priv = !strcmp(fmt, "pkcs8"); free(fmt);
+    if (!crypto_key_valid(keyv)) return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey"), 1;
+    if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    Obj *key = keyv.u.o; int kind = rsa_key_kind(vm, keyv);
+    if (kind < 0 || obj_get(key, "__rsa_n").t == V_UNDEF) return crypto_reject(vm, p, "NotSupportedError", "Unsupported key export algorithm"), 1;
+    char kt[16]; rsa_key_type(vm, keyv, kt, sizeof(kt));
+    if ((is_priv && strcmp(kt, "private")) || (!is_priv && strcmp(kt, "public"))) return crypto_reject(vm, p, "InvalidAccessError", "Key type does not match key format"), 1;
+    RBig N, E, D, P, Q, DP, DQ, QI;
+    if (!rsa_big_prop(key, "__rsa_n", &N, NULL) || !rsa_big_prop(key, "__rsa_e", &E, NULL)) return crypto_reject(vm, p, "OperationError", "Invalid RSA key material"), 1;
+    if (is_priv && (!rsa_big_prop(key, "__rsa_d", &D, NULL) || !rsa_big_prop(key, "__rsa_p", &P, NULL) || !rsa_big_prop(key, "__rsa_q", &Q, NULL) || !rsa_big_prop(key, "__rsa_dp", &DP, NULL) || !rsa_big_prop(key, "__rsa_dq", &DQ, NULL) || !rsa_big_prop(key, "__rsa_qi", &QI, NULL))) return crypto_reject(vm, p, "OperationError", "Invalid RSA key material"), 1;
+    DerBuf out; derb_begin(&out);
+    if (!is_priv) {
+        DerBuf pubseq; derb_begin(&pubseq); derb_put_int(&pubseq, &N); derb_put_int(&pubseq, &E);
+        DerBuf seqwrap; derb_begin(&seqwrap); derb_put(&seqwrap, 0x30, pubseq.d, pubseq.n); derb_free(&pubseq);
+        DerBuf body; derb_begin(&body); derb_raw(&body, rsa_algid_der, sizeof(rsa_algid_der));
+        unsigned char *bits = (unsigned char *)malloc(seqwrap.n + 1); bits[0] = 0; memcpy(bits + 1, seqwrap.d, seqwrap.n);
+        derb_put(&body, 0x03, bits, seqwrap.n + 1); free(bits); derb_free(&seqwrap);
+        derb_put(&out, 0x30, body.d, body.n); derb_free(&body);
+    } else {
+        RBig ver; rb_from_u32(&ver, 0); DerBuf rsa; derb_begin(&rsa);
+        derb_put_int(&rsa, &ver); derb_put_int(&rsa, &N); derb_put_int(&rsa, &E); derb_put_int(&rsa, &D);
+        derb_put_int(&rsa, &P); derb_put_int(&rsa, &Q); derb_put_int(&rsa, &DP); derb_put_int(&rsa, &DQ); derb_put_int(&rsa, &QI);
+        DerBuf rsawrap; derb_begin(&rsawrap); derb_put(&rsawrap, 0x30, rsa.d, rsa.n); derb_free(&rsa);
+        DerBuf body; derb_begin(&body); derb_put_int(&body, &ver); derb_raw(&body, rsa_algid_der, sizeof(rsa_algid_der));
+        derb_put(&body, 0x04, rsawrap.d, rsawrap.n); derb_free(&rsawrap);
+        derb_put(&out, 0x30, body.d, body.n); derb_free(&body);
+    }
+    Value res = ab_from_bytes(vm, (const char *)out.d, (int)out.n); derb_free(&out);
+    promise_settle(vm, p, 1, res); return 1;
+}
+static int rsa_import_der(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char *alg) {
+    int kind = rsa_alg_kind_upper(alg); int is_priv = !strcmp(fmt, "pkcs8"); free(fmt); free(alg);
+    if (kind < 0) return crypto_reject(vm, p, "NotSupportedError", "Unsupported import algorithm"), 1;
+    size_t dn = 0; unsigned char *der = crypto_bs_copy(argv[1], &dn);
+    if (!der) return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'"), 1;
+    const unsigned char *p0 = der, *end0 = der + dn; int tag; const unsigned char *v; size_t l;
+    RBig N, E, D, P, Q, DP, DQ, QI, VER;
+    int ok = 0;
+    if (der_next(&p0, end0, &tag, &v, &l) && tag == 0x30) {
+        const unsigned char *p1 = v, *end1 = v + l;
+        if (!is_priv) {
+            const unsigned char *av, *bv; size_t al, bl;
+            if (der_next(&p1, end1, &tag, &av, &al) && tag == 0x30 && rsa_check_algid(av, al)
+                && der_next(&p1, end1, &tag, &bv, &bl) && tag == 0x03 && bl >= 2 && bv[0] == 0) {
+                const unsigned char *p2 = bv + 1, *end2 = bv + bl; const unsigned char *sv; size_t sl;
+                if (der_next(&p2, end2, &tag, &sv, &sl) && tag == 0x30) {
+                    const unsigned char *p3 = sv, *end3 = sv + sl;
+                    if (der_parse_int(&p3, end3, &N) && der_parse_int(&p3, end3, &E)) ok = 1;
+                }
+            }
+        } else {
+            const unsigned char *av, *ov; size_t al, ol;
+            if (der_parse_int(&p1, end1, &VER) && der_next(&p1, end1, &tag, &av, &al) && tag == 0x30 && rsa_check_algid(av, al)
+                && der_next(&p1, end1, &tag, &ov, &ol) && tag == 0x04) {
+                const unsigned char *p2 = ov, *end2 = ov + ol; const unsigned char *sv; size_t sl;
+                if (der_next(&p2, end2, &tag, &sv, &sl) && tag == 0x30) {
+                    const unsigned char *p3 = sv, *end3 = sv + sl;
+                    if (der_parse_int(&p3, end3, &VER) && der_parse_int(&p3, end3, &N) && der_parse_int(&p3, end3, &E)
+                        && der_parse_int(&p3, end3, &D) && der_parse_int(&p3, end3, &P) && der_parse_int(&p3, end3, &Q)
+                        && der_parse_int(&p3, end3, &DP) && der_parse_int(&p3, end3, &DQ) && der_parse_int(&p3, end3, &QI)) ok = 1;
+                }
+            }
+        }
+    }
+    free(der);
+    if (!ok || N.n == 0 || E.n == 0) return crypto_reject(vm, p, "DataError", "Invalid RSA key data"), 1;
+    Value hv = argv[2].t == V_OBJ ? get_property(vm, argv[2], "hash") : v_undef();
+    if (hv.t == V_UNDEF) return crypto_reject(vm, p, "TypeError", "RSA algorithm hash is required"), 1;
+    char canon[16]; int hw = crypto_hash_from_value(vm, hv, canon);
+    if (hw < 0) return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"), 1;
+    static const char *const pk_pub[] = {"verify", NULL}; static const char *const pk_priv[] = {"sign", NULL};
+    static const char *const oa_pub[] = {"encrypt", "wrapKey", NULL}; static const char *const oa_priv[] = {"decrypt", "unwrapKey", NULL};
+    const char *const *allow = (kind == 2) ? (is_priv ? oa_priv : oa_pub) : (is_priv ? pk_priv : pk_pub);
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!crypto_parse_usages(vm, argv[4], allow, 0, &usages, &ename, &emsg)) return crypto_reject(vm, p, ename, emsg), 1;
+    int bits = rb_bitlen(&N);
+    Obj *k = rsa_build_key(vm, kind, hw, is_priv, value_to_bool(argv[3]), usages, bits, &N, &E, &D, &P, &Q, &DP, &DQ, &QI);
+    promise_settle(vm, p, 1, v_obj(k)); return 1;
+}
+
+static int rsa_import_jwk(VM *vm, Obj *p, int argc, Value *argv, char *fmt, char *alg) {
+    int kind = rsa_alg_kind_upper(alg);
+    if (kind < 0) { free(fmt); free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported import algorithm"), 1; }
+    if (argv[1].t != V_OBJ) { free(fmt); free(alg); return crypto_reject(vm, p, "TypeError", "JWK keyData must be an object"), 1; }
+    Obj *jwk = argv[1].u.o;
+    char *kty = rsa_prop_str(vm, jwk, "kty");
+    if (!kty || strcmp(kty, "RSA")) { free(kty); free(fmt); free(alg); return crypto_reject(vm, p, "DataError", "Invalid JWK kty"), 1; }
+    free(kty);
+    char *nstr = rsa_prop_str(vm, jwk, "n"), *estr = rsa_prop_str(vm, jwk, "e"), *dstr = rsa_prop_str(vm, jwk, "d");
+    if (!nstr || !estr) { free(nstr); free(estr); free(dstr); free(fmt); free(alg); return crypto_reject(vm, p, "DataError", "JWK n and e are required"), 1; }
+    size_t nn = 0, en = 0; unsigned char *nb = rsa_b64url_dec(nstr, &nn), *eb = rsa_b64url_dec(estr, &en);
+    RBig N, E; rb_from_bytes(&N, nb, nn); rb_from_bytes(&E, eb, en);
+    if (N.n == 0 || E.n == 0) { free(nb); free(eb); free(nstr); free(estr); free(dstr); free(fmt); free(alg); return crypto_reject(vm, p, "DataError", "Invalid RSA JWK"), 1; }
+    int is_priv = dstr && *dstr;
+    char *pstr = NULL, *qstr = NULL, *dpstr = NULL, *dqstr = NULL, *qistr = NULL;
+    if (is_priv) {
+        pstr = rsa_prop_str(vm, jwk, "p"); qstr = rsa_prop_str(vm, jwk, "q"); dpstr = rsa_prop_str(vm, jwk, "dp"); dqstr = rsa_prop_str(vm, jwk, "dq"); qistr = rsa_prop_str(vm, jwk, "qi");
+        if (!pstr || !qstr || !dpstr || !dqstr || !qistr) {
+            free(nb); free(eb); free(nstr); free(estr); free(dstr); free(pstr); free(qstr); free(dpstr); free(dqstr); free(qistr); free(fmt); free(alg);
+            return crypto_reject(vm, p, "DataError", "RSA private JWK is missing CRT parameters"), 1;
+        }
+    }
+    Value hv = argv[2].t == V_OBJ ? get_property(vm, argv[2], "hash") : v_undef();
+    if (hv.t == V_UNDEF) { free(nb); free(eb); free(nstr); free(estr); free(dstr); free(pstr); free(qstr); free(dpstr); free(dqstr); free(qistr); free(fmt); free(alg); return crypto_reject(vm, p, "TypeError", "RSA algorithm hash is required"), 1; }
+    char canon[16]; int hw = crypto_hash_from_value(vm, hv, canon);
+    if (hw < 0) { free(nb); free(eb); free(nstr); free(estr); free(dstr); free(pstr); free(qstr); free(dpstr); free(dqstr); free(qistr); free(fmt); free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unrecognized hash algorithm"), 1; }
+    static const char *const pk_pub[] = {"verify", NULL}; static const char *const pk_priv[] = {"sign", NULL};
+    static const char *const oa_pub[] = {"encrypt", "wrapKey", NULL}; static const char *const oa_priv[] = {"decrypt", "unwrapKey", NULL};
+    const char *const *allow = (kind == 2) ? (is_priv ? oa_priv : oa_pub) : (is_priv ? pk_priv : pk_pub);
+    Value usages = v_undef(); const char *ename = NULL, *emsg = NULL;
+    if (!crypto_parse_usages(vm, argv[4], allow, 0, &usages, &ename, &emsg)) {
+        free(nb); free(eb); free(nstr); free(estr); free(dstr); free(pstr); free(qstr); free(dpstr); free(dqstr); free(qistr); free(fmt); free(alg);
+        return crypto_reject(vm, p, ename, emsg), 1;
+    }
+    int bits = rb_bitlen(&N), bytes = N.n * 4;
+    Obj *k = crypto_new_key(vm, is_priv ? "private" : "public", rsa_alg_canon(kind), hw, bits, (const unsigned char *)"", 0, value_to_bool(argv[3]), usages);
+    obj_set(k, "__rsa_kind", v_num(kind));
+    rsa_jwk_set_bytes(k, "__rsa_n", nb, nn); rsa_jwk_set_bytes(k, "__rsa_e", eb, en);
+    obj_set(k, "__rsa_bytes", v_num(bytes));
+    {
+        Obj *al2 = obj_new(OBJ_OBJECT);
+        obj_set(al2, "name", v_str(rsa_alg_canon(kind)));
+        Obj *ho = obj_new(OBJ_OBJECT); obj_set(ho, "name", v_str(crypto_hash_canon(hw))); obj_set(al2, "hash", v_obj(ho));
+        obj_set(al2, "modulusLength", v_num(bits));
+        Value abv = ab_from_bytes(vm, (const char *)eb, en);
+        if (abv.t == V_OBJ && abv.u.o) obj_set(al2, "publicExponent", v_obj(ta_new_view(vm, 1, abv.u.o, 0, (int)en)));
+        obj_set(k, "algorithm", v_obj(al2));
+    }
+    if (is_priv) {
+        size_t q = 0; unsigned char *b;
+#define RSA_STORE_STR(prop, str) do { size_t z_ = 0; unsigned char *bb_ = rsa_b64url_dec((str), &z_); if (!bb_) bb_ = (unsigned char *)malloc(1); rsa_jwk_set_bytes(k, (prop), bb_, z_); free(bb_); } while (0)
+        RSA_STORE_STR("__rsa_d", dstr); RSA_STORE_STR("__rsa_p", pstr); RSA_STORE_STR("__rsa_q", qstr); RSA_STORE_STR("__rsa_dp", dpstr); RSA_STORE_STR("__rsa_dq", dqstr); RSA_STORE_STR("__rsa_qi", qistr);
+#undef RSA_STORE_STR
+        (void)q; (void)b;
+    }
+    free(nb); free(eb); free(nstr); free(estr); free(dstr); free(pstr); free(qstr); free(dpstr); free(dqstr); free(qistr); free(fmt); free(alg);
+    promise_settle(vm, p, 1, v_obj(k)); return 1;
+}
+static const char *rsa_jwk_alg_name(int kind, int hw) {
+    static const char *rs[] = {"RS1","RS256","RS384","RS512"};
+    static const char *ps[] = {"PS1","PS256","PS384","PS512"};
+    static const char *oa[] = {"RSA-OAEP","RSA-OAEP-256","RSA-OAEP-384","RSA-OAEP-512"};
+    if (hw < 0 || hw > 3) hw = 1;
+    return kind == 0 ? rs[hw] : kind == 1 ? ps[hw] : oa[hw];
+}
+static int rsa_export_jwk(VM *vm, Obj *p, Value keyv, char *fmt) {
+    free(fmt);
+    if (!crypto_key_valid(keyv)) return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey"), 1;
+    if (!value_to_bool(get_property(vm, keyv, "extractable"))) return crypto_reject(vm, p, "InvalidAccessError", "key is not extractable"), 1;
+    Obj *key = keyv.u.o; int kind = rsa_key_kind(vm, keyv);
+    if (kind < 0 || obj_get(key, "__rsa_n").t == V_UNDEF) return crypto_reject(vm, p, "NotSupportedError", "Unsupported key export algorithm"), 1;
+    Obj *jwk = obj_new(OBJ_OBJECT);
+    obj_set(jwk, "kty", v_str("RSA"));
+    const char *props[] = {"__rsa_n","__rsa_e","__rsa_d","__rsa_p","__rsa_q","__rsa_dp","__rsa_dq","__rsa_qi"};
+    const char *names[] = {"n","e","d","p","q","dp","dq","qi"};
+    int count = (obj_get(key, "__rsa_d").t != V_UNDEF) ? 8 : 2;
+    for (int i = 0; i < count; i++) { Value v = obj_get(key, props[i]); if (v.t == V_STR) obj_set(jwk, names[i], v_str(v.u.s)); }
+    int hw = crypto_key_hash_id(vm, keyv);
+    obj_set(jwk, "alg", v_str(rsa_jwk_alg_name(kind, hw)));
+    obj_set(jwk, "ext", v_bool(1));
+    Value uv = get_property(vm, keyv, "usages");
+    Obj *ops = obj_new(OBJ_ARRAY);
+    if (uv.t == V_OBJ && uv.u.o && uv.u.o->type == OBJ_ARRAY) for (int i = 0; i < uv.u.o->len; i++) array_push_raw(ops, uv.u.o->items[i]);
+    obj_set(jwk, "key_ops", v_obj(ops));
+    promise_settle(vm, p, 1, v_obj(jwk)); return 1;
+}
+static int rsa_pss_em(VM *vm, int hw, const unsigned char *sig_or_em, size_t emLen, int emBits, const unsigned char *msg, size_t mlen, int sLen, unsigned char *emOut) {
+    int hlen = crypto_hash_len(hw); if (emLen < (size_t)(hlen + sLen + 2)) return 0;
+    unsigned char mh[64]; size_t ml = 0; crypto_hash_bytes(hw, msg, mlen, mh, &ml);
+    int dbLen = (int)emLen - hlen - 1; unsigned char salt[64]; if (sLen > 0) crypto_random_bytes(salt, (size_t)sLen); else sLen = 0;
+    /* caller expects to verify too; support verify when sig_or_em is marker? separate sign/verify below */
+    (void)sig_or_em; (void)emOut; (void)emBits; (void)dbLen; (void)salt; return 0;
+}
+static int rsa_pss_sign(VM *vm, int hw, int sLen, const unsigned char *msg, size_t mlen, const RBig *N, int modBits, const RBig *D, unsigned char *sig, size_t *siglen) {
+    int emBits = modBits - 1, emLen = (emBits + 7) / 8, hlen = crypto_hash_len(hw);
+    if (sLen < 0) sLen = hlen;
+    if (emLen < hlen + sLen + 2) return 0;
+    unsigned char mh[64]; size_t ml = 0; crypto_hash_bytes(hw, msg, mlen, mh, &ml);
+    unsigned char *salt = (unsigned char *)malloc((size_t)(sLen ? sLen : 1)); crypto_random_bytes(salt, (size_t)sLen);
+    unsigned char *mprime = (unsigned char *)malloc(8 + (size_t)hlen + (size_t)sLen);
+    memset(mprime, 0, 8); memcpy(mprime + 8, mh, (size_t)hlen); memcpy(mprime + 8 + hlen, salt, (size_t)sLen);
+    unsigned char H[64]; size_t hl = 0; crypto_hash_bytes(hw, mprime, 8 + (size_t)hlen + (size_t)sLen, H, &hl);
+    int dbLen = emLen - hlen - 1;
+    unsigned char *DB = (unsigned char *)malloc((size_t)dbLen); memset(DB, 0, (size_t)dbLen);
+    DB[dbLen - 1 - sLen] = 0x01; memcpy(DB + dbLen - sLen, salt, (size_t)sLen);
+    unsigned char *dbMask = (unsigned char *)malloc((size_t)dbLen); rsa_mgf1(hw, H, (size_t)hlen, dbMask, (size_t)dbLen);
+    for (int i = 0; i < dbLen; i++) DB[i] ^= dbMask[i];
+    int zeroBits = 8 * emLen - emBits; if (zeroBits > 0) DB[0] &= (unsigned char)(0xFF >> zeroBits);
+    unsigned char *EM = (unsigned char *)malloc((size_t)emLen); memcpy(EM, DB, (size_t)dbLen); memcpy(EM + dbLen, H, (size_t)hlen); EM[emLen - 1] = 0xBC;
+    RBig m; rb_from_bytes(&m, EM, (size_t)emLen); RBig s; rb_modpow(&m, D, N, &s);
+    rb_to_bytes(&s, sig, (size_t)emLen); *siglen = (size_t)emLen;
+    free(salt); free(mprime); free(DB); free(dbMask); free(EM); return 1;
+}
+static int rsa_pss_verify(VM *vm, int hw, int sLen, const unsigned char *msg, size_t mlen, const RBig *N, int modBits, const RBig *E, const unsigned char *sig, size_t siglen) {
+    int emBits = modBits - 1, emLen = (emBits + 7) / 8, hlen = crypto_hash_len(hw);
+    if (sLen < 0) sLen = hlen;
+    if (emLen < hlen + sLen + 2 || siglen != (size_t)emLen) return 0;
+    RBig s; rb_from_bytes(&s, sig, siglen); if (rb_cmp(&s, N) >= 0) return 0;
+    RBig m; rb_modpow(&s, E, N, &m); unsigned char *EM = (unsigned char *)malloc((size_t)emLen); rb_to_bytes(&m, EM, (size_t)emLen);
+    int ok = 0;
+    if (EM[emLen - 1] == 0xBC) {
+        int dbLen = emLen - hlen - 1; unsigned char *DB = (unsigned char *)malloc((size_t)dbLen); memcpy(DB, EM, (size_t)dbLen);
+        int zeroBits = 8 * emLen - emBits; if (zeroBits > 0) DB[0] &= (unsigned char)(0xFF >> zeroBits);
+        unsigned char *dbMask = (unsigned char *)malloc((size_t)dbLen); rsa_mgf1(hw, EM + dbLen, (size_t)hlen, dbMask, (size_t)dbLen);
+        for (int i = 0; i < dbLen; i++) DB[i] ^= dbMask[i];
+        if (zeroBits > 0) DB[0] &= (unsigned char)(0xFF >> zeroBits);
+        int pos = dbLen - 1 - sLen;
+        if (pos >= 0 && DB[pos] == 0x01) {
+            int good = 1; for (int i = 0; i < pos; i++) if (DB[i] != 0) { good = 0; break; }
+            if (good) {
+                unsigned char mh[64]; size_t ml = 0; crypto_hash_bytes(hw, msg, mlen, mh, &ml);
+                size_t pl = 8 + (size_t)hlen + (size_t)sLen; unsigned char *mprime = (unsigned char *)malloc(pl);
+                memset(mprime, 0, 8); memcpy(mprime + 8, mh, (size_t)hlen); memcpy(mprime + 8 + hlen, DB + pos + 1, (size_t)sLen);
+                unsigned char H2[64]; size_t h2l = 0; crypto_hash_bytes(hw, mprime, pl, H2, &h2l);
+                unsigned char diff = 0; for (int i = 0; i < hlen; i++) diff |= (unsigned char)(H2[i] ^ EM[dbLen + i]);
+                ok = (diff == 0); free(mprime);
+            }
+        }
+        free(DB); free(dbMask);
+    }
+    free(EM); return ok;
+}
+static int rsa_sign_verify_op(VM *vm, Obj *p, int isverify, int argc, Value *argv, char *alg) {
+    int kind = rsa_alg_kind_upper(alg); free(alg);
+    if (kind < 0) return crypto_reject(vm, p, "NotSupportedError", "Unsupported signing algorithm"), 1;
+    if (isverify && argc < 4) return crypto_reject(vm, p, "TypeError", "Failed to execute 'verify' on 'SubtleCrypto': 4 arguments required"), 1;
+    if (!isverify && argc < 3) return crypto_reject(vm, p, "TypeError", "Failed to execute 'sign' on 'SubtleCrypto': 3 arguments required"), 1;
+    if (rsa_key_kind(vm, argv[1]) != kind) return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"), 1;
+    if (!crypto_key_has_usage(vm, argv[1], isverify ? "verify" : "sign")) return crypto_reject(vm, p, "InvalidAccessError", isverify ? "Unable to use this key to verify" : "Unable to use this key to sign"), 1;
+    char kt[16]; rsa_key_type(vm, argv[1], kt, sizeof(kt));
+    if ((isverify && strcmp(kt, "public")) || (!isverify && strcmp(kt, "private"))) return crypto_reject(vm, p, "InvalidAccessError", "Key type mismatch"), 1;
+    int hw = crypto_key_hash_id(vm, argv[1]); if (hw < 0) return crypto_reject(vm, p, "OperationError", "Invalid RSA key hash"), 1;
+    Obj *key = argv[1].u.o; RBig N, E, D; rsa_big_prop(key, "__rsa_n", &N, NULL); rsa_big_prop(key, "__rsa_e", &E, NULL); rsa_big_prop(key, "__rsa_d", &D, NULL);
+    int k = (int)value_to_number(obj_get(key, "__rsa_bytes")); if (k <= 0) k = rb_bitlen(&N) / 8;
+    Value datav = isverify ? argv[3] : argv[2];
+    size_t dn = 0; unsigned char *data = crypto_bs_copy(datav, &dn);
+    if (!data) return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'"), 1;
+    int sLen = -1;
+    if (kind == 1) {
+        Value sl = get_property(vm, argv[0], "saltLength");
+        if (sl.t != V_UNDEF) { double sd = value_to_number(sl); sLen = (int)sd; }
+    }
+    if (!isverify) {
+        unsigned char *sig = (unsigned char *)malloc((size_t)k);
+        if (kind == 0) {
+            size_t plen = 0; const char *pfx = rsa_digest_prefix(hw, &plen); int hlen = crypto_hash_len(hw);
+            if (k < (int)(plen + hlen + 11)) { free(data); free(sig); return crypto_reject(vm, p, "OperationError", "RSA modulus too short"), 1; }
+            unsigned char *EM = (unsigned char *)malloc((size_t)k); memset(EM, 0, (size_t)k); EM[0] = 0; EM[1] = 1;
+            size_t ps = (size_t)k - (size_t)plen - (size_t)hlen - 3; memset(EM + 2, 0xFF, ps); EM[2 + ps] = 0;
+            memcpy(EM + 3 + ps, pfx, plen); crypto_hash_bytes(hw, data, dn, EM + 3 + ps + plen, &(size_t){0});
+            RBig m; rb_from_bytes(&m, EM, (size_t)k); RBig s; rb_modpow(&m, &D, &N, &s); rb_to_bytes(&s, sig, (size_t)k); free(EM);
+        } else {
+            size_t slen = 0; if (!rsa_pss_sign(vm, hw, sLen, data, dn, &N, rb_bitlen(&N), &D, sig, &slen)) { free(data); free(sig); return crypto_reject(vm, p, "OperationError", "RSA-PSS signing failed"), 1; }
+        }
+        free(data);
+        Value out = ab_from_bytes(vm, (const char *)sig, k); free(sig); promise_settle(vm, p, 1, out); return 1;
+    }
+    size_t sn = 0; unsigned char *sig = crypto_bs_copy(argv[2], &sn);
+    if (!sig) { free(data); return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'"), 1; }
+    int ok = 0;
+    if (kind == 1) ok = rsa_pss_verify(vm, hw, sLen, data, dn, &N, rb_bitlen(&N), &E, sig, sn);
+    else if (sn == (size_t)k) {
+        RBig s; rb_from_bytes(&s, sig, sn); if (rb_cmp(&s, &N) < 0) {
+            RBig m; rb_modpow(&s, &E, &N, &m); unsigned char *EM = (unsigned char *)malloc((size_t)k); rb_to_bytes(&m, EM, (size_t)k);
+            size_t plen = 0; const char *pfx = rsa_digest_prefix(hw, &plen); int hlen = crypto_hash_len(hw);
+            unsigned char *exp = (unsigned char *)malloc((size_t)k); memset(exp, 0, (size_t)k); exp[0] = 0; exp[1] = 1;
+            size_t ps = (size_t)k - (size_t)plen - (size_t)hlen - 3; memset(exp + 2, 0xFF, ps); exp[2 + ps] = 0;
+            memcpy(exp + 3 + ps, pfx, plen); crypto_hash_bytes(hw, data, dn, exp + 3 + ps + plen, &(size_t){0});
+            unsigned char diff = 0; for (int i = 0; i < k; i++) diff |= (unsigned char)(EM[i] ^ exp[i]); ok = (diff == 0); free(EM); free(exp);
+        }
+    }
+    free(data); free(sig); promise_settle(vm, p, 1, v_bool(ok)); return 1;
+}
+static int rsa_oaep_op(VM *vm, Obj *p, int isdec, int argc, Value *argv, char *alg) {
+    free(alg);
+    if (rsa_key_kind(vm, argv[1]) != 2) return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"), 1;
+    if (!crypto_key_has_usage(vm, argv[1], isdec ? "decrypt" : "encrypt")) return crypto_reject(vm, p, "InvalidAccessError", isdec ? "Unable to use this key to decrypt" : "Unable to use this key to encrypt"), 1;
+    char kt[16]; rsa_key_type(vm, argv[1], kt, sizeof(kt));
+    if ((!isdec && strcmp(kt, "public")) || (isdec && strcmp(kt, "private"))) return crypto_reject(vm, p, "InvalidAccessError", "Key type mismatch"), 1;
+    int hw = crypto_key_hash_id(vm, argv[1]); if (hw < 0) return crypto_reject(vm, p, "OperationError", "Invalid RSA-OAEP key hash"), 1;
+    int hlen = crypto_hash_len(hw);
+    Obj *key = argv[1].u.o; RBig N, E, D; rsa_big_prop(key, "__rsa_n", &N, NULL); rsa_big_prop(key, "__rsa_e", &E, NULL); rsa_big_prop(key, "__rsa_d", &D, NULL);
+    int k = (int)value_to_number(obj_get(key, "__rsa_bytes")); if (k <= 0) k = rb_bitlen(&N) / 8;
+    unsigned char *label = NULL; size_t llen = 0;
+    if (argv[0].t == V_OBJ) {
+        Value lv = get_property(vm, argv[0], "label");
+        if (lv.t != V_UNDEF && lv.t != V_NULL) { label = crypto_bs_copy(lv, &llen); if (!label) return crypto_reject(vm, p, "TypeError", "RSA-OAEP label is not a BufferSource"), 1; }
+    }
+    size_t inlen = 0; unsigned char *in = crypto_bs_copy(argv[2], &inlen);
+    if (!in) { free(label); return crypto_reject(vm, p, "TypeError", "The provided value is not of type 'BufferSource'"), 1; }
+    unsigned char lhash[64]; size_t lhl = 0; crypto_hash_bytes(hw, label ? label : (const unsigned char *)"", llen, lhash, &lhl); free(label);
+    if (!isdec) {
+        if (inlen > (size_t)(k - 2 * hlen - 2)) { free(in); return crypto_reject(vm, p, "OperationError", "RSA-OAEP message too long"), 1; }
+        unsigned char *EM = (unsigned char *)malloc((size_t)k); memset(EM, 0, (size_t)k);
+        int dbLen = k - hlen - 1; unsigned char *DB = EM + 1 + hlen; memcpy(DB, lhash, (size_t)hlen);
+        size_t ps = (size_t)dbLen - (size_t)hlen - 1 - inlen; memset(DB + hlen, 0, ps); DB[hlen + ps] = 0x01; memcpy(DB + hlen + ps + 1, in, inlen);
+        unsigned char *seed = EM + 1; crypto_random_bytes(seed, (size_t)hlen);
+        unsigned char *dbMask = (unsigned char *)malloc((size_t)dbLen); rsa_mgf1(hw, seed, (size_t)hlen, dbMask, (size_t)dbLen);
+        for (int i = 0; i < dbLen; i++) DB[i] ^= dbMask[i];
+        unsigned char *seedMask = (unsigned char *)malloc((size_t)hlen); rsa_mgf1(hw, DB, (size_t)dbLen, seedMask, (size_t)hlen);
+        for (int i = 0; i < hlen; i++) seed[i] ^= seedMask[i];
+        free(dbMask); free(seedMask);
+        RBig m; rb_from_bytes(&m, EM, (size_t)k); RBig c; rb_modpow(&m, &E, &N, &c);
+        unsigned char *out = (unsigned char *)malloc((size_t)k); rb_to_bytes(&c, out, (size_t)k); free(EM); free(in);
+        Value res = ab_from_bytes(vm, (const char *)out, k); free(out); promise_settle(vm, p, 1, res); return 1;
+    }
+    if (inlen != (size_t)k) { free(in); return crypto_reject(vm, p, "OperationError", "RSA-OAEP ciphertext length mismatch"), 1; }
+    RBig c; rb_from_bytes(&c, in, inlen); free(in); if (rb_cmp(&c, &N) >= 0) return crypto_reject(vm, p, "OperationError", "RSA-OAEP decryption failed"), 1;
+    RBig m; rb_modpow(&c, &D, &N, &m); unsigned char *EM = (unsigned char *)malloc((size_t)k); rb_to_bytes(&m, EM, (size_t)k);
+    int ok = (EM[0] == 0); int dbLen = k - hlen - 1;
+    unsigned char *seed = (unsigned char *)malloc((size_t)hlen); memcpy(seed, EM + 1, (size_t)hlen);
+    unsigned char *DB = (unsigned char *)malloc((size_t)dbLen); memcpy(DB, EM + 1 + hlen, (size_t)dbLen);
+    unsigned char *sm = (unsigned char *)malloc((size_t)hlen); rsa_mgf1(hw, DB, (size_t)dbLen, sm, (size_t)hlen);
+    for (int i = 0; i < hlen; i++) seed[i] ^= sm[i];
+    unsigned char *dm = (unsigned char *)malloc((size_t)dbLen); rsa_mgf1(hw, seed, (size_t)hlen, dm, (size_t)dbLen);
+    for (int i = 0; i < dbLen; i++) DB[i] ^= dm[i];
+    unsigned char diff = 0; for (int i = 0; i < hlen; i++) diff |= (unsigned char)(DB[i] ^ lhash[i]); if (diff) ok = 0;
+    int idx = -1; for (int i = hlen; i < dbLen; i++) { if (DB[i] == 0) continue; if (DB[i] == 1) { idx = i; } else ok = 0; break; }
+    if (idx < 0) ok = 0;
+    int outn = idx >= 0 ? dbLen - idx - 1 : 0;
+    unsigned char *msg = NULL; if (ok && outn > 0) { msg = (unsigned char *)malloc((size_t)outn); memcpy(msg, DB + idx + 1, (size_t)outn); }
+    free(EM); free(seed); free(DB); free(sm); free(dm);
+    if (!ok) { free(msg); return crypto_reject(vm, p, "OperationError", "RSA-OAEP decryption failed"), 1; }
+    Value res = ab_from_bytes(vm, (const char *)(msg ? msg : (unsigned char *)""), outn); free(msg); promise_settle(vm, p, 1, res); return 1;
+}
+
 static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
     Obj *p = promise_new(vm);
     if (!(thisv.t == V_OBJ && thisv.u.o && thisv.u.o->is_subtle)) return crypto_reject(vm, p, "TypeError", "Illegal invocation");
@@ -1646,6 +2360,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
             promise_settle(vm, p, 1, v_obj(k));
             return v_obj(p);
         }
+        if (rsa_alg_kind_upper(alg) >= 0) { if (rsa_generate_key(vm, p, argc, argv, alg)) return v_obj(p); }
         free(alg);
         return crypto_reject(vm, p, "NotSupportedError", "Unsupported key generation algorithm");
     }
@@ -1656,6 +2371,8 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         int extractable = value_to_bool(argv[3]);
         int fk = crypto_format_kind(fmt);
         if (fk == 0) { free(fmt); free(alg); return crypto_reject(vm, p, "TypeError", "Invalid KeyFormat enum value"); }
+        if (!strcmp(fmt, "jwk")) { if (rsa_import_jwk(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
+        if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8")) { if (rsa_import_der(vm, p, argc, argv, fmt, alg)) return v_obj(p); }
         if (fk != 1) { free(fmt); free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported key import format"); }
         const char *ename = NULL, *emsg = NULL;
         size_t n = 0; unsigned char *raw = crypto_bs_copy(argv[1], &n);
@@ -1697,6 +2414,8 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         char *fmt = value_to_cstring(vm, argv[0]);
         int fk = crypto_format_kind(fmt);
         if (fk == 0) { free(fmt); return crypto_reject(vm, p, "TypeError", "Invalid KeyFormat enum value"); }
+        if (!strcmp(fmt, "jwk")) { if (rsa_export_jwk(vm, p, argv[1], fmt)) return v_obj(p); }
+        if (!strcmp(fmt, "spki") || !strcmp(fmt, "pkcs8")) { if (rsa_export_der(vm, p, argv[1], fmt)) return v_obj(p); }
         if (fk != 1) { free(fmt); return crypto_reject(vm, p, "NotSupportedError", "Unsupported key export format"); }
         free(fmt);
         if (!crypto_key_valid(argv[1])) return crypto_reject(vm, p, "InvalidAccessError", "key is not a CryptoKey");
@@ -1711,6 +2430,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         int isverify = id == B_SUBTLE_VERIFY;
         if (argc < (isverify ? 4 : 3)) return crypto_reject(vm, p, "TypeError", isverify ? "Failed to execute 'verify' on 'SubtleCrypto': 4 arguments required" : "Failed to execute 'sign' on 'SubtleCrypto': 3 arguments required");
         char *alg = crypto_alg_upper(vm, argv[0]);
+        if (rsa_alg_kind_upper(alg) >= 0) { if (rsa_sign_verify_op(vm, p, isverify, argc, argv, alg)) return v_obj(p); }
         if (strcmp(alg, "HMAC")) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported signing algorithm"); }
         free(alg);
         if (!crypto_key_alg(vm, argv[1], "HMAC")) return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch");
@@ -1740,6 +2460,7 @@ static Value crypto_subtle(VM *vm, Value thisv, int argc, Value *argv, int id) {
         int isdec = id == B_SUBTLE_DEC;
         if (argc < 3) return crypto_reject(vm, p, "TypeError", isdec ? "Failed to execute 'decrypt' on 'SubtleCrypto': 3 arguments required" : "Failed to execute 'encrypt' on 'SubtleCrypto': 3 arguments required");
         char *alg = crypto_alg_upper(vm, argv[0]);
+        if (!strcmp(alg, "RSA-OAEP")) { if (rsa_oaep_op(vm, p, isdec, argc, argv, alg)) return v_obj(p); }
         int algkind = !strcmp(alg, "AES-GCM") ? 0 : !strcmp(alg, "AES-CBC") ? 1 : !strcmp(alg, "AES-CTR") ? 2 : -1;
         if (algkind < 0) { free(alg); return crypto_reject(vm, p, "NotSupportedError", "Unsupported encryption algorithm"); }
         if (!crypto_key_alg(vm, argv[1], alg)) { free(alg); return crypto_reject(vm, p, "InvalidAccessError", "Key algorithm mismatch"); }
