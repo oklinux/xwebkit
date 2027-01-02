@@ -5714,3 +5714,14 @@
   - `PRAGMA index_list(table)`：按本地表名匹配显式索引并核对所属 schema，修复附加库表与同名主库表/限定索引名匹配失败导致返回空列表；兼容显式 schema 与 temp 表。
 - 验证：最终 O2 构建 `/tmp/w354_b5.log` RC=0、`error:` 0。新探针 `/tmp/w354_b.cjs`（舍入、NULL、复合索引）、`w354_c.cjs`（partial 索引与空表）、`w354_d.cjs`（NOCASE/表达式/partial/复合/WITHOUT ROWID、定向与回滚、temp/aux 统计）、`w354_f.cjs`（附加库索引列表与 ANALYZE）、`w354_g.cjs`（WITHOUT ROWID 自动索引命名）、`w354_i.cjs`/`w354_j.cjs`（PRAGMA optimize mask/陈旧统计/无索引表）与 Node v22.24 零 diff；`w354_a.cjs` 仅表级输出顺序与 SQLite 内部哈希顺序不同，数值与单表顺序一致。回归 w353_a..i、w352_l/j、w351_c/d、w350_chk/kw/n2、w349_b、w348_t2 零 diff。
 - 遗留（事实）：`PRAGMA analysis_limit=N` 赋值在 Node 返回一行而引擎返回空（读取值一致），且统计生成未按 analysis_limit 采样、查询规划器尚未消费 sqlite_stat1；发现既有引擎亲和性差异：`TEXT` 列存 `'10'` 时 `UPDATE ... WHERE a=10` 在 Node 命中、引擎未命中（本轮 `w354_d` 改用 rowid 更新以隔离 ANALYZE 验证）；此前的 FTS5、表达式索引 B-tree、视图/触发器阴影、console.log 非 inspect 等遗留不变。
+
+## w355: SQLite 存储/比较亲和性、布尔真值转换、REAL 文本格式与结果列标签
+
+- `src/node_sqlite.inc.c` 16503→16749（+246）：
+  - 存储亲和性重写：新增 `sq_type_affinity`、`sqval_numeric_aff`、`sqval_text_aff`、`sq_num_text_parse`。INTEGER/NUMERIC 列把合法数值文本（允许首尾空白、指数、`.0`，不接受 `0x` 十六进制）规范化为整数或实数，并把可无损转整数的 REAL 转成 INTEGER；REAL 列把 INT 与数值文本统一存为 REAL；TEXT 列把数值转为最短可逆十进制文本（如 `10.0`、`1.0e+20`、`1.0e-05`）；BLOB/无类型列保持原存储类。
+  - 新增 SQLite-like REAL→TEXT 格式化 `sq_real_fmt`：1~17 位有效数字最短可逆表示，整数补 `.0`，小数指数 < -4 或 > 16 用带一位小数的指数形式，负零输出 `0.0`；接入 TEXT 亲和性与 `sqval_text_dup`（CAST/拼接/类型转换）。
+  - 比较亲和性：新增 `sq_expr_aff`（列声明类型、CAST 类型、触发器 NEW/OLD、excluded、标量子查询/派生列）与 `sq_cmp_aff_values`（NUMERIC 优先作用于 TEXT/无亲和性操作数；TEXT 亲和性作用于无亲和性操作数）。接入二元比较、IS/IS NOT、BETWEEN、CASE WHEN 简单比较、IN 列表与 IN 子查询；对 IN/标量子查询按 FROM/JOIN 表解析子查询输出列亲和性（`sq_subquery_col_aff`）。修复 `TEXT` 列 `a=10`、`INTEGER` 列 `b='10'`、CHECK/视图/JOIN/子查询/UPDATE WHERE 等比较；含 `'010'` 与整数 10 的数字亲和性比较与 Node 一致。
+  - TEXT 真值转换改为按 SQLite 语法解析十进制数值前缀（拒绝十六进制/NaN/Inf 前缀），修复 `NOT 'x'`、`WHERE 'abc'`、`CASE WHEN`、AND/OR、CHECK 布尔转换。
+  - 表达式源文本捕获：`SqExpr` 新增 `src_text`，`sq_parse_expr` 记录原始 SQL 片段，`sq_expr_label` 优先用于非裸列表达式；结果列名/`StatementSync.columns()` 的 CASE、LIKE、ISNULL、EXISTS、标量子查询、带限定列二元表达式、NOT 等名称与 Node 一致。
+- 验证：最终 O2 构建 `/tmp/w355_b4.log` RC=0、`error:` 0。新探针 `/tmp/w355_a.cjs`（比较亲和性全矩阵）、`w355_s.cjs`（各类型存储亲和性/CAST）、`w355_b.cjs`（子查询、视图、CHECK、UPDATE/DELETE、GENERATED、CTE、派生表、UPDATE 存储转换）、`w355_t.cjs`（TEXT 真值/布尔）、`w355_lbl.cjs`（结果列名）、`w355_fmt.cjs`/`w355_f2.cjs`（实数文本格式阈值）与 Node v22.24 零 diff（w355_a 仅剩 UNION 行序差异：Node 输出排序序 `10,"10","2","abc"`，引擎保持插入序 `"10","abc","2",10`）。回归 w354_b/c/d/f/g/i/j、w353_a..i、w352_l/j/m、w351_c/d、w350_chk/kw、w349_b、w348_t2 零 diff。三份基线 sha256 未变。
+- 遗留（事实）：行值比较 `(a,b)=(10,10)` 当前未应用逐元素亲和性（与 Node 的混合存储测试结果一致，但未专门对齐新 SQLite 行值亲和性文档）；UNION/复合查询结果行序不同；此前 `PRAGMA analysis_limit` 赋值行数/采样、查询规划器未消费 sqlite_stat1、`console.log` 非 inspect、FTS5、表达式索引等遗留不变。

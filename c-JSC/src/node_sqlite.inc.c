@@ -77,8 +77,152 @@ static int sqval_truth(const SqVal *v) {
     if (v->t == SQ_NULL) return 0;
     if (v->t == SQ_INT) return v->i != 0;
     if (v->t == SQ_REAL) return v->r != 0 && !isnan(v->r);
-    if (v->t == SQ_TEXT) return v->s && v->s[0] && strcmp(v->s, "0") != 0;
+    if (v->t == SQ_TEXT) {
+        if (!v->s || !v->s[0]) return 0;
+        const char *q = v->s;
+        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r' || *q == '\f' || *q == '\v') q++;
+        const char *st = q;
+        if (*q == '+' || *q == '-') q++;
+        int dig = 0;
+        while (*q >= '0' && *q <= '9') { q++; dig++; }
+        if (*q == '.') { q++; while (*q >= '0' && *q <= '9') { q++; dig++; } }
+        if (!dig) return 0;
+        if (*q == 'e' || *q == 'E') {
+            const char *save = q; q++;
+            if (*q == '+' || *q == '-') q++;
+            int ed = 0; while (*q >= '0' && *q <= '9') { q++; ed++; }
+            if (!ed) q = save;
+        }
+        int n = (int)(q - st);
+        char tmp[128];
+        if (n >= (int)sizeof(tmp)) n = (int)sizeof(tmp) - 1;
+        memcpy(tmp, st, (size_t)n); tmp[n] = 0;
+        double d = strtod(tmp, NULL);
+        return d != 0 && !isnan(d);
+    }
     return 1;
+}
+/* SQLite-like shortest round-trip REAL to TEXT formatting (with .0 / e notation rules) */
+static void sq_real_fmt(double x, char *out, size_t cap) {
+    if (isnan(x)) { snprintf(out, cap, "NaN"); return; }
+    if (isinf(x)) { snprintf(out, cap, x < 0 ? "-Inf" : "Inf"); return; }
+    if (x == 0) { snprintf(out, cap, "0.0"); return; }
+    char neg[2]; neg[0] = 0;
+    if (x < 0) { neg[0] = '-'; neg[1] = 0; x = -x; }
+    char sci[64]; int sig;
+    for (sig = 1; sig <= 17; sig++) {
+        snprintf(sci, sizeof(sci), "%.*e", sig - 1, x);
+        char *ep = NULL; double y = strtod(sci, &ep);
+        if (ep && *ep == 0 && y == x) break;
+    }
+    if (sig > 17) snprintf(sci, sizeof(sci), "%.17e", x);
+    char *ep = strchr(sci, 'e');
+    if (!ep) ep = strchr(sci, 'E');
+    int e10 = ep ? atoi(ep + 1) : 0;
+    char digits[32]; int nd = 0;
+    for (char *q = sci; *q && *q != 'e' && *q != 'E'; q++) if (*q >= '0' && *q <= '9') digits[nd++] = *q;
+    while (nd > 1 && digits[nd - 1] == '0') nd--;
+    digits[nd] = 0;
+    char *o = out; size_t left = cap;
+    if (neg[0] && left > 1) { *o++ = '-'; left--; }
+    if (e10 < -4 || e10 > 16) {
+        if (left > 1) { *o++ = digits[0]; left--; }
+        if (left > 1) { *o++ = '.'; left--; }
+        for (int i = 1; i < nd && left > 1; i++) { *o++ = digits[i]; left--; }
+        if (nd == 1 && left > 1) { *o++ = '0'; left--; }
+        int ae = e10 < 0 ? -e10 : e10;
+        snprintf(o, left, "e%c%02d", e10 < 0 ? '-' : '+', ae);
+        return;
+    }
+    if (e10 >= 0) {
+        int intlen = e10 + 1;
+        if (intlen >= nd) {
+            for (int i = 0; i < nd && left > 1; i++) { *o++ = digits[i]; left--; }
+            for (int i = nd; i < intlen && left > 1; i++) { *o++ = '0'; left--; }
+            if (left > 2) { *o++ = '.'; *o++ = '0'; left -= 2; }
+        } else {
+            for (int i = 0; i < intlen && left > 1; i++) { *o++ = digits[i]; left--; }
+            if (left > 1) { *o++ = '.'; left--; }
+            for (int i = intlen; i < nd && left > 1; i++) { *o++ = digits[i]; left--; }
+        }
+    } else {
+        if (left > 2) { *o++ = '0'; *o++ = '.'; left -= 2; }
+        for (int i = 0; i < -e10 - 1 && left > 1; i++) { *o++ = '0'; left--; }
+        for (int i = 0; i < nd && left > 1; i++) { *o++ = digits[i]; left--; }
+    }
+    if (left > 0) *o = 0;
+}
+static int sq_num_text_parse(const char *s, int len, long long *iv, double *dv, int *isint) {
+    *iv = 0; *dv = 0; *isint = 0;
+    if (!s || len <= 0) return 0;
+    int a = 0, b = len;
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r' || s[a] == '\f' || s[a] == '\v')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r' || s[b - 1] == '\f' || s[b - 1] == '\v')) b--;
+    if (a >= b) return 0;
+    int n = b - a;
+    char *tmp = (char *)xmalloc((size_t)n + 1);
+    memcpy(tmp, s + a, (size_t)n); tmp[n] = 0;
+    int ok = 1, has_digit = 0, has_dot = 0, has_exp = 0, q = 0;
+    if (tmp[q] == '+' || tmp[q] == '-') q++;
+    while (tmp[q] >= '0' && tmp[q] <= '9') { q++; has_digit = 1; }
+    if (tmp[q] == '.') { has_dot = 1; q++; while (tmp[q] >= '0' && tmp[q] <= '9') { q++; has_digit = 1; } }
+    if (!has_digit) ok = 0;
+    if (ok && (tmp[q] == 'e' || tmp[q] == 'E')) {
+        has_exp = 1; q++;
+        if (tmp[q] == '+' || tmp[q] == '-') q++;
+        int ed = 0; while (tmp[q] >= '0' && tmp[q] <= '9') { q++; ed = 1; }
+        if (!ed) ok = 0;
+    }
+    if (ok && tmp[q] != 0) ok = 0;
+    if (ok) {
+        if (!has_dot && !has_exp) {
+            errno = 0; char *ep = NULL; long long x = strtoll(tmp, &ep, 10);
+            if (ep && *ep == 0 && errno != ERANGE) { *iv = x; *dv = (double)x; *isint = 1; ok = 1; }
+            else { *dv = strtod(tmp, NULL); *iv = (long long)*dv; }
+        } else {
+            char *ep = NULL; double d = strtod(tmp, &ep);
+            if (!ep || *ep != 0) ok = 0;
+            else { *dv = d; *iv = (long long)d; }
+        }
+    }
+    free(tmp);
+    return ok;
+}
+enum { SQ_AFF_NONE = 0, SQ_AFF_BLOB = 1, SQ_AFF_TEXT = 2, SQ_AFF_NUMERIC = 3, SQ_AFF_INTEGER = 4, SQ_AFF_REAL = 5 };
+static int sq_type_affinity(const char *ty) {
+    if (!ty || !ty[0]) return SQ_AFF_BLOB;
+    if (strcasestr(ty, "INT")) return SQ_AFF_INTEGER;
+    if (strcasestr(ty, "CHAR") || strcasestr(ty, "CLOB") || strcasestr(ty, "TEXT")) return SQ_AFF_TEXT;
+    if (strcasestr(ty, "BLOB")) return SQ_AFF_BLOB;
+    if (strcasestr(ty, "REAL") || strcasestr(ty, "FLOA") || strcasestr(ty, "DOUB")) return SQ_AFF_REAL;
+    return SQ_AFF_NUMERIC;
+}
+static void sqval_numeric_aff(SqVal *v, int real_only) {
+    if (!v) return;
+    if (v->t == SQ_INT) {
+        if (real_only) { double d = (double)v->i; sqval_free(v); sqval_real(v, d); }
+        return;
+    }
+    if (v->t == SQ_REAL) {
+        if (real_only) return;
+        if (isfinite(v->r) && v->r >= -9223372036854775808.0 && v->r < 9223372036854775808.0 && floor(v->r) == v->r) {
+            long long x = (long long)v->r; sqval_free(v); sqval_int(v, x);
+        }
+        return;
+    }
+    if (v->t == SQ_TEXT && v->s) {
+        long long iv; double dv; int isint;
+        if (!sq_num_text_parse(v->s, v->len, &iv, &dv, &isint)) return;
+        if (real_only) { sqval_free(v); sqval_real(v, dv); return; }
+        if (isint) { sqval_free(v); sqval_int(v, iv); return; }
+        if (isfinite(dv) && dv >= -9223372036854775808.0 && dv < 9223372036854775808.0 && floor(dv) == dv) { sqval_free(v); sqval_int(v, (long long)dv); }
+        else { sqval_free(v); sqval_real(v, dv); }
+    }
+}
+static void sqval_text_aff(SqVal *v) {
+    if (!v) return;
+    if (v->t == SQ_INT) { char b[64]; snprintf(b, sizeof(b), "%lld", v->i); sqval_free(v); sqval_text(v, b, -1); }
+    else if (v->t == SQ_REAL) { char b[64]; sq_real_fmt(v->r, b, sizeof(b)); sqval_free(v); sqval_text(v, b, -1); }
 }
 static char *sqval_text_dup(const SqVal *v) {
     if (v->t == SQ_TEXT && v->s) {
@@ -86,7 +230,7 @@ static char *sqval_text_dup(const SqVal *v) {
         memcpy(r, v->s, (size_t)v->len); r[v->len] = 0; return r;
     }
     if (v->t == SQ_INT) { char b[64]; snprintf(b, sizeof(b), "%lld", v->i); return xstrdup(b); }
-    if (v->t == SQ_REAL) { char b[64]; snprintf(b, sizeof(b), "%.17g", v->r); return xstrdup(b); }
+    if (v->t == SQ_REAL) { char b[64]; sq_real_fmt(v->r, b, sizeof(b)); return xstrdup(b); }
     if (v->t == SQ_BLOB) return xstrdup("");
     return xstrdup("");
 }
@@ -2140,6 +2284,7 @@ struct SqExpr {
     int frame_unit; /* 0 default, 1 ROWS, 2 RANGE, 3 GROUPS */
     int fstart_type, fend_type; /* 0 UNBOUNDED PRECEDING, 1 N PRECEDING, 2 CURRENT ROW, 3 N FOLLOWING, 4 UNBOUNDED FOLLOWING */
     SqExpr *fstart_expr, *fend_expr;
+    char *src_text;
     int frame_exclude; /* 0 NO OTHERS/default, 1 CURRENT ROW, 2 GROUP, 3 TIES */
     /* named window reference (resolved after WINDOW clause parsing) */
     char *wname;
@@ -2181,6 +2326,7 @@ static void sq_expr_free(SqExpr *e) {
     free(e->aorder);
     sq_expr_free(e->fstart_expr); sq_expr_free(e->fend_expr);
     sq_expr_free(e->filter);
+    free(e->src_text);
     free(e);
 }
 enum {
@@ -3082,8 +3228,20 @@ static SqExpr *sq_parse_and(SqParser *p) {
     return a;
 }
 static SqExpr *sq_parse_expr(SqParser *p) {
+    int sp = p->pos;
     SqExpr *a = sq_parse_and(p);
     while (sq_accept_kw(p, "OR")) { SqExpr *b = sq_parse_and(p); a = sq_make_bin(SQ_OP_OR, a, b); }
+    if (a && p->src && p->tl.t && !p->err && sp < p->pos && sp < p->tl.n) {
+        int st = p->tl.t[sp].pos;
+        int en = p->pos < p->tl.n ? p->tl.t[p->pos].pos : (int)strlen(p->src);
+        while (en > st && (p->src[en-1] == ' ' || p->src[en-1] == '\t' || p->src[en-1] == '\r' || p->src[en-1] == '\n')) en--;
+        if (en > st) {
+            free(a->src_text);
+            a->src_text = (char *)xmalloc((size_t)(en - st) + 1);
+            memcpy(a->src_text, p->src + st, (size_t)(en - st));
+            a->src_text[en - st] = 0;
+        }
+    }
     return a;
 }
 static int sq_is_clause_kw(SqTok *t) {
@@ -4812,10 +4970,78 @@ static const char *sq_pair_coll(SqEval *ctx, SqExpr *a, SqExpr *b) {
     return sq_expr_coll_ctx(ctx, b);
 }
 
+static int sq_expr_aff(SqEval *ctx, SqExpr *e);
+static int sq_subquery_col_aff(SqDb *db, struct SqStmt *sub, int idx) {
+    if (!sub || !sub->items || idx < 0 || idx >= sub->nitems) return SQ_AFF_BLOB;
+    SqEval tmp; memset(&tmp, 0, sizeof(tmp)); tmp.db = db;
+    if (sub->table && !sub->derived) {
+        SqTable *t = sq_find_table(db, sub->table);
+        if (t && tmp.nsources < 16) {
+            tmp.tables[tmp.nsources] = t;
+            tmp.aliases[tmp.nsources] = sub->alias ? sub->alias : t->name;
+            tmp.nsources++;
+        }
+    } else if (sub->derived && sub->nitems > idx) {
+        return sq_subquery_col_aff(db, sub->derived, idx);
+    }
+    for (int j = 0; j < sub->njoins && tmp.nsources < 16; j++) {
+        SqJoin *jn = &sub->joins[j];
+        if (jn->derived) continue;
+        if (!jn->table) continue;
+        SqTable *t = sq_find_table(db, jn->table);
+        if (!t) continue;
+        tmp.tables[tmp.nsources] = t;
+        tmp.aliases[tmp.nsources] = jn->alias ? jn->alias : t->name;
+        tmp.nsources++;
+    }
+    return sq_expr_aff(&tmp, sub->items[idx].e);
+}
+static int sq_expr_aff(SqEval *ctx, SqExpr *e) {
+    if (!e || !ctx) return SQ_AFF_BLOB;
+    if (e->kind == EX_CAST) return sq_type_affinity(e->name);
+    if (e->kind == EX_SUBQUERY) return sq_subquery_col_aff(ctx->db, e->subquery, 0);
+    if (e->kind == EX_COL && e->name) {
+        if (e->table && ctx->db && ctx->db->trig_table && (!strcasecmp(e->table, "new") || !strcasecmp(e->table, "old"))) {
+            int ci = sq_table_col(ctx->db->trig_table, e->name);
+            if (ci >= 0) return sq_type_affinity(ctx->db->trig_table->cols[ci].type);
+        }
+        if (e->table && ctx->excl_vals && ctx->table && !strcasecmp(e->table, "excluded")) {
+            int ci = sq_table_col(ctx->table, e->name);
+            if (ci >= 0) return sq_type_affinity(ctx->table->cols[ci].type);
+        }
+        if (ctx->nsources > 0) {
+            for (int si = 0; si < ctx->nsources; si++) {
+                SqTable *st = ctx->tables[si];
+                if (!st) continue;
+                if (e->table && strcasecmp(e->table, ctx->aliases[si])) continue;
+                int ci = sq_table_col(st, e->name);
+                if (ci >= 0) return sq_type_affinity(st->cols[ci].type);
+            }
+        } else if (ctx->table) {
+            if (!e->table || !strcasecmp(e->table, ctx->alias ? ctx->alias : ctx->table->name)) {
+                int ci = sq_table_col(ctx->table, e->name);
+                if (ci >= 0) return sq_type_affinity(ctx->table->cols[ci].type);
+            }
+        }
+        if (ctx->outer) return sq_expr_aff(ctx->outer, e);
+    }
+    return SQ_AFF_BLOB;
+}
+static int sq_aff_is_num(int a) { return a == SQ_AFF_NUMERIC || a == SQ_AFF_INTEGER || a == SQ_AFF_REAL; }
+static void sq_cmp_aff_values(int a1, int a2, SqVal *a, SqVal *b) {
+    if (!a || !b || a->t == SQ_NULL || b->t == SQ_NULL) return;
+    if (a1 == SQ_AFF_NONE) a1 = SQ_AFF_BLOB;
+    if (a2 == SQ_AFF_NONE) a2 = SQ_AFF_BLOB;
+    if (sq_aff_is_num(a1) && (a2 == SQ_AFF_TEXT || a2 == SQ_AFF_BLOB)) { if (b->t == SQ_TEXT) sqval_numeric_aff(b, 0); }
+    else if (sq_aff_is_num(a2) && (a1 == SQ_AFF_TEXT || a1 == SQ_AFF_BLOB)) { if (a->t == SQ_TEXT) sqval_numeric_aff(a, 0); }
+    else if (a1 == SQ_AFF_TEXT && a2 == SQ_AFF_BLOB) sqval_text_aff(b);
+    else if (a2 == SQ_AFF_TEXT && a1 == SQ_AFF_BLOB) sqval_text_aff(a);
+}
+
 static int sq_eval(SqEval *ctx, SqExpr *e, SqVal *out);
 static int sq_eval_subquery_scalar(SqEval *ctx, struct SqStmt *sub, SqVal *out);
 static int sq_eval_subquery_exists(SqEval *ctx, struct SqStmt *sub, SqVal *out);
-static int sq_eval_subquery_in(SqEval *ctx, SqVal a, struct SqStmt *sub, int neg, SqVal *out, const char *coll);
+static int sq_eval_subquery_in(SqEval *ctx, SqVal a, struct SqStmt *sub, int neg, SqVal *out, const char *coll, int aff_a, int aff_b);
 static int sq_eval_row(SqEval *ctx, SqRow *row, SqExpr *e, SqVal *out) {
     SqRow **saved_g = ctx->grows; int saved_n = ctx->ngrows; SqRow *saved_r = ctx->row;
     ctx->grows = NULL; ctx->ngrows = 0; ctx->row = row;
@@ -9360,6 +9586,7 @@ static int sq_eval_binary(SqEval *ctx, SqExpr *e, SqVal *out) {
     }
     if (op >= SQ_OP_EQ && op <= SQ_OP_GE) {
         if (a.t == SQ_NULL || b.t == SQ_NULL) { sqval_free(&a); sqval_free(&b); sqval_null(out); return 1; }
+        sq_cmp_aff_values(sq_expr_aff(ctx, e->a), sq_expr_aff(ctx, e->b), &a, &b);
         int isn = 0; int c = sqval_cmp_coll(&a, &b, &isn, sq_pair_coll(ctx, e->a, e->b));
         int r = 0;
         if (isn) { sqval_free(&a); sqval_free(&b); sqval_null(out); return 1; }
@@ -9526,7 +9753,10 @@ static int sq_eval(SqEval *ctx, SqExpr *e, SqVal *out) {
             for (int i = 0; i < e->ncase && !matched; i++) {
                 SqVal w; if (!sq_eval(ctx, e->when_e[i], &w)) { if (have_base) sqval_free(&base); return 0; }
                 if (have_base) {
-                    int isn = 0; int c = sqval_cmp_coll(&base, &w, &isn, sq_pair_coll(ctx, e->a, e->when_e[i]));
+                    SqVal bv, wv; sqval_copy(&bv, &base); sqval_copy(&wv, &w);
+                    sq_cmp_aff_values(sq_expr_aff(ctx, e->a), sq_expr_aff(ctx, e->when_e[i]), &bv, &wv);
+                    int isn = 0; int c = sqval_cmp_coll(&bv, &wv, &isn, sq_pair_coll(ctx, e->a, e->when_e[i]));
+                    sqval_free(&bv); sqval_free(&wv);
                     if (!isn && c == 0) matched = 1;
                 } else matched = sqval_truth(&w);
                 sqval_free(&w);
@@ -9577,12 +9807,19 @@ static int sq_eval(SqEval *ctx, SqExpr *e, SqVal *out) {
                 if (found) { sqval_int(out, 1); return 1; } if (has_null) { sqval_null(out); return 1; } sqval_int(out, 0); return 1;
             }
             SqVal a; if (!sq_eval(ctx, e->a, &a)) return 0;
-            if (e->subquery) return sq_eval_subquery_in(ctx, a, e->subquery, e->neg, out, sq_expr_coll_ctx(ctx, e->a));
+            int aff_a = sq_expr_aff(ctx, e->a);
+            if (e->subquery) return sq_eval_subquery_in(ctx, a, e->subquery, e->neg, out, sq_expr_coll_ctx(ctx, e->a), aff_a, sq_subquery_col_aff(ctx->db, e->subquery, 0));
             int found = 0, has_null = a.t == SQ_NULL;
             for (int i = 0; i < e->nargs; i++) {
                 SqVal v; if (!sq_eval(ctx, e->args[i], &v)) { sqval_free(&a); return 0; }
                 if (v.t == SQ_NULL) has_null = 1;
-                else if (a.t != SQ_NULL) { int isn = 0; int c = sqval_cmp_coll(&a, &v, &isn, sq_pair_coll(ctx, e->a, e->args[i])); if (!isn && c == 0) found = 1; }
+                else if (a.t != SQ_NULL) {
+                    SqVal av, vv; sqval_copy(&av, &a); sqval_copy(&vv, &v);
+                    sq_cmp_aff_values(aff_a, sq_expr_aff(ctx, e->args[i]), &av, &vv);
+                    int isn = 0; int c = sqval_cmp_coll(&av, &vv, &isn, sq_pair_coll(ctx, e->a, e->args[i]));
+                    sqval_free(&av); sqval_free(&vv);
+                    if (!isn && c == 0) found = 1;
+                }
                 sqval_free(&v);
             }
             sqval_free(&a);
@@ -9610,8 +9847,15 @@ static int sq_eval(SqEval *ctx, SqExpr *e, SqVal *out) {
             if (!sq_eval(ctx, e->b, &b)) { sqval_free(&a); return 0; }
             if (!sq_eval(ctx, e->c, &c)) { sqval_free(&a); sqval_free(&b); return 0; }
             if (a.t == SQ_NULL || b.t == SQ_NULL || c.t == SQ_NULL) { sqval_free(&a); sqval_free(&b); sqval_free(&c); sqval_null(out); return 1; }
-            int isn = 0; int c1 = sqval_cmp_coll(&a, &b, &isn, sq_pair_coll(ctx, e->a, e->b));
-            int c2 = sqval_cmp_coll(&a, &c, &isn, sq_pair_coll(ctx, e->a, e->c));
+            int aff_a = sq_expr_aff(ctx, e->a);
+            SqVal a1, b1; sqval_copy(&a1, &a); sqval_copy(&b1, &b);
+            sq_cmp_aff_values(aff_a, sq_expr_aff(ctx, e->b), &a1, &b1);
+            int isn = 0; int c1 = sqval_cmp_coll(&a1, &b1, &isn, sq_pair_coll(ctx, e->a, e->b));
+            sqval_free(&a1); sqval_free(&b1);
+            SqVal a2, c2v; sqval_copy(&a2, &a); sqval_copy(&c2v, &c);
+            sq_cmp_aff_values(aff_a, sq_expr_aff(ctx, e->c), &a2, &c2v);
+            int c2 = sqval_cmp_coll(&a2, &c2v, &isn, sq_pair_coll(ctx, e->a, e->c));
+            sqval_free(&a2); sqval_free(&c2v);
             int r = c1 >= 0 && c2 <= 0; if (e->neg) r = !r;
             sqval_free(&a); sqval_free(&b); sqval_free(&c); sqval_int(out, r); return 1;
         }
@@ -9679,6 +9923,7 @@ static int sq_eval(SqEval *ctx, SqExpr *e, SqVal *out) {
             }
             SqVal a, b; if (!sq_eval(ctx, e->a, &a)) return 0;
             if (!sq_eval(ctx, e->b, &b)) { sqval_free(&a); return 0; }
+            sq_cmp_aff_values(sq_expr_aff(ctx, e->a), sq_expr_aff(ctx, e->b), &a, &b);
             int isn = 0; int c = sqval_cmp_coll(&a, &b, &isn, sq_pair_coll(ctx, e->a, e->b)); int r = c == 0; if (e->neg) r = !r;
             sqval_free(&a); sqval_free(&b); sqval_int(out, r); return 1;
         }
@@ -9739,14 +9984,20 @@ static int sq_eval_subquery_exists(SqEval *ctx, struct SqStmt *sub, SqVal *out) 
     sqval_int(out, r.nrow > 0 ? 1 : 0);
     sq_result_free(&r); return 1;
 }
-static int sq_eval_subquery_in(SqEval *ctx, SqVal a, struct SqStmt *sub, int neg, SqVal *out, const char *coll) {
+static int sq_eval_subquery_in(SqEval *ctx, SqVal a, struct SqStmt *sub, int neg, SqVal *out, const char *coll, int aff_a, int aff_b) {
     SqResult r; if (!sq_subquery_exec(ctx, sub, &r)) { sqval_free(&a); return 0; }
     int found = 0, has_null = a.t == SQ_NULL;
     for (int i = 0; i < r.nrow; i++) {
         if (r.ncol < 1) continue;
         SqVal *v = &r.rows[i][0];
         if (v->t == SQ_NULL) has_null = 1;
-        else if (a.t != SQ_NULL) { int isn = 0; int c = sqval_cmp_coll(&a, v, &isn, coll); if (!isn && c == 0) found = 1; }
+        else if (a.t != SQ_NULL) {
+            SqVal av, vv; sqval_copy(&av, &a); sqval_copy(&vv, v);
+            sq_cmp_aff_values(aff_a, aff_b, &av, &vv);
+            int isn = 0; int c = sqval_cmp_coll(&av, &vv, &isn, coll);
+            sqval_free(&av); sqval_free(&vv);
+            if (!isn && c == 0) found = 1;
+        }
     }
     sqval_free(&a); sq_result_free(&r);
     if (neg) { if (found) { sqval_int(out, 0); return 1; } if (has_null) { sqval_null(out); return 1; } sqval_int(out, 1); return 1; }
@@ -9785,17 +10036,11 @@ static int sq_eval_subquery_in_row(SqEval *ctx, SqVal *av, int an, struct SqStmt
 }
 static char *sq_dup_str(const char *s) { return s ? xstrdup(s) : NULL; }
 static void sq_affinity(const char *type, SqVal *v) {
-    if (!v || v->t == SQ_NULL) return;
-    if (!type) return;
-    if (strcasestr(type, "INT")) {
-        if (v->t == SQ_TEXT && v->s) {
-            char *ep = NULL; errno = 0; long long x = strtoll(v->s, &ep, 10);
-            if (ep && ep != v->s && *ep == 0 && errno != ERANGE) { int l = v->len; sqval_free(v); sqval_int(v, x); (void)l; }
-        } else if (v->t == SQ_REAL && floor(v->r) == v->r) { double d = v->r; sqval_free(v); sqval_int(v, (long long)d); }
-    } else if (strcasestr(type, "CHAR") || strcasestr(type, "CLOB") || strcasestr(type, "TEXT")) {
-        if (v->t == SQ_INT) { char b[64]; snprintf(b, sizeof(b), "%lld", v->i); sqval_text(v, b, -1); }
-        else if (v->t == SQ_REAL) { char b[64]; snprintf(b, sizeof(b), "%.15g", v->r); sqval_text(v, b, -1); }
-    }
+    if (!v || v->t == SQ_NULL || v->t == SQ_BLOB) return;
+    int aff = sq_type_affinity(type);
+    if (aff == SQ_AFF_TEXT) sqval_text_aff(v);
+    else if (aff == SQ_AFF_REAL) sqval_numeric_aff(v, 1);
+    else if (aff == SQ_AFF_INTEGER || aff == SQ_AFF_NUMERIC) sqval_numeric_aff(v, 0);
 }
 static int sq_strict_type_ok(const char *ty) {
     if (!ty) return 0;
@@ -10354,6 +10599,7 @@ static void sq_stmt_label_append(Buf *b, struct SqStmt *s) {
 static char *sq_expr_label(SqExpr *e, const char *alias) {
     if (alias && *alias) return xstrdup(alias);
     if (!e) return xstrdup("");
+    if (e->src_text && *e->src_text && e->kind != EX_COL) return xstrdup(e->src_text);
     if (e->coll) {
         SqExpr tmp = *e; tmp.coll = NULL;
         char *base = sq_expr_label(&tmp, NULL);
