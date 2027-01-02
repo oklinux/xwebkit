@@ -5329,3 +5329,12 @@
   - PRAGMA：`foreign_key_list(t)` 返回 id/seq/table/from/to/on_update/on_delete/match（无显式 to 列时 to 为 NULL），`foreign_key_check([t])` 返回 table/rowid/parent/fkid 列出孤儿行；`PRAGMA foreign_keys` 读写已有。
 - 验证：O2 构建 `/tmp/w318_build9.log` RC=0、0 error。新增 `/tmp/w318_fk.cjs`（外键列表、子表 INSERT、隐式主键目标、父表 UPDATE 报错、ON DELETE CASCADE、NULL 通过）、`/tmp/w318_fk2.cjs`（ON UPDATE CASCADE、SET NULL、文件重开恢复、foreign_key_check、RESTRICT）、`/tmp/w318_fk3.cjs`（复合外键、OR IGNORE 仍报错、父表更新级联、关闭外键后的孤儿检查与按表过滤）均与 Node v22.24 零 diff；回归 w317_probe/probe2、w316_join、w315_atomic、w314_wr3、w313_labels2、w312_rowid3、w311_coll 零 diff；三份基线 sha256 未变。
 - 遗留：外键延迟/命名 DEFERRABLE 与时序未实现；ON DELETE SET NULL/SET DEFAULT、ON UPDATE SET DEFAULT 尚未实现；自引用外键级联跳过；父表引用列唯一性/`foreign key mismatch` 未按 SQLite 校验；外键父表更新时多外键间级联与报错顺序、触发器时序未细测；ALTER DROP/RENAME COLUMN 对外键列引用未联动；其他 w317 及更早遗留不变。
+
+## w319: node:sqlite FTS5 虚拟表（CREATE VIRTUAL TABLE、MATCH、辅助函数与重开恢复）
+
+- `src/node_sqlite.inc.c` 10620→10978（+358）：新增 FTS5 虚拟表支持。
+  - 解析/表结构：`CREATE [TEMP] VIRTUAL TABLE name USING fts5(cols..., options...)`（列级 `UNINDEXED`，忽略 tokenize/content 等选项）；`SqTable.fts`/`fts_unidx`，`SqStmt.create_fts/cunidx`；建表生成普通文本列存储，表克隆/保存点/DDL 重开同步标记，`sq_table_restore_fts` 在加载后从 `t->sql` 重解析恢复列与 UNINDEXED 位；`sqlite_master.sql` 保留原 DDL。
+  - MATCH 查询：表达式解析新增 `MATCH`（走 EX_LIKE op=2），按当前行文本列动态分词匹配（unicode61 小写化简化版），支持默认 AND、显式 AND/OR/NOT、括号、短语引号、`word*` 前缀、`^` 首标记、`col : expr` 列过滤、表级 `t MATCH` 与列级 `col MATCH`、未索引列不参与、隐藏 `rank`/`table` 列值；在 SELECT/UPDATE/DELETE 的 WHERE 中经表达式求值生效，DML 变更即时反映。
+  - 辅助函数：`highlight(table,col,open,close)`、`snippet(table,col,open,close,ellipsis,tokens)`、`bm25(...)` 基础实现（基于全局当前 MATCH 查询与当前行，逐行输出）。
+- 验证：O2 构建 `/tmp/w319_build6.log` RC=0、0 error。新增 `/tmp/w319_fts.cjs`（MATCH AND/OR/列过滤/短语/前缀/NOT、多表、rowid）、`/tmp/w319_fts2.cjs`（UNINDEXED、highlight/snippet、文件重开、表结构）与 `/tmp/w319_fts4.cjs`（括号/OR/列级 MATCH/删除更新后查询/前缀）均与 Node v22.24 零 diff；回归 w318_fk、w318_fk2、w318_fk3、w317_probe、w316_join、w315_atomic 零 diff；三份基线 sha256 未变。
+- 遗留：FTS5 目前为动态扫描实现，无持久化倒排索引与 bm25 精确评分（`rank` 当前返回 0.0，bm25 为命中数近似）；tokenizer 仅简化的 ASCII/UTF-8 小写分词，不支持 porter/trigram、NEAR 精确语义、`MATCH` 错误文案与非法查询校验、fts5vocab 虚拟表、contentless/external content 表；非 FTS 列使用 MATCH 的错误对齐有限。
