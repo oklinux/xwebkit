@@ -5270,3 +5270,14 @@
   - 持久化：保存文件尾部在 `CJSCColl1` 后追加可选 `CJSCRowid1` 段（按非 temp 表逐行写 i64 rowid）；加载时旧文件缺该段按行号回退，新文件恢复真实 rowid，删除/显式插入后的 rowid 关闭重开保持一致。
 - 验证：O2 构建 `/tmp/w312_build8.log` RC=0、0 error；新增 `/tmp/w312_rowid.cjs`、`/tmp/w312_rowid2.cjs`（文件重开）、`/tmp/w312_rowid3.cjs`（UPDATE SET rowid/oid/_rowid_/别名表）、`/tmp/w312_rowid4.cjs`（删除最高 rowid 复用、NULL rowid、负 rowid、自增 PK）、`/tmp/w312_rowid_join.cjs`（JOIN/LEFT JOIN/歧义/WHERE）、`/tmp/w312_rowid_uf.cjs`（UPDATE FROM rowid）、`/tmp/w312_rowid_more.cjs`（RETURNING、相关子查询、IN 子查询、聚合、GROUP/DISTINCT/ORDER/*）均与 Node v22.24 零 diff；回归 w311_coll、w311_more、w305_persist0 零 diff；三份基线 sha256 未变。
 - 遗留：触发器内 NEW.rowid/OLD.rowid 尚未接入（触发器克隆行未同步 rowid）；`WITHOUT ROWID` 表、rowid 上的 `INTEGER PRIMARY KEY DESC` 等特殊别名规则、UPSERT 冲突定位以 rowid 为目标等未实现；w311 及更早遗留不变。
+
+## w313: node:sqlite 触发器 NEW/OLD.rowid、UPDATE OF 伪列与 INSERT rowid 唯一约束
+
+- `src/node_sqlite.inc.c` 9516→9565（+49）：
+  - 触发器 NEW/OLD 支持 rowid/_rowid_/oid 伪列：`sq_validate_trig_expr` 接受伪列名；`sq_eval` NEW/OLD 分支返回 `sq_row_rowid`；INSERT BEFORE/AFTER、UPDATE（含 UPDATE FROM/UPSERT 更新路径）、DELETE 的行上下文/克隆行同步 rowid，`SET rowid` 时 NEW.rowid 反映新值。触发器 SELECT 列表中的 NEW/OLD 列跳过源表解析（含带 FROM 子句的 INSERT ... SELECT 触发器语句）。
+  - BEFORE INSERT 自动分配 rowid 时 NEW.rowid/-id/-oid 对齐 SQLite 返回 -1（显式 rowid/整数主键键值仍返回实际值），触发后恢复真实分配值用于写入与 AFTER 触发。
+  - 触发器 `UPDATE OF rowid/_rowid_/oid` 支持；非别名表通过哨兵值 `ncol+0/1/2` 区分伪列拼写，UPDATE SET 与触发器列清单按拼写匹配（`UPDATE OF oid` 不因 `SET _rowid_` 误触发），整数主键别名表映射到主键列；`upd_cols == NULL` 时按新旧 rowid 比较。
+  - INSERT 显式 rowid 的唯一性检查：非别名表插入重复 rowid 报 `UNIQUE constraint failed: <table>.rowid`，支持 OR IGNORE、OR REPLACE（移除旧行）、UPSERT DO NOTHING/无目标 DO UPDATE 的冲突处理。
+  - 输出列名校正：`_rowid_`/`oid` 伪列未加 AS 别名时列名对齐 SQLite 为 `rowid`（INTEGER PRIMARY KEY 表为实际 PK 列名）；JOIN 查询解析伪列时先找显式同名列，无显式列时才在伪列候选中寻优/报歧义（显式 `rowid` 列与另一表伪列不再误报 ambiguous，`_rowid_` 歧义文案含实际拼写）；RETURNING 的伪列标签同步。
+- 验证：O2 构建 `/tmp/w313_build6.log` RC=0、0 error；新增 `/tmp/w313_trig_rowid.cjs`、`/tmp/w313_trig_more2.cjs`、`/tmp/w313_probe3.cjs`、`/tmp/w313_labels2.cjs`（除既有 JOIN 无 ON 语法及 RETURNING columns() 元数据）均与 Node v22.24 零 diff；`/tmp/w313_trig_more.cjs` 仅剩视图 INSTEAD OF 触发器 NEW.rowid 错误文案/时序差异；回归 w312_rowid3/w312_rowid4/w312_rowid_join/w312_rowid_uf/w312_rowid_more、w311_coll、w311_more、w305_persist0 零 diff；三份基线 sha256 未变。
+- 遗留：视图 INSTEAD OF 触发器 `NEW.rowid` 应在触发器执行时报 `no such column: NEW.rowid`（当前在视图 DML 列清单阶段报 `table <view> has no column named rowid`）；`WITHOUT ROWID` 表、`INTEGER PRIMARY KEY DESC` 别名规则、UPSERT 指定 rowid 为冲突目标仍未实现；w312 及更早遗留不变。
