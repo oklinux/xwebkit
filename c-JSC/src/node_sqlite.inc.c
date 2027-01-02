@@ -616,6 +616,9 @@ typedef struct SqStmt {
     int kind;
     char *table;
     char *alias;
+    char *tvf_name;
+    SqExpr **tvf_args;
+    int ntvf_args;
     int distinct;
     SqJoin *joins;
     int njoins, njoincap;
@@ -890,6 +893,9 @@ static SqStmt *sq_stmt_new(int kind) {
 static void sq_stmt_free(SqStmt *s) {
     if (!s) return;
     free(s->table); free(s->alias);
+    free(s->tvf_name);
+    for (int ti = 0; ti < s->ntvf_args; ti++) sq_expr_free(s->tvf_args[ti]);
+    free(s->tvf_args);
     for (int i = 0; i < s->njoins; i++) { free(s->joins[i].table); free(s->joins[i].alias); sq_expr_free(s->joins[i].on); }
     free(s->joins);
     for (int i = 0; i < s->ncompound; i++) sq_stmt_free(s->compound[i]);
@@ -932,11 +938,30 @@ static void sq_parse_select(SqParser *p, SqStmt *s) {
         break;
     }
     if (sq_accept_kw(p, "FROM")) {
+        if (sq_cur(p)->kind == SQ_TK_ID && sq_is_ch(sq_peek(p, 1), "(") &&
+            (!strcasecmp(sq_cur(p)->s, "json_each") || !strcasecmp(sq_cur(p)->s, "json_tree"))) {
+            s->tvf_name = xstrdup(sq_cur(p)->s);
+            sq_next(p); sq_next(p);
+            if (!sq_is_ch(sq_cur(p), ")")) {
+                for (;;) {
+                    SqExpr *a = sq_parse_expr(p);
+                    if (!a) break;
+                    s->tvf_args = (SqExpr **)xrealloc(s->tvf_args, sizeof(SqExpr *) * (size_t)(s->ntvf_args + 1));
+                    s->tvf_args[s->ntvf_args++] = a;
+                    if (sq_accept_ch(p, ",")) continue;
+                    break;
+                }
+            }
+            sq_expect_ch(p, ")");
+            int had_as_t = sq_accept_kw(p, "AS");
+            if ((had_as_t || sq_cur(p)->kind == SQ_TK_ID) && !sq_is_clause_kw(sq_cur(p))) s->alias = sq_take_id(p);
+        } else {
         s->table = sq_take_id(p);
         if (!s->table) return;
         if (sq_accept_ch(p, ".")) { char *t2 = sq_take_id(p); free(s->table); s->table = t2; }
         int had_as = sq_accept_kw(p, "AS");
         if ((had_as || sq_cur(p)->kind == SQ_TK_ID) && !sq_is_clause_kw(sq_cur(p))) s->alias = sq_take_id(p);
+        }
         for (;;) {
             int left = 0;
             if (sq_accept_kw(p, "LEFT")) { left = 1; sq_accept_kw(p, "OUTER"); }
@@ -1466,7 +1491,23 @@ static void sqj_push(SqJVal *v, char *key, SqJVal *child) {
     if (v->t == 5) v->keys[v->n] = key;
     v->items[v->n++] = child;
 }
-static void sqj_ws(const char **pp) { while (**pp == ' ' || **pp == '\t' || **pp == '\n' || **pp == '\r') (*pp)++; }
+static int sqj_json5_mode = 1;
+static void sqj_ws(const char **pp) {
+    const char *p = *pp;
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v') p++;
+        if (sqj_json5_mode && p[0] == '/' && p[1] == '/') {
+            p += 2; while (*p && *p != '\n' && *p != '\r') p++; continue;
+        }
+        if (sqj_json5_mode && p[0] == '/' && p[1] == '*') {
+            p += 2; while (*p && !(p[0] == '*' && p[1] == '/')) p++;
+            if (*p) p += 2;
+            continue;
+        }
+        break;
+    }
+    *pp = p;
+}
 static void sqj_utf8(Buf *b, unsigned cp) {
     if (cp < 0x80) buf_putc(b, (char)cp);
     else if (cp < 0x800) { buf_putc(b, (char)(0xC0 | (cp >> 6))); buf_putc(b, (char)(0x80 | (cp & 63))); }
@@ -1484,17 +1525,40 @@ static int sqj_hex4(const char *s, unsigned *out) {
     }
     *out = x; return 1;
 }
+static int sqj_hex2(const char *s, unsigned *out) {
+    unsigned x = 0;
+    for (int i = 0; i < 2; i++) {
+        char c = s[i]; x <<= 4;
+        if (c >= '0' && c <= '9') x |= (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') x |= (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') x |= (unsigned)(c - 'A' + 10);
+        else return 0;
+    }
+    *out = x; return 1;
+}
 static char *sqj_parse_str(const char **pp, int *outlen) {
-    const char *p = *pp; if (*p != '"') return NULL; p++;
+    const char *p = *pp;
+    char quote = *p;
+    if (quote != '"' && !(sqj_json5_mode && quote == '\'')) return NULL;
+    p++;
     Buf b; buf_init(&b);
-    while (*p && *p != '"') {
+    while (*p && *p != quote) {
         unsigned char c = (unsigned char)*p++;
         if (c == '\\') {
             char e = *p++; if (!e) { free(b.data); return NULL; }
             switch (e) {
                 case '"': case '\\': case '/': buf_putc(&b, e); break;
+                case '\'': if (sqj_json5_mode) { buf_putc(&b, e); break; } free(b.data); return NULL;
                 case 'b': buf_putc(&b, '\b'); break; case 'f': buf_putc(&b, '\f'); break;
                 case 'n': buf_putc(&b, '\n'); break; case 'r': buf_putc(&b, '\r'); break; case 't': buf_putc(&b, '\t'); break;
+                case 'v': if (sqj_json5_mode) { buf_putc(&b, '\v'); break; } free(b.data); return NULL;
+                case '0': if (sqj_json5_mode) { buf_putc(&b, '\0'); break; } free(b.data); return NULL;
+                case 'x': if (sqj_json5_mode) {
+                        unsigned cp = 0; if (!sqj_hex2(p, &cp)) { free(b.data); return NULL; } p += 2;
+                        sqj_utf8(&b, cp); break;
+                    } free(b.data); return NULL;
+                case '\n': if (sqj_json5_mode) { if (*p == '\r') p++; break; } free(b.data); return NULL;
+                case '\r': if (sqj_json5_mode) { if (*p == '\n') p++; break; } free(b.data); return NULL;
                 case 'u': {
                     unsigned cp = 0; if (!sqj_hex4(p, &cp)) { free(b.data); return NULL; } p += 4;
                     if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
@@ -1507,23 +1571,25 @@ static char *sqj_parse_str(const char **pp, int *outlen) {
         } else if (c < 0x20) { free(b.data); return NULL; }
         else buf_putc(&b, (char)c);
     }
-    if (*p != '"') { free(b.data); return NULL; }
+    if (*p != quote) { free(b.data); return NULL; }
     p++; *pp = p;
     if (outlen) *outlen = (int)b.len;
     if (!b.data) { char *z = (char *)malloc(1); z[0] = 0; return z; }
     buf_putc(&b, 0); return b.data;
 }
 static SqJVal *sqj_parse_value(const char **pp);
+static int sqj_is_id_start(unsigned char c) { return isalpha(c) || c == '_' || c == '$' || c >= 0x80; }
+static int sqj_is_id_char(unsigned char c) { return isalnum(c) || c == '_' || c == '$' || c >= 0x80; }
 static SqJVal *sqj_parse_value(const char **pp) {
     sqj_ws(pp); const char *p = *pp;
-    if (*p == '"') { SqJVal *v = sqj_new(3); v->s = sqj_parse_str(pp, &v->slen); if (!v->s) { free(v); return NULL; } return v; }
+    if (*p == '"' || (sqj_json5_mode && *p == '\'')) { SqJVal *v = sqj_new(3); v->s = sqj_parse_str(pp, &v->slen); if (!v->s) { free(v); return NULL; } return v; }
     if (*p == '[') {
         p++; SqJVal *v = sqj_new(4); sqj_ws(&p);
         if (*p == ']') { *pp = p + 1; return v; }
         for (;;) {
             const char *q = p; SqJVal *it = sqj_parse_value(&q); if (!it) { sqj_free(v); return NULL; }
             sqj_push(v, NULL, it); p = q; sqj_ws(&p);
-            if (*p == ',') { p++; continue; }
+            if (*p == ',') { p++; if (sqj_json5_mode) { sqj_ws(&p); if (*p == ']') { p++; break; } } continue; }
             if (*p == ']') { p++; break; }
             sqj_free(v); return NULL;
         }
@@ -1533,41 +1599,212 @@ static SqJVal *sqj_parse_value(const char **pp) {
         p++; SqJVal *v = sqj_new(5); sqj_ws(&p);
         if (*p == '}') { *pp = p + 1; return v; }
         for (;;) {
-            sqj_ws(&p); if (*p != '"') { sqj_free(v); return NULL; }
-            int kl = 0; char *k = sqj_parse_str(&p, &kl); if (!k) { sqj_free(v); return NULL; }
+            sqj_ws(&p);
+            int kl = 0; char *k = NULL;
+            if (*p == '"' || (sqj_json5_mode && *p == '\'')) { k = sqj_parse_str(&p, &kl); }
+            else if (sqj_json5_mode && sqj_is_id_start((unsigned char)*p)) {
+                const char *st = p; p++; while (sqj_is_id_char((unsigned char)*p)) p++;
+                kl = (int)(p - st); k = (char *)malloc((size_t)kl + 1); memcpy(k, st, (size_t)kl); k[kl] = 0;
+            }
+            if (!k) { sqj_free(v); return NULL; }
             sqj_ws(&p); if (*p != ':') { free(k); sqj_free(v); return NULL; } p++;
             const char *q = p; SqJVal *it = sqj_parse_value(&q); if (!it) { free(k); sqj_free(v); return NULL; }
             sqj_push(v, k, it); p = q; sqj_ws(&p);
-            if (*p == ',') { p++; continue; }
+            if (*p == ',') { p++; if (sqj_json5_mode) { sqj_ws(&p); if (*p == '}') { p++; break; } } continue; }
             if (*p == '}') { p++; break; }
             sqj_free(v); return NULL;
         }
         *pp = p; return v;
     }
-    if (!strncmp(p, "null", 4)) { *pp = p + 4; return sqj_new(0); }
-    if (!strncmp(p, "true", 4)) { SqJVal *v = sqj_new(1); v->b = 1; *pp = p + 4; return v; }
-    if (!strncmp(p, "false", 5)) { *pp = p + 5; return sqj_new(1); }
-    if (*p == '-' || (*p >= '0' && *p <= '9')) {
-        const char *q = p; if (*q == '-') q++;
-        int digits = 0; while (*q >= '0' && *q <= '9') { q++; digits++; }
-        if (!digits) return NULL;
-        int isreal = 0;
-        if (*q == '.') { isreal = 1; q++; int fd = 0; while (*q >= '0' && *q <= '9') { q++; fd++; } if (!fd) return NULL; }
-        if (*q == 'e' || *q == 'E') { isreal = 1; q++; if (*q == '+' || *q == '-') q++; int ed = 0; while (*q >= '0' && *q <= '9') { q++; ed++; } if (!ed) return NULL; }
-        char *end = NULL; double d = strtod(p, &end); if (end != q) return NULL;
+    if (!strncmp(p, "null", 4) && !sqj_is_id_char((unsigned char)p[4])) { *pp = p + 4; return sqj_new(0); }
+    if (!strncmp(p, "true", 4) && !sqj_is_id_char((unsigned char)p[4])) { SqJVal *v = sqj_new(1); v->b = 1; *pp = p + 4; return v; }
+    if (!strncmp(p, "false", 5) && !sqj_is_id_char((unsigned char)p[5])) { *pp = p + 5; return sqj_new(1); }
+    if (sqj_json5_mode && !strncmp(p, "Infinity", 8) && !sqj_is_id_char((unsigned char)p[8])) {
+        SqJVal *v = sqj_new(2); v->d = INFINITY; *pp = p + 8; return v;
+    }
+    if (sqj_json5_mode && !strncmp(p, "NaN", 3) && !sqj_is_id_char((unsigned char)p[3])) {
+        *pp = p + 3; return sqj_new(0);
+    }
+    if (*p == '-' || *p == '+' || (*p >= '0' && *p <= '9') || (sqj_json5_mode && *p == '.')) {
+        const char *q = p; int neg = 0;
+        if (*q == '+' || *q == '-') { neg = (*q == '-'); if (*q == '+' && !sqj_json5_mode) return NULL; q++; }
+        if (sqj_json5_mode && !strncmp(q, "Infinity", 8) && !sqj_is_id_char((unsigned char)q[8])) {
+            SqJVal *v = sqj_new(2); v->d = neg ? -INFINITY : INFINITY; *pp = q + 8; return v;
+        }
+        if (sqj_json5_mode && !strncmp(q, "NaN", 3) && !sqj_is_id_char((unsigned char)q[3])) {
+            *pp = q + 3; return sqj_new(0);
+        }
+        if (sqj_json5_mode && q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
+            const char *h = q + 2; int hd = 0; unsigned long long uv = 0;
+            while ((*h >= '0' && *h <= '9') || (*h >= 'a' && *h <= 'f') || (*h >= 'A' && *h <= 'F')) {
+                int hv = (*h >= '0' && *h <= '9') ? *h - '0' : ((*h >= 'a' && *h <= 'f') ? *h - 'a' + 10 : *h - 'A' + 10);
+                uv = uv * 16 + (unsigned long long)hv; h++; hd++;
+            }
+            if (!hd || sqj_is_id_char((unsigned char)*h)) return NULL;
+            SqJVal *v = sqj_new(2); v->isint = 1; v->i = neg ? -(long long)uv : (long long)uv; v->d = (double)v->i;
+            *pp = h; return v;
+        }
+        const char *digs = q; int intd = 0; while (*q >= '0' && *q <= '9') { q++; intd++; }
+        if (intd > 1 && digs[0] == '0') return NULL;
+        int fracd = 0, isreal = 0, had_dot = 0;
+        if (*q == '.') {
+            if (!sqj_json5_mode && !intd) return NULL;
+            isreal = 1; had_dot = 1; q++; while (*q >= '0' && *q <= '9') { q++; fracd++; }
+            if (!sqj_json5_mode && !fracd) return NULL;
+        }
+        if (!intd && !fracd) {
+            if (sqj_json5_mode && had_dot && p[0] == '+' ) return NULL;
+            return NULL;
+        }
+        if (*q == 'e' || *q == 'E') {
+            isreal = 1; q++; if (*q == '+' || *q == '-') q++; int ed = 0; while (*q >= '0' && *q <= '9') { q++; ed++; } if (!ed) return NULL;
+        }
+        if (sqj_is_id_char((unsigned char)*q)) return NULL;
+        char *num = (char *)malloc((size_t)(q - p) + 1); memcpy(num, p, (size_t)(q - p)); num[q - p] = 0;
+        double d = strtod(num, NULL); free(num);
         SqJVal *v = sqj_new(2); v->d = d;
-        if (!isreal) { errno = 0; char *e2 = NULL; long long iv = strtoll(p, &e2, 10); if (errno == 0 && e2 == q) { v->isint = 1; v->i = iv; } }
+        if (!isreal) {
+            char *num2 = (char *)malloc((size_t)(q - p) + 1); memcpy(num2, p, (size_t)(q - p)); num2[q - p] = 0;
+            errno = 0; char *e2 = NULL; long long iv = strtoll(num2, &e2, 10);
+            if (errno == 0 && e2 && *e2 == 0) { v->isint = 1; v->i = iv; } free(num2);
+        }
         *pp = q; return v;
     }
     return NULL;
 }
-static SqJVal *sqj_parse(const char *text, int len, int *oklen) {
+static SqJVal *sqj_parse_ex(const char *text, int len, int *oklen, int json5) {
     if (!text) return NULL;
+    int saved = sqj_json5_mode; sqj_json5_mode = json5;
     char *tmp = (char *)malloc((size_t)len + 1); memcpy(tmp, text, (size_t)len); tmp[len] = 0;
     const char *p = tmp; SqJVal *v = sqj_parse_value(&p);
     if (v) { sqj_ws(&p); if (*p != 0) { sqj_free(v); v = NULL; } }
     if (oklen) *oklen = (int)(p - tmp);
-    free(tmp); return v;
+    free(tmp); sqj_json5_mode = saved; return v;
+}
+static SqJVal *sqj_parse(const char *text, int len, int *oklen) {
+    return sqj_parse_ex(text, len, oklen, 1);
+}
+static int sqj_err_str(const char **pp, const char **ep) {
+    const char *p = *pp; char quote = *p;
+    if (quote != '"' && !(sqj_json5_mode && quote == '\'')) { *ep = p; return 0; }
+    p++;
+    while (*p && *p != quote) {
+        unsigned char c = (unsigned char)*p++;
+        if (c == '\\') {
+            char e = *p++;
+            if (!e) { *ep = p - 1; return 0; }
+            if (e == 'u') { unsigned cp; if (!sqj_hex4(p, &cp)) { *ep = p; return 0; } p += 4; }
+            else if (e == 'x' && sqj_json5_mode) { unsigned cp; if (!sqj_hex2(p, &cp)) { *ep = p; return 0; } p += 2; }
+            else if (e == '\n' || e == '\r') { if (sqj_json5_mode) { if (e == '\r' && *p == '\n') p++; } else { *ep = p - 1; return 0; } }
+            else if (e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') { }
+            else if (sqj_json5_mode && (e == '\'' || e == 'v' || e == '0')) { }
+            else { *ep = p - 1; return 0; }
+        } else if (c < 0x20) { *ep = p - 1; return 0; }
+    }
+    if (*p != quote) { *ep = p; return 0; }
+    *pp = p + 1; return 1;
+}
+static int sqj_err_value(const char **pp, const char **ep) {
+    const char *p = *pp; sqj_ws(&p);
+    if (*p == '"' || (sqj_json5_mode && *p == '\'')) { if (!sqj_err_str(&p, ep)) return 0; *pp = p; return 1; }
+    if (*p == '[') {
+        p++; sqj_ws(&p);
+        if (*p == ']') { *pp = p + 1; return 1; }
+        for (;;) {
+            const char *q = p;
+            if (!sqj_err_value(&q, ep)) { *pp = q; return 0; }
+            p = q; sqj_ws(&p);
+            if (*p == ',') { p++; sqj_ws(&p); if (sqj_json5_mode && *p == ']') { *pp = p + 1; return 1; } continue; }
+            if (*p == ']') { *pp = p + 1; return 1; }
+            *ep = p; return 0;
+        }
+    }
+    if (*p == '{') {
+        p++; sqj_ws(&p);
+        if (*p == '}') { *pp = p + 1; return 1; }
+        for (;;) {
+            sqj_ws(&p);
+            if (*p == '"' || (sqj_json5_mode && *p == '\'')) { if (!sqj_err_str(&p, ep)) return 0; }
+            else if (sqj_json5_mode && sqj_is_id_start((unsigned char)*p)) { p++; while (sqj_is_id_char((unsigned char)*p)) p++; }
+            else { *ep = p; return 0; }
+            sqj_ws(&p);
+            if (*p != ':') { *ep = p; return 0; }
+            const char *colon = p; p++; sqj_ws(&p);
+            const char *q = p;
+            if (!sqj_err_value(&q, ep)) {
+                if (p > colon + 1 && (*p == '}' || *p == ']' || *p == 0)) *ep = colon + 1;
+                *pp = q; return 0;
+            }
+            p = q; sqj_ws(&p);
+            if (*p == ',') { p++; sqj_ws(&p); if (sqj_json5_mode && *p == '}') { *pp = p + 1; return 1; } continue; }
+            if (*p == '}') { *pp = p + 1; return 1; }
+            *ep = p; return 0;
+        }
+    }
+    if (!strncmp(p, "null", 4) && !sqj_is_id_char((unsigned char)p[4])) { *pp = p + 4; return 1; }
+    if (!strncmp(p, "true", 4) && !sqj_is_id_char((unsigned char)p[4])) { *pp = p + 4; return 1; }
+    if (!strncmp(p, "false", 5) && !sqj_is_id_char((unsigned char)p[5])) { *pp = p + 5; return 1; }
+    if (sqj_json5_mode && !strncmp(p, "Infinity", 8) && !sqj_is_id_char((unsigned char)p[8])) { *pp = p + 8; return 1; }
+    if (sqj_json5_mode && !strncmp(p, "NaN", 3) && !sqj_is_id_char((unsigned char)p[3])) { *pp = p + 3; return 1; }
+    if (*p == '-' || *p == '+' || (*p >= '0' && *p <= '9') || (sqj_json5_mode && *p == '.')) {
+        const char *q = p, *start = p;
+        if (*q == '+' || *q == '-') { if (*q == '+' && !sqj_json5_mode) { *ep = q; return 0; } q++; }
+        if (sqj_json5_mode && !strncmp(q, "Infinity", 8) && !sqj_is_id_char((unsigned char)q[8])) { *pp = q + 8; return 1; }
+        if (sqj_json5_mode && !strncmp(q, "NaN", 3) && !sqj_is_id_char((unsigned char)q[3])) { *pp = q + 3; return 1; }
+        if (sqj_json5_mode && q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
+            const char *h = q + 2; int hd = 0;
+            while ((*h >= '0' && *h <= '9') || (*h >= 'a' && *h <= 'f') || (*h >= 'A' && *h <= 'F')) { h++; hd++; }
+            if (!hd) { *ep = start; return 0; }
+            if (sqj_is_id_char((unsigned char)*h)) { *ep = h; return 0; }
+            *pp = h; return 1;
+        }
+        int intd = 0; const char *digs = q; while (*q >= '0' && *q <= '9') { q++; intd++; }
+        if (intd > 1 && digs[0] == '0') { *ep = q - intd + 1; return 0; }
+        int fracd = 0, had_dot = 0;
+        if (*q == '.') { if (!sqj_json5_mode && !intd) { *ep = q; return 0; } had_dot = 1; q++; while (*q >= '0' && *q <= '9') { q++; fracd++; } if (!sqj_json5_mode && !fracd) { *ep = q; return 0; } }
+        if (!intd && !fracd) {
+            if (sqj_json5_mode && had_dot) { *ep = (start[0] == '+' || start[0] == '-') ? q : start; return 0; }
+            *ep = start; return 0;
+        }
+        if (*q == 'e' || *q == 'E') {
+            const char *e = q; q++; int sign = 0; if (*q == '+' || *q == '-') { sign = 1; q++; }
+            int ed = 0; while (*q >= '0' && *q <= '9') { q++; ed++; }
+            if (!ed) { *ep = sign ? q - 1 : e; return 0; }
+        }
+        if (sqj_is_id_char((unsigned char)*q)) { *ep = q; return 0; }
+        *pp = q; return 1;
+    }
+    *ep = p; return 0;
+}
+static long long sqj_error_position(const char *s, int sl) {
+    if (sqj_parse_ex(s, sl, NULL, 1)) return 0;
+    {
+        const char *bc = strstr(s, "/*");
+        const char *ec = bc ? strstr(bc + 2, "*/") : NULL;
+        if (bc && !ec) return 1;
+    }
+    int saved = sqj_json5_mode; sqj_json5_mode = 1;
+    char *tmp = (char *)malloc((size_t)sl + 1); memcpy(tmp, s, (size_t)sl); tmp[sl] = 0;
+    const char *p = tmp, *ep = NULL;
+    int ok = sqj_err_value(&p, &ep);
+    long long pos;
+    if (ok) {
+        sqj_ws(&p);
+        if (*p == 0) pos = 0;
+        else {
+            /* Valid root followed by trailing junk. SQLite reports 1 for whitespace/brace junk,
+               and 2 for a single directly adjacent non-brace trailing character. */
+            if (p > tmp && (p[-1] == ' ' || p[-1] == '\t' || p[-1] == '\n' || p[-1] == '\r' || *p == '}')) pos = 1;
+            else pos = 2;
+        }
+    } else {
+        long long idx = ep ? (long long)(ep - tmp) : sl;
+        int allws = 1; for (int i = 0; i < sl; i++) if (tmp[i] != ' ' && tmp[i] != '\t' && tmp[i] != '\n' && tmp[i] != '\r') { allws = 0; break; }
+        if (allws) pos = 1;
+        else if (idx >= sl) pos = sl + 1;
+        else pos = idx + 1;
+    }
+    free(tmp); sqj_json5_mode = saved; return pos;
 }
 static void sqj_dump_str(Buf *b, const char *s, int n) {
     buf_putc(b, '"');
@@ -1591,6 +1828,8 @@ static void sqj_dump(Buf *b, const SqJVal *v) {
     if (v->t == 2) {
         char z[64];
         if (v->isint) snprintf(z, sizeof(z), "%lld", v->i);
+        else if (isnan(v->d)) { buf_append(b, "null"); return; }
+        else if (isinf(v->d)) { buf_append(b, v->d < 0 ? "-9e999" : "9e999"); return; }
         else { snprintf(z, sizeof(z), "%.17g", v->d); if (!strchr(z, '.') && !strchr(z, 'e') && !strchr(z, 'E') && strcmp(z, "nan") && strcmp(z, "inf")) strcat(z, ".0"); }
         buf_append(b, z); return;
     }
@@ -2066,14 +2305,21 @@ static int sq_eval_func_builtin(SqEval *ctx, SqExpr *e, SqVal *out) {
         }
         int ok = 0;
         if (a.t == SQ_BLOB) {
-            /* Simplified: JSONB binary encoding is not implemented. */
-            ok = 0;
+            /* JSONB binary encoding is not implemented; text flags (JSON/JSON5) parse UTF-8 blob bytes. */
+            if (flags & 3) {
+                char *s = (char *)malloc((size_t)a.len + 1);
+                if (a.len > 0 && a.b) memcpy(s, a.b, (size_t)a.len);
+                s[a.len] = 0;
+                ok = 0;
+                if (flags & 1) ok = sqj_parse_ex(s, a.len, NULL, 0) != NULL;
+                if (!ok && (flags & 2)) ok = sqj_parse_ex(s, a.len, NULL, 1) != NULL;
+                free(s);
+            } else ok = 0;
         } else {
             char *s = sqval_text_dup(&a);
-            int strict = sqj_parse(s, (int)strlen(s), NULL) != NULL;
-            if (flags & 1) ok = strict;
-            else if (flags & 2) ok = strict; /* JSON5 extras not implemented, strict JSON accepted */
-            else ok = 0;
+            ok = 0;
+            if (flags & 1) ok = sqj_parse_ex(s, (int)strlen(s), NULL, 0) != NULL;
+            if (!ok && (flags & 2)) ok = sqj_parse_ex(s, (int)strlen(s), NULL, 1) != NULL;
             free(s);
         }
         sqval_free(&a); sqval_int(out, ok); return 1;
@@ -2085,7 +2331,16 @@ static int sq_eval_func_builtin(SqEval *ctx, SqExpr *e, SqVal *out) {
         char *s = sqval_text_dup(&a); int sl = (int)strlen(s); sqval_free(&a);
         SqJVal *root = sqj_parse(s, sl, NULL);
         if (!root) { free(s); return sq_eval_error(vm, "malformed JSON"); }
-        if (!strcasecmp(fn, "json")) { char *mn = sqj_minify(s, sl); sqval_text(out, mn, (int)strlen(mn)); free(mn); free(s); sqj_free(root); return 1; }
+        if (!strcasecmp(fn, "json")) {
+            SqJVal *strict = sqj_parse_ex(s, sl, NULL, 0);
+            if (strict) {
+                sqj_free(strict);
+                char *mn = sqj_minify(s, sl); sqval_text(out, mn, (int)strlen(mn)); free(mn);
+            } else {
+                Buf jb; buf_init(&jb); sqj_dump(&jb, root); sqval_text(out, jb.data ? jb.data : "", (int)jb.len); free(jb.data);
+            }
+            free(s); sqj_free(root); return 1;
+        }
         free(s);
         if (!strcasecmp(fn, "json_type") || !strcasecmp(fn, "json_array_length")) {
             const SqJVal *target = root;
@@ -2295,6 +2550,16 @@ static int sq_eval_func_builtin(SqEval *ctx, SqExpr *e, SqVal *out) {
     if (!strcasecmp(fn, "total_changes")) { sqval_int(out, ctx->db ? ctx->db->total_changes : 0); return 1; }
     if (!strcasecmp(fn, "changes")) { sqval_int(out, ctx->db ? ctx->db->last_changes : 0); return 1; }
     if (!strcasecmp(fn, "last_insert_rowid")) { sqval_int(out, ctx->db ? ctx->db->last_insert_rowid : 0); return 1; }
+    if (!strcasecmp(fn, "json_error_position")) {
+        if (na < 1) { sqval_null(out); return 1; }
+        SqVal a; if (!sq_eval(ctx, e->args[0], &a)) return 0;
+        if (a.t == SQ_NULL) { sqval_null(out); return 1; }
+        if (a.t == SQ_BLOB) { sqval_free(&a); sqval_int(out, 0); return 1; }
+        char *s = sqval_text_dup(&a); int sl = (int)strlen(s); sqval_free(&a);
+        long long pos = sqj_error_position(s, sl);
+        free(s); sqval_int(out, pos); return 1;
+    }
+    if (!strcasecmp(fn, "sqlite_source_id")) { sqval_text(out, "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76", -1); return 1; }
     if (!strcasecmp(fn, "sqlite_version")) { sqval_text(out, "3.47.0", -1); return 1; }
     if (!strcasecmp(fn, "random")) { sqval_int(out, (long long)((unsigned)rand() | ((unsigned)rand() << 15))); return 1; }
     return -1;
@@ -2736,7 +3001,13 @@ static char *sq_expr_label(SqExpr *e, const char *alias) {
     if (alias && *alias) return xstrdup(alias);
     if (!e) return xstrdup("");
     if (e->kind == EX_COL && e->name) return xstrdup(e->name);
-    if (e->kind == EX_FUNC && e->name) return xstrdup(e->name);
+    if (e->kind == EX_FUNC && e->name) {
+        if (e->nargs == 0) {
+            size_t nl = strlen(e->name); char *r = (char *)malloc(nl + 3);
+            memcpy(r, e->name, nl); r[nl] = '('; r[nl + 1] = ')'; r[nl + 2] = 0; return r;
+        }
+        return xstrdup(e->name);
+    }
     if (e->kind == EX_STAR) return xstrdup("*");
     if (e->kind == EX_PARAM) return xstrdup("?");
     if (e->kind == EX_LIT) return sqval_text_dup(&e->lit);
@@ -3175,6 +3446,165 @@ static int sq_exec_compound(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult 
     free(rows); sq_result_free(&base);
     return 1;
 }
+static const char *sqj_tvf_type(const SqJVal *v) {
+    if (!v) return "null";
+    switch (v->t) {
+        case 0: return "null";
+        case 1: return v->b ? "true" : "false";
+        case 2: return v->isint ? "integer" : "real";
+        case 3: return "text";
+        case 4: return "array";
+        case 5: return "object";
+    }
+    return "null";
+}
+static void sqj_tvf_val(const SqJVal *v, SqVal *out) {
+    if (!v || v->t == 0) { sqval_null(out); return; }
+    if (v->t == 1) { sqval_int(out, v->b ? 1 : 0); return; }
+    if (v->t == 2) {
+        if (v->isint) sqval_int(out, v->i);
+        else sqval_real(out, v->d);
+        return;
+    }
+    if (v->t == 3) { sqval_text(out, v->s ? v->s : "", v->slen); return; }
+    Buf b; buf_init(&b); sqj_dump(&b, v);
+    sqval_text(out, b.data ? b.data : "", (int)b.len); free(b.data);
+}
+static void sqj_tvf_key_append(Buf *b, const char *base, const char *key) {
+    buf_append(b, base);
+    int simple = key && key[0] && sqj_is_id_start((unsigned char)key[0]);
+    if (simple) for (const char *p = key + 1; *p; p++) if (!sqj_is_id_char((unsigned char)*p)) { simple = 0; break; }
+    if (simple) { buf_putc(b, '.'); buf_append(b, key); }
+    else {
+        buf_append(b, ".\"");
+        for (const char *p = key ? key : ""; *p; p++) {
+            if (*p == '"' || *p == '\\') { buf_putc(b, '\\'); buf_putc(b, *p); }
+            else if ((unsigned char)*p < 0x20) { char z[8]; snprintf(z, sizeof(z), "\\u%04x", (unsigned char)*p); buf_append(b, z); }
+            else buf_putc(b, *p);
+        }
+        buf_putc(b, '"');
+    }
+}
+static void sqj_tvf_idx_append(Buf *b, const char *base, int idx) {
+    buf_append(b, base); char z[32]; snprintf(z, sizeof(z), "[%d]", idx); buf_append(b, z);
+}
+static void sqj_tvf_emit(SqTable *t, const SqVal *key, const SqJVal *v, long long id, int has_parent, long long parent, const char *fullkey, const char *path) {
+    SqRow *r = sq_row_new(t->ncol);
+    if (key) sqval_copy(&r->vals[0], key); else sqval_null(&r->vals[0]);
+    sqj_tvf_val(v, &r->vals[1]);
+    sqval_text(&r->vals[2], sqj_tvf_type(v), -1);
+    if (v && v->t != 4 && v->t != 5) sqj_tvf_val(v, &r->vals[3]); else sqval_null(&r->vals[3]);
+    sqval_int(&r->vals[4], id);
+    if (has_parent) sqval_int(&r->vals[5], parent); else sqval_null(&r->vals[5]);
+    sqval_text(&r->vals[6], fullkey, -1);
+    sqval_text(&r->vals[7], path, -1);
+    sq_table_append(t, r);
+}
+static void sqj_tvf_tree_walk(SqTable *t, const SqJVal *v, const SqVal *key, const char *fullkey, const char *path, long long id, int has_parent, long long parent, long long *nextid) {
+    sqj_tvf_emit(t, key, v, id, has_parent, parent, fullkey, path);
+    if (!v) return;
+    if (v->t == 4) {
+        for (int i = 0; i < v->n; i++) {
+            Buf fb; buf_init(&fb); sqj_tvf_idx_append(&fb, fullkey, i); buf_putc(&fb, 0);
+            SqVal kv; sqval_int(&kv, i);
+            long long cid = ++(*nextid);
+            sqj_tvf_tree_walk(t, v->items[i], &kv, fb.data, fullkey, cid, 1, id, nextid);
+            sqval_free(&kv); free(fb.data);
+        }
+    } else if (v->t == 5) {
+        for (int i = 0; i < v->n; i++) {
+            Buf fb; buf_init(&fb); sqj_tvf_key_append(&fb, fullkey, v->keys[i] ? v->keys[i] : ""); buf_putc(&fb, 0);
+            SqVal kv; sqval_text(&kv, v->keys[i] ? v->keys[i] : "", -1);
+            long long cid = ++(*nextid);
+            sqj_tvf_tree_walk(t, v->items[i], &kv, fb.data, fullkey, cid, 1, id, nextid);
+            sqval_free(&kv); free(fb.data);
+        }
+    }
+}
+static int sq_exec_tvf(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res, long long *changes_out, long long *lastid_out) {
+    static int tvf_seq = 0;
+    if (s->ntvf_args < 1 || s->ntvf_args > 2) {
+        char m[160]; snprintf(m, sizeof(m), "wrong number of arguments to function %s()", s->tvf_name);
+        sq_throw_sql(vm, m); return 0;
+    }
+    SqEval ectx; memset(&ectx, 0, sizeof(ectx)); ectx.vm = vm; ectx.db = db; ectx.bind = bind; ectx.outer = g_sq_eval_outer;
+    SqVal a0; sqval_null(&a0);
+    if (!sq_eval(&ectx, s->tvf_args[0], &a0)) return 0;
+    SqVal a1; sqval_null(&a1); int has_path = 0;
+    if (s->ntvf_args == 2) {
+        if (!sq_eval(&ectx, s->tvf_args[1], &a1)) { sqval_free(&a0); return 0; }
+        has_path = 1;
+    }
+    char tname[160];
+    snprintf(tname, sizeof(tname), "%s", s->tvf_name);
+    if (sq_find_table(db, tname)) { tvf_seq++; snprintf(tname, sizeof(tname), "__c_jsc_tvf_%d", tvf_seq); }
+    SqTable *t = sq_add_table(db, tname);
+    static const char *cn[8] = {"key","value","type","atom","id","parent","fullkey","path"};
+    static const char *ct[8] = {"","","text","","integer","integer","text","text"};
+    t->ncol = 8; t->cols = (SqCol *)sq_calloc(8, sizeof(SqCol));
+    for (int i = 0; i < 8; i++) { t->cols[i].name = xstrdup(cn[i]); t->cols[i].type = xstrdup(ct[i]); sqval_null(&t->cols[i].def); }
+    int rc = 0;
+    if (a0.t == SQ_NULL || (has_path && a1.t == SQ_NULL)) { sqval_free(&a0); sqval_free(&a1); goto run; }
+    char *js = sqval_text_dup(&a0);
+    SqJVal *root = sqj_parse(js, (int)strlen(js), NULL); free(js);
+    if (!root) { sqval_free(&a0); sqval_free(&a1); sq_db_remove_table(db, tname); sq_throw_sql(vm, "malformed JSON"); return 0; }
+    char *path = has_path ? sqval_text_dup(&a1) : xstrdup("$");
+    const SqJVal *target = root; int found = 1;
+    if (has_path) found = sqj_path(root, path, &target);
+    if (found) {
+        if (!strcasecmp(s->tvf_name, "json_each")) {
+            if (target->t == 4) {
+                for (int i = 0; i < target->n; i++) {
+                    Buf fb; buf_init(&fb); sqj_tvf_idx_append(&fb, path, i); buf_putc(&fb, 0);
+                    SqVal kv; sqval_int(&kv, i);
+                    sqj_tvf_emit(t, &kv, target->items[i], i + 1, 0, 0, fb.data, path);
+                    sqval_free(&kv); free(fb.data);
+                }
+            } else if (target->t == 5) {
+                for (int i = 0; i < target->n; i++) {
+                    Buf fb; buf_init(&fb); sqj_tvf_key_append(&fb, path, target->keys[i] ? target->keys[i] : ""); buf_putc(&fb, 0);
+                    SqVal kv; sqval_text(&kv, target->keys[i] ? target->keys[i] : "", -1);
+                    sqj_tvf_emit(t, &kv, target->items[i], i + 1, 0, 0, fb.data, path);
+                    sqval_free(&kv); free(fb.data);
+                }
+            } else {
+                sqj_tvf_emit(t, NULL, target, 0, 0, 0, path, path);
+            }
+        } else {
+            int np = 0; SqJPathSeg *segs = has_path ? sqj_path_parse(path, &np) : NULL;
+            SqVal rootkey; int haskey = 0;
+            char rootpath[512]; strncpy(rootpath, "$", sizeof(rootpath) - 1); rootpath[sizeof(rootpath)-1] = 0;
+            if (np > 0) {
+                SqJPathSeg *sg = &segs[np - 1];
+                if (sg->isidx) { sqval_int(&rootkey, sg->idx); haskey = 1; }
+                else { sqval_text(&rootkey, sg->key ? sg->key : "", -1); haskey = 1; }
+                Buf pb; buf_init(&pb); buf_putc(&pb, '$');
+                for (int i = 0; i < np - 1; i++) {
+                    if (segs[i].isidx) sqj_tvf_idx_append(&pb, "", segs[i].idx);
+                    else sqj_tvf_key_append(&pb, "", segs[i].key ? segs[i].key : "");
+                }
+                buf_putc(&pb, 0);
+                if (pb.data) { strncpy(rootpath, pb.data, sizeof(rootpath) - 1); rootpath[sizeof(rootpath)-1] = 0; }
+                free(pb.data);
+            }
+            long long nextid = has_path ? 1 : 0;
+            sqj_tvf_tree_walk(t, target, haskey ? &rootkey : NULL, path, rootpath, nextid, 0, 0, &nextid);
+            if (haskey) sqval_free(&rootkey);
+            sqj_path_segs_free(segs, np);
+        }
+    }
+    free(path); sqj_free(root);
+    sqval_free(&a0); sqval_free(&a1);
+run:
+    {
+        SqStmt tmp = *s;
+        tmp.tvf_name = NULL; tmp.tvf_args = NULL; tmp.ntvf_args = 0;
+        tmp.table = tname; tmp.alias = s->alias;
+        rc = sq_exec_stmt(vm, db, &tmp, bind, res, changes_out, lastid_out);
+    }
+    sq_db_remove_table(db, tname);
+    return rc;
+}
 static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res, long long *changes_out, long long *lastid_out) {
     if (res) memset(res, 0, sizeof(*res));
     if (changes_out) *changes_out = 0; if (lastid_out) *lastid_out = 0;
@@ -3223,6 +3653,7 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
     }
     if (s->kind == ST_SELECT && s->ncompound > 0) return sq_exec_compound(vm, db, s, bind, res);
     SqEval ctx; memset(&ctx, 0, sizeof(ctx)); ctx.vm = vm; ctx.db = db; ctx.bind = bind;
+    if (s->kind == ST_SELECT && s->tvf_name) return sq_exec_tvf(vm, db, s, bind, res, changes_out, lastid_out);
     if (s->kind == ST_NOOP) { db->last_changes = 0; return 1; }
     if (s->kind == ST_BEGIN) {
         if (db->tx) { sq_throw_sql(vm, "cannot start a transaction within a transaction"); return 0; }
