@@ -3724,13 +3724,15 @@ struct SqJVal {
     int t; /* 0 null, 1 bool, 2 number, 3 string, 4 array, 5 object */
     int isint; long long i; double d; int b;
     char *s; int slen; int rawtext;
-    SqJVal **items; char **keys; unsigned char *keyraw; int n, cap;
+    char *raw; int rawlen; unsigned char rawtype; /* JSONB raw payload: 3/4/5/6 numeric, 8/9 string */
+    SqJVal **items; char **keys; char **keyraw; unsigned char *keytype; int n, cap;
 };
 static void sqj_free(SqJVal *v) {
     if (!v) return;
     if (v->t == 3) free(v->s);
-    for (int i = 0; i < v->n; i++) { sqj_free(v->items[i]); if (v->keys) free(v->keys[i]); }
-    free(v->items); free(v->keys); free(v->keyraw); free(v);
+    free(v->raw);
+    for (int i = 0; i < v->n; i++) { sqj_free(v->items[i]); if (v->keys) free(v->keys[i]); if (v->keyraw) free(v->keyraw[i]); }
+    free(v->items); free(v->keys); free(v->keyraw); free(v->keytype); free(v);
 }
 static SqJVal *sqj_new(int t) { SqJVal *v = (SqJVal *)calloc(1, sizeof(SqJVal)); v->t = t; return v; }
 static void sqj_push(SqJVal *v, char *key, SqJVal *child) {
@@ -3739,11 +3741,23 @@ static void sqj_push(SqJVal *v, char *key, SqJVal *child) {
         v->items = (SqJVal **)realloc(v->items, sizeof(SqJVal *) * (size_t)v->cap);
         if (v->t == 5) {
             v->keys = (char **)realloc(v->keys, sizeof(char *) * (size_t)v->cap);
-            v->keyraw = (unsigned char *)realloc(v->keyraw, (size_t)v->cap);
+            v->keyraw = (char **)realloc(v->keyraw, sizeof(char *) * (size_t)v->cap);
+            v->keytype = (unsigned char *)realloc(v->keytype, (size_t)v->cap);
         }
     }
-    if (v->t == 5) { v->keys[v->n] = key; v->keyraw[v->n] = 0; }
+    if (v->t == 5) { v->keys[v->n] = key; v->keyraw[v->n] = NULL; v->keytype[v->n] = 0; }
     v->items[v->n++] = child;
+}
+static void sqj_set_raw(SqJVal *v, const char *p, int len, int type) {
+    free(v->raw); v->raw = (char *)malloc((size_t)len + 1);
+    if (len > 0) memcpy(v->raw, p, (size_t)len);
+    v->raw[len] = 0; v->rawlen = len; v->rawtype = (unsigned char)type;
+}
+static void sqj_key_set_raw(SqJVal *o, int idx, const char *p, int len, int type) {
+    if (o->t != 5 || idx < 0 || idx >= o->n) return;
+    free(o->keyraw[idx]); o->keyraw[idx] = (char *)malloc((size_t)len + 1);
+    if (len > 0) memcpy(o->keyraw[idx], p, (size_t)len);
+    o->keyraw[idx][len] = 0; o->keytype[idx] = (unsigned char)type;
 }
 static int sqj_json5_mode = 1;
 static void sqj_ws(const char **pp) {
@@ -3831,12 +3845,71 @@ static char *sqj_parse_str(const char **pp, int *outlen) {
     if (!b.data) { char *z = (char *)malloc(1); z[0] = 0; return z; }
     buf_putc(&b, 0); return b.data;
 }
+static int sqj_raw_str_type(const char *p, int len) {
+    int esc = 0;
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == '"' || c < 0x20) return 9;
+        if (c != '\\') continue;
+        esc = 1; i++;
+        if (i >= len) return 9;
+        char e = p[i];
+        if (e == 'u') { unsigned cp; if (i + 5 > len || !sqj_hex4(p + i + 1, &cp)) return 9; i += 4; }
+        else if (!strchr("\"\\/bfnrt", e)) return 9;
+    }
+    return esc ? 8 : 0;
+}
+static char *sqj_decode_raw_inner(const char *p, int len, int json5, int *outlen) {
+    int saved = sqj_json5_mode; sqj_json5_mode = json5;
+    Buf b; buf_init(&b); int i = 0, ok = 1;
+    while (i < len) {
+        unsigned char c = (unsigned char)p[i++];
+        if (c == '\\') {
+            if (i >= len) { ok = 0; break; }
+            char e = p[i++];
+            switch (e) {
+                case '"': case '\\': case '/': buf_putc(&b, e); break;
+                case '\'': if (json5) { buf_putc(&b, e); break; } ok = 0; break;
+                case 'b': buf_putc(&b, '\b'); break; case 'f': buf_putc(&b, '\f'); break;
+                case 'n': buf_putc(&b, '\n'); break; case 'r': buf_putc(&b, '\r'); break; case 't': buf_putc(&b, '\t'); break;
+                case 'v': if (json5) { buf_putc(&b, '\v'); break; } ok = 0; break;
+                case '0': if (json5) { buf_putc(&b, '\0'); break; } ok = 0; break;
+                case 'x': if (json5 && i + 2 <= len) { unsigned cp = 0; if (sqj_hex2(p + i, &cp)) { i += 2; sqj_utf8(&b, cp); break; } } ok = 0; break;
+                case '\n': if (json5) { if (i < len && p[i] == '\r') i++; break; } ok = 0; break;
+                case '\r': if (json5) { if (i < len && p[i] == '\n') i++; break; } ok = 0; break;
+                case 'u': {
+                    unsigned cp = 0; if (i + 4 <= len && sqj_hex4(p + i, &cp)) {
+                        i += 4;
+                        if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 <= len && p[i] == '\\' && p[i + 1] == 'u') {
+                            unsigned lo = 0; if (sqj_hex4(p + i + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); i += 6; }
+                        }
+                        sqj_utf8(&b, cp); break;
+                    }
+                    ok = 0; break;
+                }
+                default: ok = 0; break;
+            }
+            if (!ok) break;
+        } else if (c < 0x20 && !(json5 && (c == '\n' || c == '\r'))) { ok = 0; break; }
+        else buf_putc(&b, (char)c);
+    }
+    sqj_json5_mode = saved;
+    if (!ok) { free(b.data); return NULL; }
+    if (outlen) *outlen = (int)b.len;
+    if (!b.data) { char *z = (char *)malloc(1); z[0] = 0; return z; }
+    buf_putc(&b, 0); return b.data;
+}
 static SqJVal *sqj_parse_value(const char **pp);
 static int sqj_is_id_start(unsigned char c) { return isalpha(c) || c == '_' || c == '$' || c >= 0x80; }
 static int sqj_is_id_char(unsigned char c) { return isalnum(c) || c == '_' || c == '$' || c >= 0x80; }
 static SqJVal *sqj_parse_value(const char **pp) {
     sqj_ws(pp); const char *p = *pp;
-    if (*p == '"' || (sqj_json5_mode && *p == '\'')) { SqJVal *v = sqj_new(3); v->s = sqj_parse_str(pp, &v->slen); if (!v->s) { free(v); return NULL; } return v; }
+    if (*p == '"' || (sqj_json5_mode && *p == '\'')) {
+        const char *st = p + 1; SqJVal *v = sqj_new(3); v->s = sqj_parse_str(pp, &v->slen);
+        if (!v->s) { free(v); return NULL; }
+        int rl = (int)((*pp - 1) - st); if (rl > 0) { int rt = sqj_raw_str_type(st, rl); if (rt) sqj_set_raw(v, st, rl, rt); }
+        return v;
+    }
     if (*p == '[') {
         p++; SqJVal *v = sqj_new(4); sqj_ws(&p);
         if (*p == ']') { *pp = p + 1; return v; }
@@ -3854,8 +3927,12 @@ static SqJVal *sqj_parse_value(const char **pp) {
         if (*p == '}') { *pp = p + 1; return v; }
         for (;;) {
             sqj_ws(&p);
-            int kl = 0; char *k = NULL;
-            if (*p == '"' || (sqj_json5_mode && *p == '\'')) { k = sqj_parse_str(&p, &kl); }
+            int kl = 0, krawtype = 0; const char *krawp = NULL; int krawlen = 0;
+            char *k = NULL;
+            if (*p == '"' || (sqj_json5_mode && *p == '\'')) {
+                const char *kst = p + 1; k = sqj_parse_str(&p, &kl);
+                if (k) { krawp = kst; krawlen = (int)((p - 1) - kst); if (krawlen > 0) krawtype = sqj_raw_str_type(krawp, krawlen); }
+            }
             else if (sqj_json5_mode && sqj_is_id_start((unsigned char)*p)) {
                 const char *st = p; p++; while (sqj_is_id_char((unsigned char)*p)) p++;
                 kl = (int)(p - st); k = (char *)malloc((size_t)kl + 1); memcpy(k, st, (size_t)kl); k[kl] = 0;
@@ -3863,7 +3940,7 @@ static SqJVal *sqj_parse_value(const char **pp) {
             if (!k) { sqj_free(v); return NULL; }
             sqj_ws(&p); if (*p != ':') { free(k); sqj_free(v); return NULL; } p++;
             const char *q = p; SqJVal *it = sqj_parse_value(&q); if (!it) { free(k); sqj_free(v); return NULL; }
-            sqj_push(v, k, it); p = q; sqj_ws(&p);
+            sqj_push(v, k, it); if (krawtype) sqj_key_set_raw(v, v->n - 1, krawp, krawlen, krawtype); p = q; sqj_ws(&p);
             if (*p == ',') { p++; if (sqj_json5_mode) { sqj_ws(&p); if (*p == '}') { p++; break; } } continue; }
             if (*p == '}') { p++; break; }
             sqj_free(v); return NULL;
@@ -3874,7 +3951,7 @@ static SqJVal *sqj_parse_value(const char **pp) {
     if (!strncmp(p, "true", 4) && !sqj_is_id_char((unsigned char)p[4])) { SqJVal *v = sqj_new(1); v->b = 1; *pp = p + 4; return v; }
     if (!strncmp(p, "false", 5) && !sqj_is_id_char((unsigned char)p[5])) { *pp = p + 5; return sqj_new(1); }
     if (sqj_json5_mode && !strncmp(p, "Infinity", 8) && !sqj_is_id_char((unsigned char)p[8])) {
-        SqJVal *v = sqj_new(2); v->d = INFINITY; *pp = p + 8; return v;
+        SqJVal *v = sqj_new(2); v->d = INFINITY; sqj_set_raw(v, "9e999", 5, 5); *pp = p + 8; return v;
     }
     if (sqj_json5_mode && !strncmp(p, "NaN", 3) && !sqj_is_id_char((unsigned char)p[3])) {
         *pp = p + 3; return sqj_new(0);
@@ -3883,11 +3960,11 @@ static SqJVal *sqj_parse_value(const char **pp) {
         const char *q = p; int neg = 0;
         if (*q == '+' || *q == '-') { neg = (*q == '-'); if (*q == '+' && !sqj_json5_mode) return NULL; q++; }
         if (sqj_json5_mode && !strncmp(q, "Infinity", 8) && !sqj_is_id_char((unsigned char)q[8])) {
-            SqJVal *v = sqj_new(2); v->d = neg ? -INFINITY : INFINITY; *pp = q + 8; return v;
+            SqJVal *v = sqj_new(2); v->d = neg ? -INFINITY : INFINITY;
+            if (neg) sqj_set_raw(v, "-9e999", 6, 5); else sqj_set_raw(v, "9e999", 5, 5);
+            *pp = q + 8; return v;
         }
-        if (sqj_json5_mode && !strncmp(q, "NaN", 3) && !sqj_is_id_char((unsigned char)q[3])) {
-            *pp = q + 3; return sqj_new(0);
-        }
+        if (sqj_json5_mode && !strncmp(q, "NaN", 3) && !sqj_is_id_char((unsigned char)q[3])) return NULL;
         if (sqj_json5_mode && q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
             const char *h = q + 2; int hd = 0; unsigned long long uv = 0;
             while ((*h >= '0' && *h <= '9') || (*h >= 'a' && *h <= 'f') || (*h >= 'A' && *h <= 'F')) {
@@ -3896,6 +3973,8 @@ static SqJVal *sqj_parse_value(const char **pp) {
             }
             if (!hd || sqj_is_id_char((unsigned char)*h)) return NULL;
             SqJVal *v = sqj_new(2); v->isint = 1; v->i = neg ? -(long long)uv : (long long)uv; v->d = (double)v->i;
+            const char *rs = (p[0] == '+') ? p + 1 : p;
+            sqj_set_raw(v, rs, (int)(h - rs), 4);
             *pp = h; return v;
         }
         const char *digs = q; int intd = 0; while (*q >= '0' && *q <= '9') { q++; intd++; }
@@ -3917,10 +3996,20 @@ static SqJVal *sqj_parse_value(const char **pp) {
         char *num = (char *)malloc((size_t)(q - p) + 1); memcpy(num, p, (size_t)(q - p)); num[q - p] = 0;
         double d = strtod(num, NULL); free(num);
         SqJVal *v = sqj_new(2); v->d = d;
+        const char *rs = (p[0] == '+') ? p + 1 : p;
         if (!isreal) {
             char *num2 = (char *)malloc((size_t)(q - p) + 1); memcpy(num2, p, (size_t)(q - p)); num2[q - p] = 0;
             errno = 0; char *e2 = NULL; long long iv = strtoll(num2, &e2, 10);
-            if (errno == 0 && e2 && *e2 == 0) { v->isint = 1; v->i = iv; } free(num2);
+            if (errno == 0 && e2 && *e2 == 0) {
+                v->isint = 1; v->i = iv;
+                if (strcmp(num2, "-0") == 0) sqj_set_raw(v, "-0", 2, 3);
+            } else {
+                sqj_set_raw(v, rs, (int)(q - rs), 3);
+            }
+            free(num2);
+        } else {
+            int dot5 = had_dot && (!intd || !fracd);
+            sqj_set_raw(v, rs, (int)(q - rs), dot5 ? 6 : 5);
         }
         *pp = q; return v;
     }
@@ -4076,18 +4165,56 @@ static void sqj_dump_str(Buf *b, const char *s, int n) {
     }
     buf_putc(b, '"');
 }
+static void sqj_dump_json5_raw(Buf *b, const char *raw, int n) {
+    buf_putc(b, '"');
+    for (int i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c == '\\') {
+            if (i + 1 >= n) break;
+            char e = raw[++i];
+            if (e == 'x' && i + 2 < n) { buf_append(b, "\\u00"); buf_putc(b, raw[i + 1]); buf_putc(b, raw[i + 2]); i += 2; }
+            else if (e == 'v') buf_append(b, "\\u000b");
+            else if (e == '0') buf_append(b, "\\u0000");
+            else if (e == '\'') buf_putc(b, '\'');
+            else if (e == '\n' || e == '\r') { if (e == '\r' && i + 1 < n && raw[i + 1] == '\n') i++; }
+            else if (e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' || e == 'u') { buf_putc(b, '\\'); buf_putc(b, e); }
+            else buf_putc(b, e);
+        } else if (c == '"') buf_append(b, "\\\"");
+        else if (c < 0x20) { char z[8]; snprintf(z, sizeof(z), "\\u%04x", c); buf_append(b, z); }
+        else buf_putc(b, (char)c);
+    }
+    buf_putc(b, '"');
+}
+static void sqj_dump_float5_raw(Buf *b, const char *r, int n) {
+    int i = 0;
+    if (n > 0 && r[0] == '-') { buf_putc(b, '-'); i = 1; }
+    if (i >= n || r[i] == '.') buf_putc(b, '0');
+    for (int k = i; k < n; k++) {
+        char c = r[k];
+        buf_putc(b, c);
+        if (c == '.' && (k + 1 >= n || r[k + 1] == 'e' || r[k + 1] == 'E')) buf_putc(b, '0');
+    }
+}
 static void sqj_dump(Buf *b, const SqJVal *v) {
     if (!v || v->t == 0) { buf_append(b, "null"); return; }
     if (v->t == 1) { buf_append(b, v->b ? "true" : "false"); return; }
     if (v->t == 2) {
         char z[64];
+        if (v->raw && v->rawlen >= 0 && v->rawtype == 3) { buf_append_n(b, v->raw, v->rawlen); return; }
+        if (v->raw && v->rawlen >= 0 && v->rawtype == 5) { buf_append_n(b, v->raw, v->rawlen); return; }
+        if (v->raw && v->rawlen >= 0 && v->rawtype == 6) { sqj_dump_float5_raw(b, v->raw, v->rawlen); return; }
         if (v->isint) snprintf(z, sizeof(z), "%lld", v->i);
         else if (isnan(v->d)) { buf_append(b, "null"); return; }
         else if (isinf(v->d)) { buf_append(b, v->d < 0 ? "-9e999" : "9e999"); return; }
         else { snprintf(z, sizeof(z), "%.17g", v->d); if (!strchr(z, '.') && !strchr(z, 'e') && !strchr(z, 'E') && strcmp(z, "nan") && strcmp(z, "inf")) strcat(z, ".0"); }
         buf_append(b, z); return;
     }
-    if (v->t == 3) { sqj_dump_str(b, v->s ? v->s : "", v->slen); return; }
+    if (v->t == 3) {
+        if (v->raw && v->rawtype == 8) { buf_putc(b, '"'); if (v->rawlen > 0) buf_append_n(b, v->raw, v->rawlen); buf_putc(b, '"'); }
+        else if (v->raw && v->rawtype == 9) sqj_dump_json5_raw(b, v->raw, v->rawlen);
+        else sqj_dump_str(b, v->s ? v->s : "", v->slen);
+        return;
+    }
     if (v->t == 4) {
         buf_putc(b, '[');
         for (int i = 0; i < v->n; i++) { if (i) buf_putc(b, ','); sqj_dump(b, v->items[i]); }
@@ -4097,7 +4224,12 @@ static void sqj_dump(Buf *b, const SqJVal *v) {
     for (int i = 0; i < v->n; i++) {
         if (i) buf_putc(b, ',');
         const char *k = v->keys[i] ? v->keys[i] : "";
-        sqj_dump_str(b, k, (int)strlen(k)); buf_putc(b, ':'); sqj_dump(b, v->items[i]);
+        if (v->keyraw && v->keyraw[i] && v->keytype && v->keytype[i] == 8) {
+            buf_putc(b, '"'); int krl = (int)strlen(v->keyraw[i]); if (krl > 0) buf_append_n(b, v->keyraw[i], krl); buf_putc(b, '"');
+        } else if (v->keyraw && v->keyraw[i] && v->keytype && v->keytype[i] == 9) {
+            sqj_dump_json5_raw(b, v->keyraw[i], (int)strlen(v->keyraw[i]));
+        } else sqj_dump_str(b, k, (int)strlen(k));
+        buf_putc(b, ':'); sqj_dump(b, v->items[i]);
     }
     buf_putc(b, '}');
 }
@@ -4174,7 +4306,14 @@ static SqJVal *sqj_clone_val(const SqJVal *v) {
     if (!v) return NULL;
     SqJVal *n = sqj_new(v->t); n->isint = v->isint; n->i = v->i; n->d = v->d; n->b = v->b; n->rawtext = v->rawtext;
     if (v->t == 3) { n->s = (char *)malloc((size_t)v->slen + 1); if (v->slen) memcpy(n->s, v->s, (size_t)v->slen); n->s[v->slen] = 0; n->slen = v->slen; }
-    for (int i = 0; i < v->n; i++) { sqj_push(n, v->keys ? strdup(v->keys[i]) : NULL, sqj_clone_val(v->items[i])); if (n->t == 5 && v->keyraw) n->keyraw[i] = v->keyraw[i]; }
+    if (v->raw && v->rawlen >= 0) sqj_set_raw(n, v->raw, v->rawlen, v->rawtype);
+    for (int i = 0; i < v->n; i++) {
+        sqj_push(n, v->keys ? strdup(v->keys[i]) : NULL, sqj_clone_val(v->items[i]));
+        if (n->t == 5 && v->keytype && v->keytype[i]) {
+            if (v->keyraw && v->keyraw[i]) sqj_key_set_raw(n, i, v->keyraw[i], (int)strlen(v->keyraw[i]), v->keytype[i]);
+            else n->keytype[i] = v->keytype[i];
+        }
+    }
     return n;
 }
 static SqJVal *sqj_obj_get(SqJVal *o, const char *key, int *idxout) {
@@ -4183,7 +4322,7 @@ static SqJVal *sqj_obj_get(SqJVal *o, const char *key, int *idxout) {
     for (int i = 0; i < o->n; i++) if (o->keys[i] && !strcmp(o->keys[i], key)) { if (idxout) *idxout = i; return o->items[i]; }
     return NULL;
 }
-static void sqj_obj_append(SqJVal *o, char *key, SqJVal *val) { sqj_push(o, key, val); if (o->keyraw) o->keyraw[o->n - 1] = 1; }
+static void sqj_obj_append(SqJVal *o, char *key, SqJVal *val) { sqj_push(o, key, val); if (o->keytype) o->keytype[o->n - 1] = 10; }
 static int sqj_set_path(SqJVal *root, const char *path, SqJVal *val, int mode) {
     int n = 0; SqJPathSeg *segs = sqj_path_parse(path, &n);
     if (!segs) return 0;
@@ -4244,9 +4383,14 @@ static int sqj_remove_path(SqJVal *root, const char *path) {
         }
     } else if (cur->t == 5) {
         int ix = -1; if (sqj_obj_get(cur, last->key, &ix)) {
-            sqj_free(cur->items[ix]); free(cur->keys[ix]);
-            for (int i = ix; i < cur->n - 1; i++) { cur->items[i] = cur->items[i + 1]; cur->keys[i] = cur->keys[i + 1]; cur->keyraw[i] = cur->keyraw[i + 1]; }
+            sqj_free(cur->items[ix]); free(cur->keys[ix]); if (cur->keyraw) { free(cur->keyraw[ix]); cur->keyraw[ix] = NULL; }
+            for (int i = ix; i < cur->n - 1; i++) {
+                cur->items[i] = cur->items[i + 1]; cur->keys[i] = cur->keys[i + 1];
+                if (cur->keyraw) cur->keyraw[i] = cur->keyraw[i + 1];
+                if (cur->keytype) cur->keytype[i] = cur->keytype[i + 1];
+            }
             cur->n--;
+            if (cur->keyraw) cur->keyraw[cur->n] = NULL;
         }
     }
     sqj_path_segs_free(segs, n); return 1;
@@ -4299,12 +4443,12 @@ static SqJVal *sqjb_parse_str_payload(int type, const unsigned char *p, size_t s
         SqJVal *v = sqj_new(3); v->rawtext = type == 10;
         v->s = (char *)malloc(sz + 1); if (sz) memcpy(v->s, p, sz); v->s[sz] = 0; v->slen = (int)sz; return v;
     }
-    size_t cap = sz * 2 + 3; char *tmp = (char *)malloc(cap + 1);
-    tmp[0] = '"'; if (sz) memcpy(tmp + 1, p, sz); tmp[sz + 1] = '"'; tmp[sz + 2] = 0;
-    const char *q = tmp; char *out = sqj_parse_str(&q, NULL);
-    free(tmp);
-    if (!out) return sqj_new(3);
-    SqJVal *v = sqj_new(3); v->s = out; v->slen = (int)strlen(out); return v;
+    int dl = 0; char *out = sqj_decode_raw_inner((const char *)p, (int)sz, type == 9, &dl);
+    SqJVal *v = sqj_new(3);
+    if (!out) return v;
+    v->s = out; v->slen = dl;
+    sqj_set_raw(v, (const char *)p, (int)sz, type == 9 ? 9 : 8);
+    return v;
 }
 static SqJVal *sqjb_parse_rec(const unsigned char *p, size_t n, size_t *used, int depth) {
     if (depth > 1000) return NULL;
@@ -4317,13 +4461,17 @@ static SqJVal *sqjb_parse_rec(const unsigned char *p, size_t n, size_t *used, in
     else if (type == 3 || type == 4) {
         char *tmp = (char *)malloc(sz + 1); if (sz) memcpy(tmp, pl, sz); tmp[sz] = 0;
         v = sqj_new(2); char *ep = NULL; errno = 0;
-        long long iv = (type == 4 && (tmp[0] == '+' || (tmp[0] == '0' && (tmp[1] == 'x' || tmp[1] == 'X')))) ? strtoll(tmp, &ep, 0) : strtoll(tmp, &ep, 10);
+        long long iv = (type == 4 && (tmp[0] == '-' || tmp[0] == '+' || (tmp[0] == '0' && (tmp[1] == 'x' || tmp[1] == 'X')))) ? strtoll(tmp, &ep, 0) : strtoll(tmp, &ep, 10);
         if (ep && *ep == 0 && ep != tmp) { v->isint = 1; v->i = iv; v->d = (double)iv; }
         else { v->isint = 0; v->d = strtod(tmp, NULL); }
+        if (type == 4) sqj_set_raw(v, tmp, (int)sz, 4);
+        else sqj_set_raw(v, tmp, (int)sz, 3);
         free(tmp);
     } else if (type == 5 || type == 6) {
         char *tmp = (char *)malloc(sz + 1); if (sz) memcpy(tmp, pl, sz); tmp[sz] = 0;
-        v = sqj_new(2); v->isint = 0; v->d = strtod(tmp, NULL); v->i = (long long)v->d; free(tmp);
+        v = sqj_new(2); v->isint = 0; v->d = strtod(tmp, NULL); v->i = (long long)v->d;
+        sqj_set_raw(v, tmp, (int)sz, type == 6 ? 6 : 5);
+        free(tmp);
     } else if (type >= 7 && type <= 10) {
         v = sqjb_parse_str_payload(type, pl, sz);
     } else if (type == 11) {
@@ -4343,7 +4491,10 @@ static SqJVal *sqjb_parse_rec(const unsigned char *p, size_t n, size_t *used, in
             if (off >= sz) { sqj_free(k); sqj_free(v); return NULL; }
             val = sqjb_parse_rec(pl + off, sz - off, &u, depth + 1);
             if (!val || !u) { sqj_free(k); sqj_free(val); sqj_free(v); return NULL; }
-            off += u; sqj_push(v, k->s ? strdup(k->s) : strdup(""), val); sqj_free(k);
+            off += u; sqj_push(v, k->s ? strdup(k->s) : strdup(""), val);
+            if (k->rawtext) v->keytype[v->n - 1] = 10;
+            else if (k->raw && k->rawlen >= 0 && (k->rawtype == 8 || k->rawtype == 9)) sqj_key_set_raw(v, v->n - 1, k->raw, k->rawlen, k->rawtype);
+            sqj_free(k);
         }
         if (off != sz) { sqj_free(v); return NULL; }
     } else { return NULL; }
@@ -4371,9 +4522,14 @@ static void sqjb_enc(const SqJVal *v, Buf *out) {
     if (v->t == 1) { sqjb_puthdr(out, v->b ? 1 : 2, 0); return; }
     if (v->t == 2) {
         char z[64]; Buf t; buf_init(&t);
+        if (v->raw && v->rawlen >= 0 && (v->rawtype == 3 || v->rawtype == 4 || v->rawtype == 5 || v->rawtype == 6)) {
+            sqjb_puthdr(out, v->rawtype, (size_t)v->rawlen);
+            if (v->rawlen > 0) buf_append_n(out, v->raw, v->rawlen);
+            return;
+        }
         if (v->isint) { snprintf(z, sizeof(z), "%lld", v->i); sqjb_puthdr(out, 3, strlen(z)); buf_append(out, z); return; }
         if (isnan(v->d)) { sqjb_puthdr(out, 0, 0); return; }
-        if (isinf(v->d)) { sqjb_puthdr(out, 5, v->d < 0 ? 5 : 4); buf_append(out, v->d < 0 ? "-Inf" : "Inf"); return; }
+        if (isinf(v->d)) { const char *s = v->d < 0 ? "-9e999" : "9e999"; sqjb_puthdr(out, 5, strlen(s)); buf_append(out, s); return; }
         snprintf(z, sizeof(z), "%.17g", v->d);
         if (!strchr(z, '.') && !strchr(z, 'e') && !strchr(z, 'E')) strcat(z, ".0");
         sqjb_puthdr(out, 5, strlen(z)); buf_append(out, z); free(t.data); return;
@@ -4381,6 +4537,10 @@ static void sqjb_enc(const SqJVal *v, Buf *out) {
     if (v->t == 3) {
         Buf p; buf_init(&p);
         if (v->rawtext) { if (v->s && v->slen) buf_append_n(&p, v->s, v->slen); sqjb_puthdr(out, 10, p.len); }
+        else if (v->raw && v->rawlen >= 0 && (v->rawtype == 8 || v->rawtype == 9)) {
+            if (v->rawlen > 0) buf_append_n(&p, v->raw, v->rawlen);
+            sqjb_puthdr(out, v->rawtype, p.len);
+        }
         else if (sqj_str_needs_escape(v->s, v->slen)) { sqjb_dump_str_inner(&p, v->s, v->slen); sqjb_puthdr(out, 8, p.len); }
         else { if (v->s && v->slen) buf_append_n(&p, v->s, v->slen); sqjb_puthdr(out, 7, p.len); }
         if (p.len) buf_append_n(out, p.data, (int)p.len); free(p.data); return;
@@ -4392,7 +4552,9 @@ static void sqjb_enc(const SqJVal *v, Buf *out) {
     Buf p; buf_init(&p);
     for (int i = 0; i < v->n; i++) {
         SqJVal kv; memset(&kv, 0, sizeof(kv)); kv.t = 3; kv.s = v->keys ? v->keys[i] : ""; kv.slen = (int)strlen(kv.s);
-        kv.rawtext = (v->keyraw && v->keyraw[i]) ? 1 : 0;
+        unsigned char kt = (v->keytype && v->keytype[i]) ? v->keytype[i] : 0;
+        if (kt == 10) kv.rawtext = 1;
+        else if ((kt == 8 || kt == 9) && v->keyraw && v->keyraw[i]) { kv.raw = v->keyraw[i]; kv.rawlen = (int)strlen(v->keyraw[i]); kv.rawtype = kt; }
         sqjb_enc_child(&kv, &p); sqjb_enc_child(v->items[i], &p);
     }
     sqjb_puthdr(out, 12, p.len); if (p.len) buf_append_n(out, p.data, (int)p.len); free(p.data);
@@ -8412,24 +8574,77 @@ static void sqj_tvf_emit(SqTable *t, const SqVal *key, const SqJVal *v, long lon
     sqval_text(&r->vals[7], path, -1);
     sq_table_append(t, r);
 }
-static void sqj_tvf_tree_walk(SqTable *t, const SqJVal *v, const SqVal *key, const char *fullkey, const char *path, long long id, int has_parent, long long parent, long long *nextid) {
+static size_t sqjb_elem_size(const unsigned char *b, size_t n, size_t off, size_t *hdrpos, int *type, size_t *payload) {
+    if (off >= n) return 0;
+    size_t hp = 0, sz = 0; int ty = 0;
+    if (!sqjb_hdr(b + off, n - off, &hp, &ty, &sz)) return 0;
+    if (hdrpos) *hdrpos = hp;
+    if (type) *type = ty;
+    if (payload) *payload = sz;
+    return hp + sz;
+}
+static int sqjb_path_offsets(const SqJVal *root, const unsigned char *b, size_t n, SqJPathSeg *segs, int np, size_t *valout, size_t *entryout) {
+    size_t cur = 0, entry = 0; const SqJVal *v = root;
+    for (int i = 0; i < np; i++) {
+        size_t hp = 0; int ty = 0; size_t pay = 0;
+        if (!sqjb_elem_size(b, n, cur, &hp, &ty, &pay)) return 0;
+        size_t off = cur + hp; int found = 0;
+        if (v && v->t == 4 && segs[i].isidx && segs[i].idx >= 0 && segs[i].idx < v->n) {
+            for (int j = 0; j < v->n; j++) {
+                size_t chp = 0, cpay = 0; int cty = 0;
+                size_t csz = sqjb_elem_size(b, n, off, &chp, &cty, &cpay);
+                if (!csz) return 0;
+                if (j == segs[i].idx) { cur = off; entry = off; v = v->items[j]; found = 1; break; }
+                off += csz;
+            }
+        } else if (v && v->t == 5 && !segs[i].isidx) {
+            for (int j = 0; j < v->n; j++) {
+                size_t khp = 0, kpay = 0; int kty = 0;
+                size_t ksz = sqjb_elem_size(b, n, off, &khp, &kty, &kpay);
+                if (!ksz) return 0;
+                size_t voff = off + ksz, vhp = 0, vpay = 0; int vty = 0;
+                size_t vsz = sqjb_elem_size(b, n, voff, &vhp, &vty, &vpay);
+                if (!vsz) return 0;
+                if (v->keys[j] && segs[i].key && !strcmp(v->keys[j], segs[i].key)) {
+                    entry = off; cur = voff; v = v->items[j]; found = 1; break;
+                }
+                off = voff + vsz;
+            }
+        }
+        if (!found) return 0;
+    }
+    if (valout) *valout = cur;
+    if (entryout) *entryout = entry;
+    return 1;
+}
+static void sqj_tvf_tree_walk(SqTable *t, const SqJVal *v, const SqVal *key, const char *fullkey, const char *path, long long id, int has_parent, long long parent, const unsigned char *jb, size_t jblen, size_t valbase) {
     sqj_tvf_emit(t, key, v, id, has_parent, parent, fullkey, path);
     if (!v) return;
+    size_t hp = 0; int ty = 0; size_t pay = 0;
+    if (!sqjb_elem_size(jb, jblen, valbase, &hp, &ty, &pay)) return;
+    size_t off = valbase + hp;
     if (v->t == 4) {
         for (int i = 0; i < v->n; i++) {
+            size_t chp = 0, cpay = 0; int cty = 0;
+            size_t csz = sqjb_elem_size(jb, jblen, off, &chp, &cty, &cpay);
+            if (!csz) break;
             Buf fb; buf_init(&fb); sqj_tvf_idx_append(&fb, fullkey, i); buf_putc(&fb, 0);
             SqVal kv; sqval_int(&kv, i);
-            long long cid = ++(*nextid);
-            sqj_tvf_tree_walk(t, v->items[i], &kv, fb.data, fullkey, cid, 1, id, nextid);
-            sqval_free(&kv); free(fb.data);
+            sqj_tvf_tree_walk(t, v->items[i], &kv, fb.data, fullkey, (long long)off, 1, id, jb, jblen, off);
+            sqval_free(&kv); free(fb.data); off += csz;
         }
     } else if (v->t == 5) {
         for (int i = 0; i < v->n; i++) {
+            size_t khp = 0, kpay = 0; int kty = 0;
+            size_t ksz = sqjb_elem_size(jb, jblen, off, &khp, &kty, &kpay);
+            if (!ksz) break;
+            size_t voff = off + ksz, vhp = 0, vpay = 0; int vty = 0;
+            size_t vsz = sqjb_elem_size(jb, jblen, voff, &vhp, &vty, &vpay);
+            if (!vsz) break;
             Buf fb; buf_init(&fb); sqj_tvf_key_append(&fb, fullkey, v->keys[i] ? v->keys[i] : ""); buf_putc(&fb, 0);
             SqVal kv; sqval_text(&kv, v->keys[i] ? v->keys[i] : "", -1);
-            long long cid = ++(*nextid);
-            sqj_tvf_tree_walk(t, v->items[i], &kv, fb.data, fullkey, cid, 1, id, nextid);
-            sqval_free(&kv); free(fb.data);
+            sqj_tvf_tree_walk(t, v->items[i], &kv, fb.data, fullkey, (long long)off, 1, id, jb, jblen, voff);
+            sqval_free(&kv); free(fb.data); off = voff + vsz;
         }
     }
 }
@@ -8459,33 +8674,45 @@ static int sq_exec_tvf(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res,
     for (int i = 0; i < 8; i++) { t->cols[i].name = xstrdup(cn[i]); t->cols[i].type = xstrdup(ct[i]); sqval_null(&t->cols[i].def); }
     int rc = 0;
     if (a0.t == SQ_NULL || (has_path && a1.t == SQ_NULL)) { sqval_free(&a0); sqval_free(&a1); goto run; }
-    char *js = sqval_text_dup(&a0);
-    SqJVal *root = sqj_parse(js, (int)strlen(js), NULL); free(js);
+    SqJVal *root = sqj_load_val(&a0);
     if (!root) { sqval_free(&a0); sqval_free(&a1); sq_db_remove_table(db, tname); sq_throw_sql(vm, "malformed JSON"); return 0; }
+    Buf jb; buf_init(&jb); sqjb_enc(root, &jb);
+    const unsigned char *jbp = (const unsigned char *)(jb.data ? jb.data : ""); size_t jbn = jb.len;
     char *path = has_path ? sqval_text_dup(&a1) : xstrdup("$");
     const SqJVal *target = root; int found = 1;
     if (has_path) found = sqj_path(root, path, &target);
     if (found) {
+        int np = 0; SqJPathSeg *segs = has_path ? sqj_path_parse(path, &np) : NULL;
+        size_t valoff = 0, entryoff = 0; int haveoff = sqjb_path_offsets(root, jbp, jbn, segs, np, &valoff, &entryoff);
         if (!strcasecmp(s->tvf_name, "json_each")) {
-            if (target->t == 4) {
+            if (target->t == 4 && haveoff) {
+                size_t hp = 0, pay = 0; int ty = 0; sqjb_elem_size(jbp, jbn, valoff, &hp, &ty, &pay);
+                size_t off = valoff + hp;
                 for (int i = 0; i < target->n; i++) {
+                    size_t chp = 0, cpay = 0; int cty = 0; size_t csz = sqjb_elem_size(jbp, jbn, off, &chp, &cty, &cpay);
+                    if (!csz) break;
                     Buf fb; buf_init(&fb); sqj_tvf_idx_append(&fb, path, i); buf_putc(&fb, 0);
                     SqVal kv; sqval_int(&kv, i);
-                    sqj_tvf_emit(t, &kv, target->items[i], i + 1, 0, 0, fb.data, path);
-                    sqval_free(&kv); free(fb.data);
+                    sqj_tvf_emit(t, &kv, target->items[i], (long long)off, 0, 0, fb.data, path);
+                    sqval_free(&kv); free(fb.data); off += csz;
                 }
-            } else if (target->t == 5) {
+            } else if (target->t == 5 && haveoff) {
+                size_t hp = 0, pay = 0; int ty = 0; sqjb_elem_size(jbp, jbn, valoff, &hp, &ty, &pay);
+                size_t off = valoff + hp;
                 for (int i = 0; i < target->n; i++) {
+                    size_t khp = 0, kpay = 0; int kty = 0; size_t ksz = sqjb_elem_size(jbp, jbn, off, &khp, &kty, &kpay);
+                    if (!ksz) break;
+                    size_t voff = off + ksz, vhp = 0, vpay = 0; int vty = 0; size_t vsz = sqjb_elem_size(jbp, jbn, voff, &vhp, &vty, &vpay);
+                    if (!vsz) break;
                     Buf fb; buf_init(&fb); sqj_tvf_key_append(&fb, path, target->keys[i] ? target->keys[i] : ""); buf_putc(&fb, 0);
                     SqVal kv; sqval_text(&kv, target->keys[i] ? target->keys[i] : "", -1);
-                    sqj_tvf_emit(t, &kv, target->items[i], i + 1, 0, 0, fb.data, path);
-                    sqval_free(&kv); free(fb.data);
+                    sqj_tvf_emit(t, &kv, target->items[i], (long long)off, 0, 0, fb.data, path);
+                    sqval_free(&kv); free(fb.data); off = voff + vsz;
                 }
             } else {
-                sqj_tvf_emit(t, NULL, target, 0, 0, 0, path, path);
+                sqj_tvf_emit(t, NULL, target, haveoff ? (long long)entryoff : 0, 0, 0, path, path);
             }
         } else {
-            int np = 0; SqJPathSeg *segs = has_path ? sqj_path_parse(path, &np) : NULL;
             SqVal rootkey; int haskey = 0;
             char rootpath[512]; strncpy(rootpath, "$", sizeof(rootpath) - 1); rootpath[sizeof(rootpath)-1] = 0;
             if (np > 0) {
@@ -8501,13 +8728,14 @@ static int sq_exec_tvf(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res,
                 if (pb.data) { strncpy(rootpath, pb.data, sizeof(rootpath) - 1); rootpath[sizeof(rootpath)-1] = 0; }
                 free(pb.data);
             }
-            long long nextid = has_path ? 1 : 0;
-            sqj_tvf_tree_walk(t, target, haskey ? &rootkey : NULL, path, rootpath, nextid, 0, 0, &nextid);
+            long long rootid = has_path ? (long long)entryoff : 0;
+            size_t rootbase = has_path ? valoff : 0;
+            sqj_tvf_tree_walk(t, target, haskey ? &rootkey : NULL, path, rootpath, rootid, 0, 0, jbp, jbn, rootbase);
             if (haskey) sqval_free(&rootkey);
-            sqj_path_segs_free(segs, np);
         }
+        sqj_path_segs_free(segs, np);
     }
-    free(path); sqj_free(root);
+    free(jb.data); free(path); sqj_free(root);
     sqval_free(&a0); sqval_free(&a1);
 run:
     {

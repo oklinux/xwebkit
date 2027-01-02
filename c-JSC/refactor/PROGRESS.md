@@ -5390,3 +5390,13 @@
   - `json_quote(JSONB)` 解码后按文本 JSON 返回；JSONB 作为 JSON 函数入参可在 `->`/`->>`、补丁、pretty 等路径闭环。
 - 验证：O2 构建 `/tmp/w324_build6.log` RC=0、0 error（`error:` 计数 0）。新增 `/tmp/w324_probe.cjs` 34 项覆盖 JSONB 编码字节（对象/数组/标量/转义/TEXTRAW/INT/FLOAT）、解析、jsonb_* 读写补丁、json_valid、group/window jsonb 聚合、箭头与分派，与 Node v22.24 零 diff；`/tmp/w324_probe2.cjs` 18 项覆盖 json_array_insert 多参数/嵌套/越界/报错、JSONB 值参数、TEXTRAW 键值、json_quote、escape 往返，除“JSON 输入含 `\uXXXX` 转义时 JSONB 原始 TEXTJ 字节保留精确转义序列”一项（语义提取值 `bA` 相同，字节由原始 TEXTJ 变为规范化 TEXTRAW/UTF8）外全部零 diff。回归 w321_aggord、w323_probe 零 diff；三份基线 sha256 未变。
 - 遗留：JSONB 文本输入中的 `\uXXXX`/JSON5 转义目前先解码再编码，未逐字节保留 TEXTJ/TEXT5 原始转义序列（值语义与 json/jsonb 往返文本一致，仅 hex(jsonb(...)) 字节不同）；JSON5 非标准整数/浮点（如 `0x10`、`1.50`）经文本解析后按规范 INT/FLOAT 编码，不保留 INT5/FLOAT5 原样文本；对象键的原始转义序列未单独保留；FTS5/json_each 等既有遗留不变。
+
+## w325: node:sqlite JSONB 原文保留、Infinity/超大整数、JSONB 输入 json_each/json_tree 与字节偏移 id
+
+- `src/node_sqlite.inc.c` 11839→12067（+228）：
+  - JSONB 原文级保留：`SqJVal` 新增 `raw/rawlen/rawtype`（数值 3/4/5/6，字符串 8 TEXTJ/9 TEXT5），对象键由 `unsigned char *keyraw` 标记改为 `char **keyraw` + `unsigned char *keytype`（0 TEXT、8 TEXTJ、9 TEXT5、10 TEXTRAW），克隆/删除/编码/解码全链路同步维护。解析 JSON5/JSON 文本时记录源字符串内部原始字节并按“安全 TEXT / 合法 JSON 转义 TEXTJ / JSON5 扩展转义 TEXT5”分类；数值记录原始记法：`0x10`→INT5、`-.5`/`5.`/`5.e2`→FLOAT5、标准小数/指数→FLOAT 原始 token、`-0`→INT 原始 `-0`、`+2` 去加号规范 INT；超出 int64 的整数保留 INT 原始数字串（数值按 double 近似，hex/json 文本保留原文）。`jsonb()`/`jsonb_array()`/`jsonb_object()`/`jsonb_set()` 等及 `jsonb_patch` 往返不再丢失 `\uXXXX`、JSON5 `\xHH`/`\'`/`\v`/`\0`/续行、对象键转义、浮点/指数原始记法。
+  - JSONB/JSON 文本渲染：`json()` 对 TEXTJ 直接复用原始转义；对 TEXT5 按 SQLite 规则规范化（`\xHH`→`\u00HH` 保留十六进制大小写、`\v`→`\u000b`、`\0`→`\u0000`、`\'`→`'`、续行去除、原始 `"` 转 `\"`）；FLOAT5 转合法 JSON 文本（`.5`→`0.5`、`5.`→`5.0`、`5.e2`→`5.0e2`）；FLOAT/INT 原文直接输出，无 raw 时回退格式化。
+  - JSON5 边界修复：`Infinity`/`+Infinity`/`-Infinity` 按 SQLite 编码为 FLOAT `9e999`/`-9e999`（修正原 `Inf` 长度错位且导致 JSONB 解析失败）；`-NaN`/`+NaN` 报 malformed JSON，仅无符号 `NaN` 作为 null；`jsonb` 的 INF 解码与编码同步。
+  - `json_each()`/`json_tree()` 接受 JSONB BLOB 输入（改用 `sqj_load_val` 而非仅文本解析）；`id`/`parent` 列改为 JSONB 字节流真实偏移：对象成员 id 为键元素头偏移、数组元素为元素头偏移，`parent` 指向父容器自身 id，路径定位目标节点按子树偏移计算；json_tree 根节点带 path 时 id 取目标入口偏移（对象键偏移/数组元素偏移），子节点基于目标真实值偏移遍历。
+- 验证：O2 构建 `/tmp/w325_build5.log` RC=0、0 error。探针 `/tmp/w325_jbraw.cjs`、`/tmp/w325_numprobe.cjs`、`/tmp/w325_strprobe.cjs`、`/tmp/w325_more.cjs`、`/tmp/w325_edge.cjs`、`/tmp/w325_tvf.cjs`、`/tmp/w325_id2.cjs` 全部与 Node v22.24 零 diff（覆盖原始转义字节、数字 token、Infinity/NaN/超大整数、json_valid/error_position、TEXT5 到 JSON 文本转换、json_each/json_tree JSONB 输入与偏移 id）。回归 w324_probe、w324_probe2、w321_aggord、w323_probe 零 diff；三份基线 sha256 未变。
+- 遗留：`json_each`/`json_tree` 的 `path` 列仅在目标为节点自身路径时沿用既有语义；文本输入 JSON5 的对象键保留原始转义字节但未单独记录源引号类型；FTS5/json_each 既有遗留与无外层排序窗口行序等不变。
