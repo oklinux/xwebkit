@@ -239,6 +239,8 @@ typedef struct {
     unsigned long long fts_unidx;
     int fts_contentless;
     int fts_contentless_delete;
+    char *fts_content;
+    char *fts_content_rowid;
     int vocab;
     char *vocab_target;
     char *vocab_mode;
@@ -376,7 +378,7 @@ static VM *g_sqvm = NULL;
 static void sq_check_ast_release(void *p);
 static void sq_table_free(SqTable *t) {
     if (!t) return;
-    free(t->name); free(t->sql); free(t->vocab_target); free(t->vocab_mode);
+    free(t->name); free(t->sql); free(t->vocab_target); free(t->vocab_mode); free(t->fts_content); free(t->fts_content_rowid);
     for (int i = 0; i < t->ncol; i++) { free(t->cols[i].name); free(t->cols[i].type); free(t->cols[i].coll); free(t->cols[i].gen_expr); sq_check_ast_release(t->cols[i].gen_ast); sqval_free(&t->cols[i].def); }
     free(t->cols);
     for (int i = 0; i < t->ncons; i++) free(t->cons[i].cols);
@@ -397,7 +399,7 @@ static SqTable *sq_table_clone(const SqTable *t) {
     memset(n, 0, sizeof(*n));
     n->name = xstrdup(t->name); n->ncol = t->ncol; n->seq = t->seq;
     n->sql = t->sql ? xstrdup(t->sql) : NULL; n->order = t->order; n->temp = t->temp;
-    n->wr = t->wr; n->strict = t->strict; n->fts = t->fts; n->fts_porter = t->fts_porter; n->fts_trigram = t->fts_trigram; n->fts_trigram_cs = t->fts_trigram_cs; n->fts_trigram_rd = t->fts_trigram_rd; n->fts_ascii = t->fts_ascii; n->fts_rd = t->fts_rd; n->fts_has_cats = t->fts_has_cats; n->fts_cat_mask = t->fts_cat_mask; memcpy(n->fts_tchars, t->fts_tchars, sizeof(n->fts_tchars)); memcpy(n->fts_seps, t->fts_seps, sizeof(n->fts_seps)); n->n_fts_tchars = t->n_fts_tchars; n->n_fts_seps = t->n_fts_seps; n->fts_unidx = t->fts_unidx; n->fts_contentless = t->fts_contentless; n->fts_contentless_delete = t->fts_contentless_delete;
+    n->wr = t->wr; n->strict = t->strict; n->fts = t->fts; n->fts_porter = t->fts_porter; n->fts_trigram = t->fts_trigram; n->fts_trigram_cs = t->fts_trigram_cs; n->fts_trigram_rd = t->fts_trigram_rd; n->fts_ascii = t->fts_ascii; n->fts_rd = t->fts_rd; n->fts_has_cats = t->fts_has_cats; n->fts_cat_mask = t->fts_cat_mask; memcpy(n->fts_tchars, t->fts_tchars, sizeof(n->fts_tchars)); memcpy(n->fts_seps, t->fts_seps, sizeof(n->fts_seps)); n->n_fts_tchars = t->n_fts_tchars; n->n_fts_seps = t->n_fts_seps; n->fts_unidx = t->fts_unidx; n->fts_contentless = t->fts_contentless; n->fts_contentless_delete = t->fts_contentless_delete; n->fts_content = t->fts_content ? xstrdup(t->fts_content) : NULL; n->fts_content_rowid = t->fts_content_rowid ? xstrdup(t->fts_content_rowid) : NULL;
     n->vocab = t->vocab; n->vocab_target = t->vocab_target ? xstrdup(t->vocab_target) : NULL; n->vocab_mode = t->vocab_mode ? xstrdup(t->vocab_mode) : NULL;
     n->cols = (SqCol *)xmalloc(sizeof(SqCol) * (size_t)(n->ncol ? n->ncol : 1));
     memset(n->cols, 0, sizeof(SqCol) * (size_t)(n->ncol ? n->ncol : 1));
@@ -773,6 +775,89 @@ static void sq_table_append(SqTable *t, SqRow *r) {
         t->rows = (SqRow **)xrealloc(t->rows, sizeof(SqRow *) * (size_t)t->cap);
     }
     t->rows[t->nrow++] = r;
+}
+static void sq_throw_sql(VM *vm, const char *msg);
+/* ---------- FTS5 external content helpers ---------- */
+static SqTable *sq_fts_ext_ct(SqDb *db, SqTable *ft) {
+    if (!ft || !ft->fts || !ft->fts_content || !ft->fts_content[0]) return NULL;
+    return sq_find_table(db, ft->fts_content);
+}
+static int sq_fts_ext_rid_col(SqTable *ct, SqTable *ft) {
+    const char *nm = (ft->fts_content_rowid && ft->fts_content_rowid[0]) ? ft->fts_content_rowid : "rowid";
+    if (sq_is_rowid_name(nm)) return -2;
+    return sq_table_col(ct, nm);
+}
+static long long sq_fts_ext_rowid(SqTable *ct, int rc, SqRow *cr) {
+    if (rc == -2) return sq_row_rowid(ct, cr);
+    if (rc < 0 || !cr || cr->vals[rc].t == SQ_NULL) return 0;
+    return sqval_i64(&cr->vals[rc]);
+}
+static SqRow *sq_fts_ext_find(SqTable *ct, int rc, long long rid, int *oindex) {
+    if (!ct || rc < -2) return NULL;
+    for (int i = 0; i < ct->nrow; i++) {
+        if (!ct->rows[i]) continue;
+        if (sq_fts_ext_rowid(ct, rc, ct->rows[i]) == rid) { if (oindex) *oindex = i; return ct->rows[i]; }
+    }
+    return NULL;
+}
+static int sq_fts_ext_col(SqTable *ct, SqTable *ft, int ci) {
+    if (!ct || !ft || ci < 0 || ci >= ft->ncol) return -1;
+    return sq_table_col(ct, ft->cols[ci].name);
+}
+static SqRow *sq_fts_ext_for(SqDb *db, SqTable *ft, const SqRow *fr, int *rcout, int *found_out) {
+    SqTable *ct = sq_fts_ext_ct(db, ft);
+    if (found_out) *found_out = 0;
+    if (!ct || !fr) return NULL;
+    int rc = sq_fts_ext_rid_col(ct, ft);
+    if (rcout) *rcout = rc;
+    if (rc == -1) return NULL;
+    long long rid = sq_row_rowid(ft, (SqRow *)fr);
+    SqRow *cr = sq_fts_ext_find(ct, rc, rid, NULL);
+    if (cr && found_out) *found_out = 1;
+    return cr;
+}
+static int sq_fts_rebuild_ext(VM *vm, SqDb *db, SqTable *t) {
+    SqTable *ct = sq_fts_ext_ct(db, t);
+    if (!ct) {
+        char m[260]; snprintf(m, sizeof(m), "no such table: main.%s", t->fts_content ? t->fts_content : ""); sq_throw_sql(vm, m); return 0;
+    }
+    int rc = sq_fts_ext_rid_col(ct, t);
+    if (rc == -1) {
+        const char *nm = (t->fts_content_rowid && t->fts_content_rowid[0]) ? t->fts_content_rowid : "rowid";
+        char m[260]; snprintf(m, sizeof(m), "no such column: T.%s", nm); sq_throw_sql(vm, m); return 0;
+    }
+    int *map = (int *)xmalloc(sizeof(int) * (size_t)(t->ncol ? t->ncol : 1));
+    for (int i = 0; i < t->ncol; i++) {
+        map[i] = sq_fts_ext_col(ct, t, i);
+        if (map[i] < 0) {
+            char m[260]; snprintf(m, sizeof(m), "no such column: T.%s", t->cols[i].name ? t->cols[i].name : ""); free(map); sq_throw_sql(vm, m); return 0;
+        }
+    }
+    for (int i = 0; i < t->nrow; i++) if (t->rows[i]) sq_row_free(t->rows[i], t->ncol);
+    t->nrow = 0;
+    for (int ri = 0; ri < ct->nrow; ri++) {
+        SqRow *cr = ct->rows[ri]; if (!cr) continue;
+        long long rid = sq_fts_ext_rowid(ct, rc, cr);
+        SqRow *nr = sq_row_new(t->ncol);
+        nr->rowid = rid;
+        for (int ci = 0; ci < t->ncol; ci++) sqval_copy(&nr->vals[ci], &cr->vals[map[ci]]);
+        sq_table_append(t, nr);
+    }
+    free(map);
+    return 1;
+}
+static int sq_fts_ext_getcol(VM *vm, SqDb *db, SqTable *st, SqRow *row, int ci, SqVal *out) {
+    SqTable *ct = sq_fts_ext_ct(db, st);
+    if (!ct) { char m[260]; snprintf(m, sizeof(m), "no such table: main.%s", st->fts_content ? st->fts_content : ""); sq_throw_sql(vm, m); return 0; }
+    int rc = sq_fts_ext_rid_col(ct, st);
+    if (rc == -1) { const char *nm = (st->fts_content_rowid && st->fts_content_rowid[0]) ? st->fts_content_rowid : "rowid"; char m[260]; snprintf(m, sizeof(m), "no such column: T.%s", nm); sq_throw_sql(vm, m); return 0; }
+    int sci = sq_fts_ext_col(ct, st, ci);
+    if (sci < 0) { char m[260]; snprintf(m, sizeof(m), "no such column: T.%s", (ci >= 0 && ci < st->ncol && st->cols[ci].name) ? st->cols[ci].name : ""); sq_throw_sql(vm, m); return 0; }
+    long long rid = sq_row_rowid(st, row);
+    SqRow *cr = sq_fts_ext_find(ct, rc, rid, NULL);
+    if (!cr) { char m[300]; snprintf(m, sizeof(m), "fts5: missing row %lld from content table 'main'.'%s'", rid, ct->name); sq_throw_sql(vm, m); return 0; }
+    sqval_copy(out, &cr->vals[sci]);
+    return 1;
 }
 static void sq_ensure_sequence(SqDb *db) {
     if (!db || sq_find_table(db, "sqlite_sequence")) return;
@@ -1626,6 +1711,15 @@ struct SqExpr {
     SqExpr *filter;
     char *coll; /* COLLATE clause attached to this expression */
 };
+static int sq_expr_has_match(SqExpr *e) {
+    if (!e) return 0;
+    if (e->kind == EX_LIKE && e->op == 2) return 1;
+    if (sq_expr_has_match(e->a) || sq_expr_has_match(e->b) || sq_expr_has_match(e->c)) return 1;
+    for (int i = 0; i < e->nargs; i++) if (sq_expr_has_match(e->args[i])) return 1;
+    for (int i = 0; i < e->ncase; i++) if (sq_expr_has_match(e->when_e ? e->when_e[i] : NULL) || sq_expr_has_match(e->then_e ? e->then_e[i] : NULL)) return 1;
+    if (sq_expr_has_match(e->else_e)) return 1;
+    return 0;
+}
 static SqExpr *sq_expr_new(int kind) {
     SqExpr *e = (SqExpr *)xmalloc(sizeof(SqExpr)); memset(e, 0, sizeof(*e)); e->kind = kind; return e;
 }
@@ -1791,6 +1885,8 @@ typedef struct SqStmt {
     int n_fts_tchars, n_fts_seps;
     int fts_contentless;
     int fts_contentless_delete;
+    char *fts_content;
+    char *fts_content_rowid;
     int create_vocab;
     char *vocab_target;
     char *vocab_mode;
@@ -2667,7 +2763,7 @@ static void sq_stmt_free(SqStmt *s) {
     for (int i = 0; i < s->nfks; i++) { free(s->fks[i].name); for (int k = 0; k < s->fks[i].nfrom; k++) free(s->fks[i].from[k]); free(s->fks[i].from); free(s->fks[i].ref_table); for (int k = 0; k < s->fks[i].nto; k++) free(s->fks[i].to[k]); free(s->fks[i].to); }
     free(s->fks);
     free(s->cunidx);
-    free(s->vocab_target); free(s->vocab_mode);
+    free(s->vocab_target); free(s->vocab_mode); free(s->fts_content); free(s->fts_content_rowid);
     for (int i = 0; i < s->nset; i++) { free(s->set_cols[i]); sq_expr_free(s->set_exprs[i]); }
     free(s->set_cols); free(s->set_exprs);
     for (int i = 0; i < s->nfrom; i++) { free(s->from_tables[i]); free(s->from_aliases[i]); }
@@ -3313,15 +3409,22 @@ static SqStmt *sq_parse_stmt(SqParser *p) {
                         }
                         if (s->create_fts && sq_cur(p)->kind == SQ_TK_ID && sq_cur(p)->s && sq_is_ch(sq_peek(p,1), "=")) {
                             const char *onm = sq_cur(p)->s;
-                            if (!strcasecmp(onm, "content") || !strcasecmp(onm, "contentless_delete")) {
+                            if (!strcasecmp(onm, "content") || !strcasecmp(onm, "contentless_delete") || !strcasecmp(onm, "content_rowid")) {
                                 sq_next(p); sq_next(p);
                                 int ival = 0;
                                 const char *sv = NULL;
                                 if (sq_cur(p)->kind == SQ_TK_INT) ival = (int)sq_cur(p)->i;
                                 else if (sq_cur(p)->kind == SQ_TK_STR || sq_cur(p)->kind == SQ_TK_ID) sv = sq_cur(p)->s;
-                                if (sv) ival = atoi(sv);
-                                if (!strcasecmp(onm, "content")) s->fts_contentless = (!sv || !sv[0]) ? 1 : 0;
-                                else s->fts_contentless_delete = ival ? 1 : 0;
+                                if (!strcasecmp(onm, "content_rowid")) {
+                                    free(s->fts_content_rowid); s->fts_content_rowid = sv ? xstrdup(sv) : NULL;
+                                } else {
+                                    if (sv) ival = atoi(sv);
+                                    if (!strcasecmp(onm, "content")) {
+                                        free(s->fts_content); s->fts_content = NULL;
+                                        if (sv && sv[0]) { s->fts_contentless = 0; s->fts_content = xstrdup(sv); }
+                                        else s->fts_contentless = 1;
+                                    } else s->fts_contentless_delete = ival ? 1 : 0;
+                                }
                                 sq_next(p);
                             }
                         }
@@ -5564,6 +5667,11 @@ static int sq_eval_func_builtin(SqEval *ctx, SqExpr *e, SqVal *out) {
             free(ws); sqval_real(out, sc); return 1;
         }
         if (ft->fts_contentless) { sqval_null(out); return 1; }
+        SqTable *ect = NULL; SqRow *ecrow = NULL; int erc = -3;
+        if (ft->fts_content && ft->fts_content[0]) {
+            ect = sq_fts_ext_ct(ctx->db, ft);
+            if (ect) { erc = sq_fts_ext_rid_col(ect, ft); if (erc != -1) ecrow = sq_fts_ext_find(ect, erc, sq_row_rowid((SqTable *)ft, (SqRow *)fr), NULL); }
+        }
         int ci = 0, ci_raw = 0;
         {
             SqVal cv; if (!sq_eval(ctx, e->args[1], &cv)) return 0;
@@ -5584,6 +5692,7 @@ static int sq_eval_func_builtin(SqEval *ctx, SqExpr *e, SqVal *out) {
             sq_fts_set_tokenizer(ft);
             for (int k = 0; k + ci < ft->ncol && k < ft->ncol; k++) {
                 const SqVal *vv = &fr->vals[k];
+                if (ecrow) { int sci = sq_fts_ext_col(ect, (SqTable *)ft, k); if (sci >= 0) vv = &ecrow->vals[sci]; }
                 if (vv->t != SQ_TEXT || !vv->s || !vv->s[0]) continue;
                 SqHlRange tr[256];
                 int tnr = sq_fts_hl_ranges(ft, k, vv->s, tr, 256);
@@ -5614,6 +5723,7 @@ static int sq_eval_func_builtin(SqEval *ctx, SqExpr *e, SqVal *out) {
             max_tok = (nv.t == SQ_NULL) ? 64 : sqval_i64(&nv); sqval_free(&nv);
         }
         const SqVal *v = &fr->vals[ci];
+        if (ecrow) { int sci = sq_fts_ext_col(ect, (SqTable *)ft, ci); if (sci >= 0) v = &ecrow->vals[sci]; }
         char *txt = v->t == SQ_TEXT ? xstrdup(v->s ? v->s : "") : sqval_text_dup(v);
         Buf hb; buf_init(&hb);
         sq_fts_set_tokenizer(ft);
@@ -8379,6 +8489,8 @@ static int sq_eval(SqEval *ctx, SqExpr *e, SqVal *out) {
                         return 1;
                     }
                     if (found < ctx->nsources && ctx->tables[found]->fts_contentless) { sqval_null(out); return 1; }
+                    if (found < ctx->nsources && ctx->tables[found]->fts && ctx->tables[found]->fts_content && ctx->tables[found]->fts_content[0])
+                        return sq_fts_ext_getcol(vm, ctx->db, ctx->tables[found], ctx->row, fci, out);
                     sqval_copy(out, &ctx->row->vals[foff + fci]);
                     if ((!e->table || e->star_merge) && ctx->nmerge > 0) {
                         for (int mk = 0; mk < ctx->nmerge; mk++) {
@@ -8400,7 +8512,9 @@ static int sq_eval(SqEval *ctx, SqExpr *e, SqVal *out) {
                     return 1;
                 }
                 if (ci < 0) matched_here = 0;
-                else { if (!ctx->row) { sqval_null(out); return 1; } if (ctx->table->fts_contentless) { sqval_null(out); return 1; } sqval_copy(out, &ctx->row->vals[ci]); return 1; }
+                else { if (!ctx->row) { sqval_null(out); return 1; } if (ctx->table->fts_contentless) { sqval_null(out); return 1; }
+                    if (ctx->table->fts && ctx->table->fts_content && ctx->table->fts_content[0]) return sq_fts_ext_getcol(vm, ctx->db, ctx->table, ctx->row, ci, out);
+                    sqval_copy(out, &ctx->row->vals[ci]); return 1; }
             }
             if (!matched_here && ctx->outer) return sq_eval(ctx->outer, e, out);
             char m[240];
@@ -8498,6 +8612,13 @@ static int sq_eval(SqEval *ctx, SqExpr *e, SqVal *out) {
                 if (colonly) snprintf(g_sq_fts_col, sizeof(g_sq_fts_col), "%s", colonly); else g_sq_fts_col[0] = 0;
                 g_sq_fts_tab = ft; g_sq_fts_row = ctx->row;
                 int r = sq_fts_row_match(ft, ctx->row, qs, colonly);
+                if (r && ft->fts_content && ft->fts_content[0]) {
+                    SqTable *ect = sq_fts_ext_ct(ctx->db, ft);
+                    if (!ect) { free(qs); sqval_free(&b); char mm[260]; snprintf(mm, sizeof(mm), "no such table: main.%s", ft->fts_content); return sq_eval_error(vm, mm); }
+                    int erc = sq_fts_ext_rid_col(ect, ft);
+                    long long erid = sq_row_rowid(ft, ctx->row);
+                    if (erc == -1 || !sq_fts_ext_find(ect, erc, erid, NULL)) { free(qs); sqval_free(&b); char mm[300]; snprintf(mm, sizeof(mm), "fts5: missing row %lld from content table 'main'.'%s'", erid, ect->name); return sq_eval_error(vm, mm); }
+                }
                 if (e->neg) r = !r;
                 free(qs); sqval_free(&b); sqval_int(out, r); return 1;
             }
@@ -8668,7 +8789,7 @@ static void sq_table_restore_fts(SqTable *t) {
         t->fts_ascii = ast->fts_ascii; t->fts_rd = ast->fts_rd; t->fts_has_cats = ast->fts_has_cats; t->fts_cat_mask = ast->fts_cat_mask;
         memcpy(t->fts_tchars, ast->fts_tchars, sizeof(t->fts_tchars)); memcpy(t->fts_seps, ast->fts_seps, sizeof(t->fts_seps));
         t->n_fts_tchars = ast->n_fts_tchars; t->n_fts_seps = ast->n_fts_seps;
-        t->fts_contentless = ast->fts_contentless; t->fts_contentless_delete = ast->fts_contentless_delete;
+        t->fts_contentless = ast->fts_contentless; t->fts_contentless_delete = ast->fts_contentless_delete; free(t->fts_content); free(t->fts_content_rowid); t->fts_content = ast->fts_content ? xstrdup(ast->fts_content) : NULL; t->fts_content_rowid = ast->fts_content_rowid ? xstrdup(ast->fts_content_rowid) : NULL;
         for (int i = 0; i < ast->ncols && i < 63; i++) if (ast->cunidx[i]) t->fts_unidx |= (1ULL << i);
     }
     if (!ast && p0) { }
@@ -9451,6 +9572,7 @@ static int sq_exec_select(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *r
     if (sq_expr_has_agg(db, s->having)) anyagg = 1;
     for (int i = 0; i < s->norder && !anyagg; i++) if (sq_expr_has_agg(db, s->order[i].e)) anyagg = 1;
     SqRow **filtered = NULL; int nf = 0, fcap = 0;
+    SqRow **extrows = NULL; int extn = 0;
     struct SqWinCol *wincols = NULL; int nwin = 0;
     SqGroup *groups = NULL; int ng = 0, gcap = 0;
     SqExpr **gexpr = NULL;
@@ -9469,6 +9591,35 @@ static int sq_exec_select(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *r
         SqVal w; if (s->where) { if (!sq_eval(&ctx, s->where, &w)) goto fail; int tr = sqval_truth(&w); sqval_free(&w); if (tr) filtered[nf++] = NULL; }
         else filtered[nf++] = NULL;
     } else if (!joined) {
+        if (tbl->fts && tbl->fts_content && tbl->fts_content[0] && !sq_expr_has_match(s->where)) {
+            SqTable *ct = sq_fts_ext_ct(db, tbl);
+            if (!ct) { char mm[260]; snprintf(mm, sizeof(mm), "no such table: main.%s", tbl->fts_content); sq_throw_sql(vm, mm); goto fail; }
+            int erc = sq_fts_ext_rid_col(ct, tbl);
+            if (erc == -1) { const char *nm = (tbl->fts_content_rowid && tbl->fts_content_rowid[0]) ? tbl->fts_content_rowid : "rowid"; char mm[260]; snprintf(mm, sizeof(mm), "no such column: T.%s", nm); sq_throw_sql(vm, mm); goto fail; }
+            int *emap = (int *)xmalloc(sizeof(int) * (size_t)(tbl->ncol ? tbl->ncol : 1));
+            for (int i = 0; i < tbl->ncol; i++) {
+                emap[i] = sq_fts_ext_col(ct, tbl, i);
+                if (emap[i] < 0) { char mm[260]; snprintf(mm, sizeof(mm), "no such column: T.%s", tbl->cols[i].name ? tbl->cols[i].name : ""); free(emap); sq_throw_sql(vm, mm); goto fail; }
+            }
+            extrows = (SqRow **)xmalloc(sizeof(SqRow *) * (size_t)(ct->nrow > 0 ? ct->nrow : 1));
+            fcap = ct->nrow > 0 ? ct->nrow : 1;
+            filtered = (SqRow **)xmalloc(sizeof(SqRow *) * (size_t)fcap);
+            for (int ri = 0; ri < ct->nrow; ri++) {
+                SqRow *cr = ct->rows[ri]; if (!cr) continue;
+                SqRow *nr = sq_row_new(tbl->ncol);
+                nr->rowid = sq_fts_ext_rowid(ct, erc, cr);
+                for (int ci = 0; ci < tbl->ncol; ci++) sqval_copy(&nr->vals[ci], &cr->vals[emap[ci]]);
+                ctx.row = nr; ctx.grows = NULL; ctx.ngrows = 0;
+                if (s->where) {
+                    SqVal w; if (!sq_eval(&ctx, s->where, &w)) { free(emap); sq_row_free(nr, tbl->ncol); goto fail; }
+                    int tr = sqval_truth(&w); sqval_free(&w);
+                    if (!tr) { sq_row_free(nr, tbl->ncol); continue; }
+                }
+                extrows[extn++] = nr;
+                filtered[nf++] = nr;
+            }
+            free(emap);
+        } else {
         fcap = tbl->nrow > 0 ? tbl->nrow : 1;
         filtered = (SqRow **)xmalloc(sizeof(SqRow *) * (size_t)fcap);
         for (int ri = 0; ri < tbl->nrow; ri++) {
@@ -9480,6 +9631,7 @@ static int sq_exec_select(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *r
             }
             if (nf + 1 > fcap) { fcap = fcap ? fcap * 2 : 16; filtered = (SqRow **)xrealloc(filtered, sizeof(SqRow *) * (size_t)fcap); }
             filtered[nf++] = tbl->rows[ri];
+        }
         }
     } else {
         /* build joined combinations iteratively */
@@ -9747,6 +9899,7 @@ static int sq_exec_select(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *r
     }
     free(groups);
     if (joined) { for (int i = 0; i < nf; i++) if (filtered[i]) sq_row_free(filtered[i], totalcols); }
+    if (extrows) { for (int i = 0; i < extn; i++) sq_row_free(extrows[i], tbl->ncol); free(extrows); }
     free(filtered);
     for (int wi = 0; wi < nwin; wi++) { for (int k = 0; k < wincols[wi].n; k++) sqval_free(&wincols[wi].vals[k]); free(wincols[wi].vals); }
     free(wincols);
@@ -9759,6 +9912,7 @@ fail:
     for (int g = 0; g < ng; g++) { if (groups[g].keys) { for (int gi = 0; gi < s->ngroup; gi++) sqval_free(&groups[g].keys[gi]); free(groups[g].keys); } free(groups[g].rows); }
     free(groups);
     if (joined) { for (int i = 0; i < nf; i++) if (filtered[i]) sq_row_free(filtered[i], totalcols); }
+    if (extrows) { for (int i = 0; i < extn; i++) sq_row_free(extrows[i], tbl->ncol); free(extrows); }
     free(filtered);
     for (int wi = 0; wi < nwin; wi++) { for (int k = 0; k < wincols[wi].n; k++) sqval_free(&wincols[wi].vals[k]); free(wincols[wi].vals); }
     free(wincols);
@@ -11772,6 +11926,9 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
             if (!db->tx) sq_db_save(db);
             return 1;
         }
+        if (s->create_fts && s->fts_content && s->fts_content[0] && s->fts_contentless_delete) {
+            sq_throw_sql(vm, "contentless_delete=1 requires a contentless table"); return 0;
+        }
         if (s->create_vocab) {
             if (s->vocab_argc != 2 || !s->vocab_target || !s->vocab_mode) { sq_throw_sql(vm, "wrong number of vtable arguments"); return 0; }
             if (strcasecmp(s->vocab_mode, "row") && strcasecmp(s->vocab_mode, "col") && strcasecmp(s->vocab_mode, "instance")) {
@@ -11798,7 +11955,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
         SqTable *t = sq_add_table(db, s->table);
         t->sql = s->src_sql ? sq_norm_ddl_sql(s->src_sql) : NULL; t->order = ++db->schema_seq; t->temp = s->create_temp; if (t->temp) db->temp_used = 1;
         t->wr = s->create_without_rowid; t->strict = s->create_strict;
-        if (s->create_fts) { t->fts = 1; t->fts_porter = s->fts_porter; t->fts_trigram = s->fts_trigram; t->fts_trigram_cs = s->fts_trigram_cs; t->fts_trigram_rd = s->fts_trigram_rd; t->fts_ascii = s->fts_ascii; t->fts_rd = s->fts_rd; t->fts_has_cats = s->fts_has_cats; t->fts_cat_mask = s->fts_cat_mask; memcpy(t->fts_tchars, s->fts_tchars, sizeof(t->fts_tchars)); memcpy(t->fts_seps, s->fts_seps, sizeof(t->fts_seps)); t->n_fts_tchars = s->n_fts_tchars; t->n_fts_seps = s->n_fts_seps; t->fts_contentless = s->fts_contentless; t->fts_contentless_delete = s->fts_contentless_delete; for (int fi = 0; fi < s->ncols && fi < 63; fi++) if (s->cunidx && s->cunidx[fi]) t->fts_unidx |= (1ULL << fi); }
+        if (s->create_fts) { t->fts = 1; t->fts_porter = s->fts_porter; t->fts_trigram = s->fts_trigram; t->fts_trigram_cs = s->fts_trigram_cs; t->fts_trigram_rd = s->fts_trigram_rd; t->fts_ascii = s->fts_ascii; t->fts_rd = s->fts_rd; t->fts_has_cats = s->fts_has_cats; t->fts_cat_mask = s->fts_cat_mask; memcpy(t->fts_tchars, s->fts_tchars, sizeof(t->fts_tchars)); memcpy(t->fts_seps, s->fts_seps, sizeof(t->fts_seps)); t->n_fts_tchars = s->n_fts_tchars; t->n_fts_seps = s->n_fts_seps; t->fts_contentless = s->fts_contentless; t->fts_contentless_delete = s->fts_contentless_delete; t->fts_content = s->fts_content ? xstrdup(s->fts_content) : NULL; t->fts_content_rowid = s->fts_content_rowid ? xstrdup(s->fts_content_rowid) : NULL; for (int fi = 0; fi < s->ncols && fi < 63; fi++) if (s->cunidx && s->cunidx[fi]) t->fts_unidx |= (1ULL << fi); }
         t->ncol = s->ncols;
         t->cols = (SqCol *)sq_calloc((size_t)(t->ncol ? t->ncol : 1), sizeof(SqCol));
         for (int i = 0; i < t->ncol; i++) {
@@ -12149,7 +12306,16 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
             }
             SqVal cmd; if (!sq_eval(&ctx, s->iexprs[0][0], &cmd)) return 0;
             char *cs = sqval_text_dup(&cmd); sqval_free(&cmd);
-            if (!strcasecmp(cs, "delete")) {
+            if (!strcasecmp(cs, "delete-all")) {
+                if (!t->fts_contentless && !(t->fts_content && t->fts_content[0])) {
+                    free(cs); sq_throw_sql(vm, "'delete-all' may only be used with a contentless or external content fts5 table"); return 0;
+                }
+                for (int ri = 0; ri < t->nrow; ri++) if (t->rows[ri]) sq_row_free(t->rows[ri], t->ncol);
+                t->nrow = 0;
+                free(cs); db->last_changes = 1; db->total_changes += 1; db->last_insert_rowid = 0;
+                if (!db->tx) sq_db_save(db);
+                return sq_bind_finish(vm, bind);
+            } else if (!strcasecmp(cs, "delete")) {
                 if (t->fts_contentless && t->fts_contentless_delete) { free(cs); sq_throw_sql(vm, "'delete' may not be used with a contentless_delete=1 table"); return 0; }
                 long long rid = 0;
                 if (s->nic >= 2) { SqVal rv; if (!sq_eval(&ctx, s->iexprs[0][1], &rv)) { free(cs); return 0; } rid = sqval_i64(&rv); sqval_free(&rv); }
@@ -12163,7 +12329,14 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
                 return sq_bind_finish(vm, bind);
             } else if (!strcasecmp(cs, "rebuild")) {
                 if (t->fts_contentless) { free(cs); sq_throw_sql(vm, "'rebuild' may not be used with a contentless fts5 table"); return 0; }
-                free(cs); db->last_changes = 0; return sq_bind_finish(vm, bind);
+                free(cs);
+                if (t->fts_content && t->fts_content[0]) {
+                    if (!sq_fts_rebuild_ext(vm, db, t)) return 0;
+                    db->last_changes = 1; db->total_changes += 1;
+                    if (!db->tx) sq_db_save(db);
+                    return sq_bind_finish(vm, bind);
+                }
+                db->last_changes = 0; return sq_bind_finish(vm, bind);
             } else if (!strcasecmp(cs, "optimize") || !strcasecmp(cs, "integrity-check") || !strcasecmp(cs, "merge")) {
                 free(cs); db->last_changes = 0; return sq_bind_finish(vm, bind);
             }
