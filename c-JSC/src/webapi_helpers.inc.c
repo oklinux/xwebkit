@@ -7886,6 +7886,10 @@ static void rs_maybe_pull(VM *vm, Value rsv) {
         promise_attach_ex(vm, pr.u.o, onF, onR, 0);
     } else {
         obj_set(rsv.u.o, "__rs_pulling", v_bool(0));
+        if (value_to_bool(get_property(vm, rsv, "__rs_pull_again"))) {
+            obj_set(rsv.u.o, "__rs_pull_again", v_bool(0));
+            rs_maybe_pull(vm, rsv);
+        }
     }
 }
 static Value rs_new_ex2(VM *vm, Value source, double hwm, Value size_alg, int is_byte, double auto_alloc, int read_auto) {

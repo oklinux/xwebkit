@@ -295,6 +295,7 @@ static Value atob_val(VM *vm, Value v) {
     free(clean);
     return v_str_take(buf_take(&b));
 }
+static void rs_maybe_pull(VM *vm, Value rsv);
 static Value make_typed_array(VM *vm, int id, int argc, Value *argv);
 static int ta_view_set_num(Obj *ta, int idx, double d);
 static int dv_parse_bigint_u64(Value val, uint64_t *out);
@@ -2739,23 +2740,153 @@ static int body_bytes_ptr(VM *vm, Value obj, const unsigned char **out, size_t *
     }
     return 1;
 }
+static void body_sink_finish(VM *vm, Value rsv, int ok, Value err) {
+    Value owner = get_property(vm, rsv, "__bodySink");
+    if (owner.t != V_OBJ || !owner.u.o) return;
+    obj_set(rsv.u.o, "__bodySink", v_null());
+    Value pend = get_property(vm, owner, "__bodyPendingPromise");
+    obj_set(owner.u.o, "__bodyPendingPromise", v_null());
+    obj_set(owner.u.o, "__bodyPend", v_bool(0));
+    if (!ok) {
+        if (pend.t == V_OBJ && pend.u.o && pend.u.o->type == OBJ_PROMISE) promise_settle(vm, pend.u.o, 2, err);
+        else obj_set(owner.u.o, "__bodyError", err);
+        return;
+    }
+    Buf sb; buf_init(&sb);
+    Value chunks = get_property(vm, owner, "__bodyChunks");
+    if (chunks.t == V_OBJ && chunks.u.o && chunks.u.o->type == OBJ_ARRAY) {
+        Obj *ca = chunks.u.o;
+        for (int i = 0; i < ca->len; i++) {
+            if (!blob_append_part(vm, &sb, ca->items[i])) { free(sb.data); return; }
+        }
+    }
+    Value blb = blob_new_from_bytes(vm, (const unsigned char *)(sb.data ? sb.data : ""), sb.len, "");
+    obj_set(owner.u.o, "__bodyBlob", blb);
+    obj_set(owner.u.o, "__body", blob_body_string(vm, blb));
+    if (pend.t != V_OBJ || !pend.u.o || pend.u.o->type != OBJ_PROMISE) { free(sb.data); return; }
+    Value kv = get_property(vm, owner, "__bodyKind");
+    const char *kind = (kv.t == V_STR && kv.u.s) ? kv.u.s : "text";
+    if (!strcmp(kind, "text")) {
+        Buf tb; buf_init(&tb);
+        if (sb.len) buf_append_n(&tb, sb.data ? sb.data : "", sb.len);
+        promise_settle(vm, pend.u.o, 1, v_str_take(buf_take(&tb)));
+    } else if (!strcmp(kind, "json")) {
+        int pos = 0;
+        if (sb.len) {
+            char *js = xmalloc(sb.len + 1);
+            for (size_t i = 0; i < sb.len; i++) if ((unsigned char)sb.data[i] != 0) js[pos++] = sb.data[i];
+            js[pos] = 0;
+            int jok = 0;
+            Value v = json_parse_cstr(vm, js, &jok);
+            free(js);
+            if (jok) promise_settle(vm, pend.u.o, 1, v);
+            else promise_settle(vm, pend.u.o, 2, v_str("SyntaxError: invalid JSON"));
+        } else {
+            int jok = 0;
+            Value v = json_parse_cstr(vm, "", &jok);
+            if (jok) promise_settle(vm, pend.u.o, 1, v);
+            else promise_settle(vm, pend.u.o, 2, v_str("SyntaxError: invalid JSON"));
+        }
+    } else if (!strcmp(kind, "arrayBuffer")) {
+        int an = sb.len > 0x7fffffff ? 0x7fffffff : (int)sb.len;
+        promise_settle(vm, pend.u.o, 1, ab_from_bytes(vm, sb.data ? sb.data : "", an));
+    } else if (!strcmp(kind, "bytes")) {
+        Value cv = v_num((double)(sb.len > 0x7fffffff ? 0x7fffffff : (int)sb.len));
+        Value av = make_typed_array(vm, B_UINT8ARRAY, 1, &cv);
+        if (av.t == V_OBJ) for (size_t i = 0; i < sb.len && i < 0x7fffffff; i++) ta_view_set_num(av.u.o, (int)i, (double)(unsigned char)sb.data[i]);
+        promise_settle(vm, pend.u.o, 1, av);
+    } else if (!strcmp(kind, "blob")) {
+        promise_settle(vm, pend.u.o, 1, blb);
+    } else if (!strcmp(kind, "formData")) {
+        promise_settle(vm, pend.u.o, 1, formdata_new(vm));
+    } else {
+        promise_settle(vm, pend.u.o, 1, blb);
+    }
+    free(sb.data);
+}
+static Value body_stream_pending_value(VM *vm, Value thisv, const char *kind) {
+    if (thisv.t != V_OBJ || !thisv.u.o) return v_undef();
+    Value berr = get_property(vm, thisv, "__bodyError");
+    if (berr.t != V_NULL && berr.t != V_UNDEF) {
+        Obj *pe = promise_new(vm);
+        promise_settle(vm, pe, 2, berr);
+        return v_obj(pe);
+    }
+    if (!value_to_bool(get_property(vm, thisv, "__bodyPend"))) return v_undef();
+    Obj *p = promise_new(vm);
+    obj_set(thisv.u.o, "__bodyPendingPromise", v_obj(p));
+    obj_set(thisv.u.o, "__bodyKind", v_str(kind));
+    return v_obj(p);
+}
 static int body_consume_begin(VM *vm, Value thisv) {
     if (thisv.t != V_OBJ) return 1;
     if (value_to_bool(get_property(vm, thisv, "bodyUsed"))) return 0;
+    int streamPending = 0;
+    Value bsv = get_property(vm, thisv, "__bodyStream");
+    if (bsv.t == V_OBJ && bsv.u.o && bsv.u.o->is_rs) {
+        Obj *bs = bsv.u.o;
+        Value er = get_property(vm, bsv, "__errored");
+        Value qv = get_property(vm, bsv, "__queue");
+        if (er.t != V_NULL && er.t != V_UNDEF) {
+            obj_set(thisv.u.o, "__bodyError", er);
+            obj_set(bs, "__locked", v_bool(1));
+        } else if (!value_to_bool(get_property(vm, bsv, "__closed"))) {
+            streamPending = 1;
+            Obj *chunks = obj_new(OBJ_ARRAY);
+            if (qv.t == V_OBJ && qv.u.o && qv.u.o->type == OBJ_ARRAY) {
+                Obj *qa = qv.u.o;
+                for (int i = 0; i < qa->len; i++) array_push_raw(chunks, qa->items[i]);
+            }
+            obj_set(thisv.u.o, "__bodyChunks", v_obj(chunks));
+            obj_set(thisv.u.o, "__bodyPend", v_bool(1));
+            obj_set(bs, "__bodySink", thisv);
+            obj_set(bs, "__locked", v_bool(1));
+            if (qv.t == V_OBJ && qv.u.o && qv.u.o->type == OBJ_ARRAY) qv.u.o->len = 0;
+            Value qszv = get_property(vm, bsv, "__rs_qsizes");
+            if (qszv.t == V_OBJ && qszv.u.o && qszv.u.o->type == OBJ_ARRAY) qszv.u.o->len = 0;
+            obj_set(bs, "__rs_queue_size", v_num(0));
+            rs_maybe_pull(vm, bsv);
+        } else {
+            Buf sb; buf_init(&sb);
+            if (qv.t == V_OBJ && qv.u.o && qv.u.o->type == OBJ_ARRAY) {
+                Obj *qa = qv.u.o;
+                for (int i = 0; i < qa->len; i++) {
+                    Value chunk = qa->items[i];
+                    if (!blob_append_part(vm, &sb, chunk)) { free(sb.data); return 0; }
+                }
+            }
+            Value blb = blob_new_from_bytes(vm, (const unsigned char *)(sb.data ? sb.data : ""), sb.len, "");
+            free(sb.data);
+            if (blb.t == V_OBJ) {
+                obj_set(thisv.u.o, "__bodyBlob", blb);
+                obj_set(thisv.u.o, "__body", blob_body_string(vm, blb));
+            }
+            obj_set(bs, "__locked", v_bool(1));
+            if (qv.t == V_OBJ && qv.u.o && qv.u.o->type == OBJ_ARRAY) qv.u.o->len = 0;
+            Value qsv = get_property(vm, bsv, "__rs_qsizes");
+            if (qsv.t == V_OBJ && qsv.u.o && qsv.u.o->type == OBJ_ARRAY) qsv.u.o->len = 0;
+            obj_set(bs, "__rs_queue_size", v_num(0));
+            obj_set(bs, "__closed", v_bool(1));
+        }
+    }
     obj_set(thisv.u.o, "bodyUsed", v_bool(1));
-    Value bod = get_property(vm, thisv, "body");
-    if (bod.t == V_OBJ) {
-        Value q = get_property(vm, bod, "__queue");
-        if (q.t == V_OBJ && q.u.o->type == OBJ_ARRAY) q.u.o->len = 0;
-        Value qsz = get_property(vm, bod, "__rs_qsizes");
-        if (qsz.t == V_OBJ && qsz.u.o->type == OBJ_ARRAY) qsz.u.o->len = 0;
-        if (bod.u.o && bod.u.o->is_rs) obj_set(bod.u.o, "__rs_queue_size", v_num(0));
-        obj_set(bod.u.o, "__closed", v_bool(1));
+    if (!streamPending) {
+        Value bod = get_property(vm, thisv, "body");
+        if (bod.t == V_OBJ) {
+            Value q = get_property(vm, bod, "__queue");
+            if (q.t == V_OBJ && q.u.o && q.u.o->type == OBJ_ARRAY) q.u.o->len = 0;
+            Value qsz = get_property(vm, bod, "__rs_qsizes");
+            if (qsz.t == V_OBJ && qsz.u.o && qsz.u.o->type == OBJ_ARRAY) qsz.u.o->len = 0;
+            if (bod.u.o && bod.u.o->is_rs) obj_set(bod.u.o, "__rs_queue_size", v_num(0));
+            obj_set(bod.u.o, "__closed", v_bool(1));
+        }
     }
     return 1;
 }
 static Value body_promise_text(VM *vm, Value thisv) {
-    if (!body_consume_begin(vm, thisv)) return promise_rejected_value(vm, "Body has already been consumed");
+    if (!body_consume_begin(vm, thisv)) return promise_rejected_value(vm, "Body is unusable: Body has already been read");
+    Value pend = body_stream_pending_value(vm, thisv, "text");
+    if (pend.t == V_OBJ) return pend;
     Obj *p = promise_new(vm);
     const unsigned char *d = NULL; size_t n = 0;
     body_bytes_ptr(vm, thisv, &d, &n);
@@ -2765,7 +2896,9 @@ static Value body_promise_text(VM *vm, Value thisv) {
     return v_obj(p);
 }
 static Value body_promise_json(VM *vm, Value thisv) {
-    if (!body_consume_begin(vm, thisv)) return promise_rejected_value(vm, "Body has already been consumed");
+    if (!body_consume_begin(vm, thisv)) return promise_rejected_value(vm, "Body is unusable: Body has already been read");
+    Value pend = body_stream_pending_value(vm, thisv, "json");
+    if (pend.t == V_OBJ) return pend;
     Obj *p = promise_new(vm);
     const unsigned char *d = NULL; size_t n = 0;
     body_bytes_ptr(vm, thisv, &d, &n);
@@ -2786,7 +2919,9 @@ static Value body_promise_json(VM *vm, Value thisv) {
     return v_obj(p);
 }
 static Value body_promise_ab(VM *vm, Value thisv) {
-    if (!body_consume_begin(vm, thisv)) return promise_rejected_value(vm, "Body has already been consumed");
+    if (!body_consume_begin(vm, thisv)) return promise_rejected_value(vm, "Body is unusable: Body has already been read");
+    Value pend = body_stream_pending_value(vm, thisv, "arrayBuffer");
+    if (pend.t == V_OBJ) return pend;
     Obj *p = promise_new(vm);
     const unsigned char *d = NULL; size_t n = 0;
     body_bytes_ptr(vm, thisv, &d, &n);
@@ -3037,7 +3172,9 @@ static Value fd_parse_urlencoded_body(VM *vm, Value thisv) {
     return fd;
 }
 static Value body_promise_formdata(VM *vm, Value thisv) {
-    if (!body_consume_begin(vm, thisv)) return promise_rejected_value(vm, "Body has already been consumed");
+    if (!body_consume_begin(vm, thisv)) return promise_rejected_value(vm, "Body is unusable: Body has already been read");
+    Value pend = body_stream_pending_value(vm, thisv, "formData");
+    if (pend.t == V_OBJ) return pend;
     Obj *p = promise_new(vm);
     char *ct = body_header_value_cstr(vm, thisv, "content-type");
     if (vm_stopped(vm)) { free(ct); return promise_rejected_value(vm, "TypeError: failed to read content type"); }
@@ -3099,6 +3236,19 @@ static Value body_stream_value(VM *vm, Value body) {
     if (st.t == V_OBJ) obj_set(st.u.o, "__closed", v_bool(1));
     return st;
 }
+static Value body_stream_clone_value(VM *vm, Value orig) {
+    Value ns = rs_new(vm, 0, NULL);
+    if (ns.t != V_OBJ || orig.t != V_OBJ || !orig.u.o) return ns;
+    Value qv = get_property(vm, orig, "__queue");
+    if (qv.t == V_OBJ && qv.u.o && qv.u.o->type == OBJ_ARRAY) {
+        Obj *q = qv.u.o;
+        for (int i = 0; i < q->len; i++) rs_enqueue_chunk(vm, ns, q->items[i]);
+    }
+    if (value_to_bool(get_property(vm, orig, "__closed"))) obj_set(ns.u.o, "__closed", v_bool(1));
+    Value err = get_property(vm, orig, "__errored");
+    if (err.t != V_NULL && err.t != V_UNDEF) { obj_set(ns.u.o, "__errored", err); obj_set(ns.u.o, "__closed", v_bool(1)); }
+    return ns;
+}
 static Value text_stream_from_bytes(VM *vm, const unsigned char *data, size_t n) {
     Value st = rs_new(vm, 0, NULL);
     if (st.t == V_OBJ) {
@@ -3121,7 +3271,7 @@ static Value blob_text_stream_value(VM *vm, Value thisv) {
 }
 static Value body_text_stream_value(VM *vm, Value thisv) {
     if (thisv.t != V_OBJ || !thisv.u.o) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
-    if (!body_consume_begin(vm, thisv)) { vm_throw_type(vm, "Body has already been consumed"); return v_undef(); }
+    if (!body_consume_begin(vm, thisv)) { vm_throw_type(vm, "Body is unusable: Body has already been read"); return v_undef(); }
     const unsigned char *d = NULL; size_t n = 0;
     body_bytes_ptr(vm, thisv, &d, &n);
     return text_stream_from_bytes(vm, d, n);
@@ -3668,7 +3818,8 @@ static Value request_new(VM *vm, int argc, Value *argv) {
     Value hdrs = headers_new_obj(vm, v_undef());
     Value r_mode = v_str("cors"), r_credentials = v_str("same-origin"), r_cache = v_str("default"), r_redirect = v_str("follow");
     Value r_referrer = v_str("about:client"), r_referrerPolicy = v_str(""), r_integrity = v_str(""), r_duplex = v_str("half");
-    Value r_keepalive = v_bool(0), r_signal = v_undef();
+    Value r_keepalive = v_bool(0), r_signal = v_undef(), r_signal_src = v_undef();
+    int init_has_duplex = 0;
     Value r_dest = v_str(""), r_history = v_bool(0), r_reload = v_bool(0);
     if (input.t == V_OBJ) {
         Value sb = get_property(vm, input, "__bodyBlob");
@@ -3690,7 +3841,7 @@ static Value request_new(VM *vm, int argc, Value *argv) {
         iv = get_property(vm, input, "integrity"); if (iv.t != V_UNDEF) r_integrity = value_to_string(vm, iv);
         iv = get_property(vm, input, "duplex"); if (iv.t != V_UNDEF) r_duplex = value_to_string(vm, iv);
         iv = get_property(vm, input, "keepalive"); if (iv.t != V_UNDEF) r_keepalive = v_bool(value_to_bool(iv));
-        iv = get_property(vm, input, "signal"); if (iv.t != V_UNDEF && iv.t != V_NULL) r_signal = iv;
+        iv = get_property(vm, input, "signal"); if (iv.t != V_UNDEF && iv.t != V_NULL) { r_signal = iv; r_signal_src = iv; }
         iv = get_property(vm, input, "destination"); if (iv.t != V_UNDEF) r_dest = value_to_string(vm, iv);
         iv = get_property(vm, input, "isHistoryNavigation"); if (iv.t != V_UNDEF) r_history = v_bool(value_to_bool(iv));
         iv = get_property(vm, input, "isReloadNavigation"); if (iv.t != V_UNDEF) r_reload = v_bool(value_to_bool(iv));
@@ -3709,32 +3860,49 @@ static Value request_new(VM *vm, int argc, Value *argv) {
         iv = get_property(vm, init, "referrer"); if (iv.t != V_UNDEF) r_referrer = value_to_string(vm, iv);
         iv = get_property(vm, init, "referrerPolicy"); if (iv.t != V_UNDEF) r_referrerPolicy = value_to_string(vm, iv);
         iv = get_property(vm, init, "integrity"); if (iv.t != V_UNDEF) r_integrity = value_to_string(vm, iv);
-        iv = get_property(vm, init, "duplex"); if (iv.t != V_UNDEF) r_duplex = value_to_string(vm, iv);
+        iv = get_property(vm, init, "duplex"); if (iv.t != V_UNDEF) { r_duplex = value_to_string(vm, iv); init_has_duplex = 1; }
         iv = get_property(vm, init, "keepalive"); if (iv.t != V_UNDEF) r_keepalive = v_bool(value_to_bool(iv));
-        iv = get_property(vm, init, "signal"); if (iv.t != V_UNDEF) { if (iv.t == V_NULL) r_signal = v_undef(); else r_signal = iv; }
+        iv = get_property(vm, init, "signal"); if (iv.t != V_UNDEF) { if (iv.t == V_NULL) { r_signal = v_undef(); r_signal_src = v_undef(); } else { r_signal = iv; r_signal_src = iv; } }
     }
     if (vm_stopped(vm)) return v_undef();
     if (r_signal.t == V_UNDEF) r_signal = abort_signal_new(vm);
+    else if (r_signal_src.t == V_OBJ && r_signal_src.u.o) {
+        Value follow = abort_signal_new(vm);
+        if (value_to_bool(get_property(vm, r_signal_src, "__aborted"))) abort_signal_mark(vm, follow, get_property(vm, r_signal_src, "reason"), 1, "AbortError", 0);
+        else abort_signal_add_dependent(vm, r_signal_src, follow);
+        r_signal = follow;
+    }
     method = request_normalize_method(vm, method);
     if (vm_stopped(vm)) return v_undef();
     if (hasBody && request_method_no_body(method.t == V_STR ? method.u.s : NULL)) {
         vm_throw_type(vm, "Request with GET/HEAD method cannot have body");
         return v_undef();
     }
+    int bodyIsStream = inputBody.t == V_OBJ && inputBody.u.o && value_to_bool(get_property(vm, inputBody, "__rs_stream"));
+    if (bodyIsStream && !init_has_duplex) { vm_throw_type(vm, "RequestInit: duplex option is required when sending a body."); return v_undef(); }
     char *fd_ct = NULL;
-    Value bodyBlob = body_make_blob_ex(vm, inputBody, &fd_ct);
-    if (vm_stopped(vm)) { free(fd_ct); return v_undef(); }
+    Value bodyBlob = v_undef();
+    if (bodyIsStream) {
+        if (value_to_bool(get_property(vm, inputBody, "locked"))) { vm_throw_type(vm, "Request body object should not be disturbed or locked"); return v_undef(); }
+    } else {
+        bodyBlob = body_make_blob_ex(vm, inputBody, &fd_ct);
+        if (vm_stopped(vm)) { free(fd_ct); return v_undef(); }
+    }
     body_set_default_content_type_ex(vm, hdrs, inputBody, fd_ct);
     free(fd_ct);
     if (hdrs.t == V_OBJ && hdrs.u.o) {
         if (!hd_validate_request_headers(vm, hdrs)) return v_undef();
         hdrs.u.o->hd_guard = HD_GUARD_REQUEST;
     }
-    Value body = blob_body_string(vm, bodyBlob);
+    Value body = bodyIsStream ? inputBody : blob_body_string(vm, bodyBlob);
     obj_set(r, "method", method);
     obj_set(r, "headers", hdrs);
     obj_set(r, "__hasBody", v_bool(hasBody));
-    obj_set(r, "__body", body); obj_set(r, "__bodyBlob", bodyBlob); obj_set(r, "body", body_stream_value(vm, bodyBlob));
+    obj_set(r, "__body", body);
+    Value bodyOut;
+    if (bodyIsStream) { obj_set(r, "__bodyStream", inputBody); bodyOut = inputBody; obj_set(r, "body", bodyOut); }
+    else { obj_set(r, "__bodyBlob", bodyBlob); bodyOut = body_stream_value(vm, bodyBlob); obj_set(r, "body", bodyOut); }
+    if (bodyOut.t == V_OBJ && bodyOut.u.o && bodyOut.u.o->is_rs) obj_set(bodyOut.u.o, "__bodyOwner", v_obj(r));
     def_native(r, "text", B_REQ_TEXT);
     def_native(r, "json", B_REQ_JSON);
     def_native(r, "arrayBuffer", B_REQ_ARRAYBUFFER);
@@ -3748,10 +3916,16 @@ static Value response_new(VM *vm, int argc, Value *argv) {
     if (vm->response_proto) r->proto = vm->response_proto;
     Value init = argc > 1 ? argv[1] : v_undef();
     Value inputBody = (argc > 0 && argv[0].t != V_UNDEF && argv[0].t != V_NULL) ? argv[0] : v_undef();
+    int bodyIsStream = inputBody.t == V_OBJ && inputBody.u.o && value_to_bool(get_property(vm, inputBody, "__rs_stream"));
     char *fd_ct = NULL;
-    Value bodyBlob = body_make_blob_ex(vm, inputBody, &fd_ct);
-    if (vm_stopped(vm)) { free(fd_ct); return v_undef(); }
-    Value body = blob_body_string(vm, bodyBlob);
+    Value bodyBlob = v_undef();
+    if (bodyIsStream) {
+        if (value_to_bool(get_property(vm, inputBody, "locked"))) { vm_throw_type(vm, "Response body object should not be disturbed or locked"); return v_undef(); }
+    } else {
+        bodyBlob = body_make_blob_ex(vm, inputBody, &fd_ct);
+        if (vm_stopped(vm)) { free(fd_ct); return v_undef(); }
+    }
+    Value body = bodyIsStream ? inputBody : blob_body_string(vm, bodyBlob);
     int status = 200;
     Value status_text = v_str("");
     Value hdrs = headers_new_obj(vm, v_undef());
@@ -3769,12 +3943,16 @@ static Value response_new(VM *vm, int argc, Value *argv) {
     body_set_default_content_type_ex(vm, hdrs, inputBody, fd_ct);
     free(fd_ct);
     if (hdrs.t == V_OBJ && hdrs.u.o) hdrs.u.o->hd_guard = HD_GUARD_RESPONSE;
-    obj_set(r, "status", v_num((double)status)); obj_set(r, "body", body_stream_value(vm, bodyBlob));
+    Value resBodyOut = bodyIsStream ? inputBody : body_stream_value(vm, bodyBlob);
+    if (resBodyOut.t == V_OBJ && resBodyOut.u.o && resBodyOut.u.o->is_rs) obj_set(resBodyOut.u.o, "__bodyOwner", v_obj(r));
+    obj_set(r, "status", v_num((double)status)); obj_set(r, "body", resBodyOut);
     obj_set(r, "statusText", status_text);
     obj_set(r, "ok", v_bool(status >= 200 && status < 300));
     obj_set(r, "headers", hdrs);
     obj_set(r, "url", url);
-    obj_set(r, "__body", body); obj_set(r, "__bodyBlob", bodyBlob);
+    obj_set(r, "__body", body);
+    if (bodyIsStream) obj_set(r, "__bodyStream", inputBody);
+    else obj_set(r, "__bodyBlob", bodyBlob);
     def_native(r, "text", B_RES_TEXT);
     def_native(r, "json", B_RES_JSON);
     def_native(r, "arrayBuffer", B_RES_ARRAYBUFFER);

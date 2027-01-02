@@ -3204,6 +3204,13 @@ static void rs_queue_size_set(Value rsv, double d) {
 }
 static void rs_enqueue_sized(VM *vm, Value rsv, Value chunk, double sz) {
     if (rsv.t != V_OBJ) return;
+    Value sink = get_property(vm, rsv, "__bodySink");
+    if (sink.t == V_OBJ && sink.u.o) {
+        Value chunks = get_property(vm, sink, "__bodyChunks");
+        if (chunks.t == V_OBJ && chunks.u.o && chunks.u.o->type == OBJ_ARRAY) array_push_raw(chunks.u.o, chunk);
+        rs_maybe_pull(vm, rsv);
+        return;
+    }
     Value pr = rs_pop_pending(vm, rsv);
     if (pr.t == V_OBJ && pr.u.o->type == OBJ_PROMISE) promise_settle(vm, pr.u.o, 1, rs_make_result(vm, chunk, 0));
     else {
@@ -3936,6 +3943,7 @@ static void rs_stream_fail(VM *vm, Value rsv, Value err) {
     if (rsv.t != V_OBJ) return;
     obj_set(rsv.u.o, "__errored", err);
     obj_set(rsv.u.o, "__closed", v_bool(1));
+    body_sink_finish(vm, rsv, 0, err);
     Value q = get_property(vm, rsv, "__queue");
     if (q.t == V_OBJ && q.u.o->type == OBJ_ARRAY) q.u.o->len = 0;
     Value qsz = get_property(vm, rsv, "__rs_qsizes");
@@ -3978,6 +3986,7 @@ static void stream_close_readable(VM *vm, Value rsv) {
     if (rsv.t != V_OBJ) return;
     if (!value_to_bool(get_property(vm, rsv, "__closed"))) {
         obj_set(rsv.u.o, "__closed", v_bool(1));
+        body_sink_finish(vm, rsv, 1, v_undef());
         rs_settle_pending_done(vm, rsv);
         rs_settle_reader_closed(vm, rsv, 1, v_undef());
         rs_unlock_iter(vm, rsv);
@@ -17103,7 +17112,9 @@ double w = 0, h = 0; if (argc > 0 && argv[0].t == V_OBJ) { Value wv = get_proper
         return response_new(vm, argc, argv);
     }
     case B_BODY_BYTES: {
-        if (!body_consume_begin(vm, thisv)) return promise_rejected_value(vm, "Body has already been consumed");
+        if (!body_consume_begin(vm, thisv)) return promise_rejected_value(vm, "Body is unusable: Body has already been read");
+        Value pend = body_stream_pending_value(vm, thisv, "bytes");
+        if (pend.t == V_OBJ) return pend;
         Obj *p = promise_new(vm);
         const unsigned char *d = NULL; size_t bl = 0;
         body_bytes_ptr(vm, thisv, &d, &bl);
@@ -17113,7 +17124,9 @@ double w = 0, h = 0; if (argc > 0 && argv[0].t == V_OBJ) { Value wv = get_proper
         promise_settle(vm, p, 1, av); return v_obj(p);
     }
     case B_BODY_BLOB: {
-        if (!body_consume_begin(vm, thisv)) return promise_rejected_value(vm, "Body has already been consumed");
+        if (!body_consume_begin(vm, thisv)) return promise_rejected_value(vm, "Body is unusable: Body has already been read");
+        Value pend = body_stream_pending_value(vm, thisv, "blob");
+        if (pend.t == V_OBJ) return pend;
         Value bv = thisv.t == V_OBJ ? get_property(vm, thisv, "__bodyBlob") : v_undef();
         if (bv.t == V_OBJ && bv.u.o && bv.u.o->is_blob) {
             int n = bv.u.o->blob_size > 0x7fffffff ? 0x7fffffff : (int)bv.u.o->blob_size;
@@ -17130,15 +17143,32 @@ double w = 0, h = 0; if (argc > 0 && argv[0].t == V_OBJ) { Value wv = get_proper
     case B_REQ_ARRAYBUFFER: case B_RES_ARRAYBUFFER: return body_promise_ab(vm, thisv);
     case B_REQ_CLONE: case B_RES_CLONE: {
         if (thisv.t != V_OBJ) { vm_throw_type(vm, "Illegal invocation"); return v_undef(); }
-        if (value_to_bool(get_property(vm, thisv, "bodyUsed"))) { vm_throw_type(vm, "Body has already been consumed"); return v_undef(); }
+        if (value_to_bool(get_property(vm, thisv, "bodyUsed"))) { vm_throw_type(vm, id == B_REQ_CLONE ? "Request.clone: Body has already been consumed." : "Response.clone: Body has already been consumed."); return v_undef(); }
         Obj *n = obj_new(OBJ_OBJECT); n->proto = thisv.u.o->proto;
+        Value origStream = get_property(vm, thisv, "__bodyStream");
+        if (origStream.t == V_OBJ && origStream.u.o && origStream.u.o->is_rs) {
+            Value s1 = body_stream_clone_value(vm, origStream);
+            Value s2 = body_stream_clone_value(vm, origStream);
+            for (Prop *pr = thisv.u.o->props; pr; pr = pr->next) {
+                if (!strcmp(pr->key, "body") || !strcmp(pr->key, "__bodyStream") || !strcmp(pr->key, "__body")) continue;
+                obj_set(n, pr->key, obj_get(thisv.u.o, pr->key));
+            }
+            obj_set(thisv.u.o, "body", s1); obj_set(thisv.u.o, "__bodyStream", s1); obj_set(thisv.u.o, "__body", s1);
+            obj_set(n, "body", s2); obj_set(n, "__bodyStream", s2); obj_set(n, "__body", s2);
+            if (s1.t == V_OBJ) obj_set(s1.u.o, "__bodyOwner", thisv);
+            if (s2.t == V_OBJ) obj_set(s2.u.o, "__bodyOwner", v_obj(n));
+            obj_set(n, "bodyUsed", v_bool(0));
+            return v_obj(n);
+        }
         for (Prop *pr = thisv.u.o->props; pr; pr = pr->next) {
             if (!strcmp(pr->key, "body")) continue;
             obj_set(n, pr->key, obj_get(thisv.u.o, pr->key));
         }
         Value bv = get_property(vm, thisv, "__bodyBlob");
         if (bv.t != V_OBJ || !bv.u.o || !bv.u.o->is_blob) bv = get_property(vm, thisv, "__body");
-        obj_set(n, "body", body_stream_value(vm, bv));
+        Value cstream = body_stream_value(vm, bv);
+        obj_set(n, "body", cstream);
+        if (cstream.t == V_OBJ && cstream.u.o && cstream.u.o->is_rs) obj_set(cstream.u.o, "__bodyOwner", v_obj(n));
         obj_set(n, "bodyUsed", v_bool(0));
         return v_obj(n);
     }
@@ -18710,12 +18740,7 @@ double w = 0, h = 0; if (argc > 0 && argv[0].t == V_OBJ) { Value wv = get_proper
             }
             rs_enqueue_sized(vm, rsv, chunk, sz);
         } else if (id == B_RS_CLOSE) {
-            if (!value_to_bool(get_property(vm, rsv, "__closed"))) {
-                obj_set(rsv.u.o, "__closed", v_bool(1));
-                rs_settle_pending_done(vm, rsv);
-                rs_settle_reader_closed(vm, rsv, 1, v_undef());
-                rs_unlock_iter(vm, rsv);
-            }
+            stream_close_readable(vm, rsv);
         } else {
             Value err = argc > 0 ? argv[0] : v_str("stream error");
             rs_stream_fail(vm, rsv, err);
@@ -18902,10 +18927,7 @@ double w = 0, h = 0; if (argc > 0 && argv[0].t == V_OBJ) { Value wv = get_proper
         Value er = get_property(vm, rsv, "__errored");
         if (er.t != V_NULL && er.t != V_UNDEF) { vm_throw_type(vm, "Cannot close an errored stream"); return v_undef(); }
         if (value_to_bool(get_property(vm, rsv, "__closed"))) { vm_throw_type(vm, "Cannot close a closed stream"); return v_undef(); }
-        obj_set(rsv.u.o, "__closed", v_bool(1));
-        rs_settle_pending_done(vm, rsv);
-        rs_settle_reader_closed(vm, rsv, 1, v_undef());
-        rs_unlock_iter(vm, rsv);
+        stream_close_readable(vm, rsv);
         return v_undef();
     }
     case B_RBSC_ERR: {
@@ -19295,6 +19317,8 @@ double w = 0, h = 0; if (argc > 0 && argv[0].t == V_OBJ) { Value wv = get_proper
             obj_set(rsv.u.o, "__iter", thisv);
             obj_set(thisv.u.o, "__rs_locked", v_bool(1));
         }
+        Value owner = get_property(vm, rsv, "__bodyOwner");
+        if (owner.t == V_OBJ && owner.u.o) obj_set(owner.u.o, "bodyUsed", v_bool(1));
         Value err = get_property(vm, rsv, "__errored");
         if (err.t != V_NULL && err.t != V_UNDEF) { rs_unlock_iter(vm, rsv); return rs_make_rejected(vm, err); }
         Value qv = get_property(vm, rsv, "__queue");
