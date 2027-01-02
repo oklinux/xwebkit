@@ -5303,3 +5303,11 @@
   - UPDATE 约束补全：单表 UPDATE、UPDATE FROM 与 UPSERT DO UPDATE 在写回前构造候选行并执行 STRICT 校验与 NOT NULL 校验（报 `NOT NULL constraint failed: 表.列`），此前 UPDATE 路径未检查 NOT NULL。
 - 验证：O2 构建 `/tmp/w315_build7.log` RC=0、0 error。新增 `/tmp/w315_atomic.cjs`（多行 UPDATE/INSERT/OR IGNORE/STRICT/触发器/显式事务回滚）、`/tmp/w315_stricttrig.cjs`（STRICT/NOT NULL 与 BEFORE 触发器时序）、`/tmp/w315_updmore.cjs`（UPDATE FROM 与 UPSERT DO UPDATE 约束）均与 Node v22.24 零 diff；回归 w314_wr2（修复后重开零 diff）、w314_wr3、w314_wr4、w314_persist2、w313_labels2、w313_trig_more/more2、w313_trig_rowid、w313_probe3、w312_rowid3/4/join/uf/more、w311_coll/more 均零 diff；w314_strict 仅剩既有 BLOB JS 渲染差异，w314_probe1 仅剩既有 PRAGMA table_list 行序差异；三份基线 sha256 未变。
 - 遗留：ALTER TABLE ADD/DROP COLUMN 仍未回写 t->sql（sqlite_master.sql 可能与实际列不一致）；JOIN USING/NATURAL 未支持；UPSERT 指定 rowid 冲突目标未实现；STRICT 对 BEFORE 触发器自定义 JS 副作用时序未细测；w314 及更早遗留（BLOB JS 渲染、表序、RETURNING 部分边界等）不变。
+
+## w316: node:sqlite JOIN USING/NATURAL 与 ALTER ADD/DROP COLUMN DDL 回写
+
+- `src/node_sqlite.inc.c` 9853→10051（+198）：
+  - JOIN USING/NATURAL：`SqJoin` 新增 `natural/has_using/using_cols/nusing`，解析 `NATURAL [LEFT] JOIN`、`JOIN ... USING(col,...)`；校验 `cannot join using column <col> - column not present in both tables`、NATURAL 禁止 ON/USING、USING 后接 ON 报 `near "ON": syntax error`、`USING()` 语法错误。执行时构建各连接合并列（左侧可见列与右表列）及右表隐藏列矩阵，连接条件按等值比较（NULL 不匹配），LEFT JOIN 保留左侧未匹配行；未限定 `SELECT *` 跳过 USING/NATURAL 隐藏重复列，`t.*` 保留本表全部列；未限定列解析与 `SqEval` 列求值跳过隐藏重复列，显式 `t.c` 仍可访问两侧，多表引入同名未合并列仍报 `ambiguous column name`。
+  - ALTER TABLE DDL 回写：`sq_ddl_add_column` 在 `CREATE TABLE` 最外层 `)` 前追加 ADD COLUMN 原始列定义（从 ALTER 语句文本提取，含列名/类型/DEFAULT/NOT NULL），`sq_ddl_drop_column` 从 `t->sql` 最外层列清单中移除对应列定义并维护逗号；使 `sqlite_master.sql` 经 ADD/DROP/RENAME COLUMN 后与实际表结构一致，保存重开保持；旧 w314_persist2/w314_wr2 仍零 diff。
+- 验证：O2 构建 `/tmp/w316_build7.log` RC=0、0 error。新增 `/tmp/w316_join.cjs`（USING/LEFT USING/NATURAL/链式 USING/NATURAL、通配与限定通配、限定与未限定列解析、歧义、缺列/语法错误）与 Node v22.24 零 diff；新增 `/tmp/w316_alter.cjs`（ADD/DROP/RENAME COLUMN 的 table_info、sqlite_master.sql、SELECT、文件重开）与 Node v22.24 零 diff；回归 w315_atomic/stricttrig/updmore、w314_wr2/wr3/wr4/persist2、w313_*、w312_*、w311_coll/more 均零 diff；三份基线 sha256 未变。
+- 遗留：USING/NATURAL 连接等值暂用 BINARY 比较，未应用列 COLLATE；JOIN USING 链式中三元表同名歧义边界与 SQLite 可能仍有差异；ALTER ADD/DROP 对带 CHECK/外键等复杂列定义仅按原文搬运，未重新校验所有 ALTER 边界；UPSERT 指定 rowid 冲突目标、其他 w315 及更早遗留不变。
