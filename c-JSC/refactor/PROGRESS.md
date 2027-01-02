@@ -5704,3 +5704,13 @@
   - 实现 `ANALYZE`（`ST_ANALYZE`）与 `REINDEX`（`ST_REINDEX`）：`ANALYZE` 校验 schema/表存在，按 schema 自动建立 `sqlite_stat1(tbl,idx,stat)` 并递增对应 schema version；`REINDEX` 校验未知数据库/对象（`unable to identify the object to be reindexed`），支持表、索引、内置 collation 名；无参 ANALYZE 覆盖 main/temp（有表时）/全部附加库。
 - 验证：最终 O2 构建 `/tmp/w353_b4.log` RC=0、`error:` 0。新探针 `/tmp/w353_a.cjs`（schema_version 各 schema 递增/回滚/设值持久化）、`w353_b.cjs`（附加库与 temp DDL/保存点/回滚/DETACH 锁定）、`w353_c.cjs`（事务内 ATTACH/DETACH 重开持久化）、`w353_d.cjs`（附加库视图/索引/触发器 drop 与 rollback 恢复）、`w353_e.cjs`（main/temp DDL 回滚与触发器恢复）、`w353_f.cjs`（user_version/application_id 跨 schema 回滚与重开持久化）、`w353_g.cjs`（ANALYZE/REINDEX 校验与统计表）、`w353_h.cjs`（ANALYZE 范围与 stat1 列）、`w353_i.cjs`（空 main + aux + temp 的 ANALYZE）与 Node v22.24 零 diff（过滤 Node 实验警告）；回归 w352_l、w352_j、w352_m、w351_c/d、w350_chk/kw/n2、w349_b、w348_t2 零 diff。
 - 遗留：ANALYZE 仅建立空的 `sqlite_stat1`，尚未统计生成统计行；REINDEX 仅做对象校验不重建真实 B-tree；此前 FTS5、表达式索引、触发器统计、console.log 非 inspect 等遗留不变。
+
+## w354: node:sqlite ANALYZE 统计生成、PRAGMA optimize 与附加库索引列表修正
+
+- `src/node_sqlite.inc.c` 16244→16503（+259）：
+  - `ANALYZE` 不再只建空 `sqlite_stat1`：按 schema 生成统计数据。无完整索引的表输出 `(tbl, NULL, "N")`（只有 partial 索引时仍输出表行）；每个显式索引/自动索引输出 `(tbl, idx, "M ceil(M/d1) ...")`，`M` 为索引条目数（partial 索引按 WHERE 过滤后的条目数），每个前缀按索引键去重数计算 `ceil(M/distinct)`；支持表达式索引、部分索引、列排序规则（NOCASE/RTRIM）、NULL 去重、复合主键/唯一约束自动索引；空表不产生行。显式索引按创建逆序输出，自动索引逆序；WITHOUT ROWID 的主键自动索引在 stat1 中按 SQLite 规则名记为表名。
+  - 定向 `ANALYZE tbl` 先清理该表旧 stat1 行再重建，保留其他表统计；`ANALYZE schema`/无参 `ANALYZE` 按 schema 清空重建，覆盖 main/temp/附加库；修复 `ANALYZE main`/`ANALYZE temp` 与 `ANALYZE <attached>` 的解析范围（附加库不再误扫全部 schema），修复附加库显式索引名与表名限定前缀比较导致统计漏索引的问题。
+  - `PRAGMA optimize`（默认或低 16 位 mask 为 2/0x10002）：只为缺少 stat1 行且有索引的非空表生成统计，已有统计（含陈旧统计）保持不变，无候选时不创建 `sqlite_stat1`，生成后非事务落盘。
+  - `PRAGMA index_list(table)`：按本地表名匹配显式索引并核对所属 schema，修复附加库表与同名主库表/限定索引名匹配失败导致返回空列表；兼容显式 schema 与 temp 表。
+- 验证：最终 O2 构建 `/tmp/w354_b5.log` RC=0、`error:` 0。新探针 `/tmp/w354_b.cjs`（舍入、NULL、复合索引）、`w354_c.cjs`（partial 索引与空表）、`w354_d.cjs`（NOCASE/表达式/partial/复合/WITHOUT ROWID、定向与回滚、temp/aux 统计）、`w354_f.cjs`（附加库索引列表与 ANALYZE）、`w354_g.cjs`（WITHOUT ROWID 自动索引命名）、`w354_i.cjs`/`w354_j.cjs`（PRAGMA optimize mask/陈旧统计/无索引表）与 Node v22.24 零 diff；`w354_a.cjs` 仅表级输出顺序与 SQLite 内部哈希顺序不同，数值与单表顺序一致。回归 w353_a..i、w352_l/j、w351_c/d、w350_chk/kw/n2、w349_b、w348_t2 零 diff。
+- 遗留（事实）：`PRAGMA analysis_limit=N` 赋值在 Node 返回一行而引擎返回空（读取值一致），且统计生成未按 analysis_limit 采样、查询规划器尚未消费 sqlite_stat1；发现既有引擎亲和性差异：`TEXT` 列存 `'10'` 时 `UPDATE ... WHERE a=10` 在 Node 命中、引擎未命中（本轮 `w354_d` 改用 rowid 更新以隔离 ANALYZE 验证）；此前的 FTS5、表达式索引 B-tree、视图/触发器阴影、console.log 非 inspect 等遗留不变。

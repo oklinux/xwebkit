@@ -12063,6 +12063,7 @@ static SqIndex *sq_pragma_find_index(SqDb *db, const char *pschema, const char *
     if (pschema && !strcasecmp(pschema, "temp")) return sq_find_index_ns(db, arg, 1);
     return sq_find_index(db, arg);
 }
+static int sq_pragma_optimize(VM *vm, SqDb *db, const char *arg);
 static int sq_exec_pragma(VM *vm, SqDb *db, SqStmt *s, SqResult *res) {
     const char *name = s->table ? s->table : "";
     const char *arg = s->pragma_has_arg ? s->pragma_arg : NULL;
@@ -12190,27 +12191,29 @@ static int sq_exec_pragma(VM *vm, SqDb *db, SqStmt *s, SqResult *res) {
         if (arg) {
             int seq = 0;
             int want_temp = -1;
-            if (pschema && !strcasecmp(pschema, "main")) want_temp = 0;
-            else if (pschema && !strcasecmp(pschema, "temp")) want_temp = 1;
-            else if (!pschema) {
-                SqTable *st = NULL;
-                if (!strchr(arg, '.')) st = sq_find_table(db, arg);
-                if (st) want_temp = st->temp ? 1 : 0;
-                else if (!strchr(arg, '.')) want_temp = 0;
+            SqTable *at;
+            if (pschema && !strcasecmp(pschema, "main")) at = sq_find_table_ns(db, arg, 0);
+            else if (pschema && !strcasecmp(pschema, "temp")) at = sq_find_table_ns(db, arg, 1);
+            else {
+                at = sq_find_table(db, arg);
+                if (pschema && at) {
+                    char ppre[128];
+                    if (sq_name_schema_prefix(at->name, ppre, sizeof(ppre)) && strcasecmp(ppre, pschema)) at = NULL;
+                    else if (!strchr(at->name, '.') && !at->temp) at = NULL;
+                }
             }
+            if (at) want_temp = at->temp ? 1 : 0;
+            else if (!pschema && !strchr(arg, '.')) want_temp = 0;
             for (int ii = db->nindexes - 1; ii >= 0; ii--) {
                 SqIndex *ix = &db->indexes[ii];
-                if (strcasecmp(ix->table, arg)) continue;
-                if (want_temp >= 0 && ix->temp != want_temp) continue;
+                if (!sq_obj_local_eq(ix->table, arg)) continue;
+                if (at) { if (!sq_table_in_schema(at, ix->name, ix->temp)) continue; }
+                else if (want_temp >= 0 && ix->temp != want_temp) continue;
                 SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal) * 5);
                 sqval_int(&vals[0], seq++); sqval_text(&vals[1], sq_name_local(ix->name), -1); sqval_int(&vals[2], ix->unique ? 1 : 0);
                 sqval_text(&vals[3], "c", -1); sqval_int(&vals[4], ix->partial ? 1 : 0);
                 sq_res_push_row(res, vals);
             }
-            SqTable *at;
-            if (pschema && !strcasecmp(pschema, "main")) at = sq_find_table_ns(db, arg, 0);
-            else if (pschema && !strcasecmp(pschema, "temp")) at = sq_find_table_ns(db, arg, 1);
-            else at = sq_find_table(db, arg);
             if (at) {
                 int nai = sq_table_autoindex_count(at);
                 for (int ai = nai; ai >= 1; ai--) {
@@ -12606,6 +12609,10 @@ static int sq_exec_pragma(VM *vm, SqDb *db, SqStmt *s, SqResult *res) {
             SqVal *v = (SqVal *)xmalloc(sizeof(SqVal));
             sqval_text(&v[0], g_sq_pragma_names[i], -1); sq_res_push_row(res, v);
         }
+        return 1;
+    }
+    if (!strcasecmp(name, "optimize")) {
+        if (!sq_pragma_optimize(vm, db, arg)) return 0;
         return 1;
     }
     if (!strcasecmp(name, "compile_options")) {
@@ -13100,6 +13107,267 @@ static int sq_prepare_create_name(VM *vm, SqDb *db, char **pnm, int *ptemp) {
     }
     return 1;
 }
+
+/* ---------- ANALYZE statistics generation ---------- */
+typedef struct { SqVal *v; } SqAnKey;
+static const char *sq_an_coll(SqTable *t, SqIndex *ix, int *acols, int k) {
+    if (ix) {
+        if (ix->colls && ix->colls[k] && ix->colls[k][0]) return ix->colls[k];
+        if (ix->exprs && ix->exprs[k]) return NULL;
+        int ci = (ix->cols && ix->cols[k]) ? sq_table_col(t, ix->cols[k]) : -1;
+        return (ci >= 0 && ci < t->ncol) ? t->cols[ci].coll : NULL;
+    }
+    int ci = acols ? acols[k] : -1;
+    return (ci >= 0 && ci < t->ncol) ? t->cols[ci].coll : NULL;
+}
+static int sq_an_key_get(VM *vm, SqDb *db, SqTable *t, SqIndex *ix, int *acols, int k, SqRow *row, SqVal *out) {
+    if (!ix) {
+        int ci = acols ? acols[k] : -1;
+        if (ci < 0 || ci >= t->ncol) { sqval_null(out); return 1; }
+        sqval_copy(out, &row->vals[ci]);
+        return 1;
+    }
+    return sq_index_key_val(vm, db, t, ix, k, row, out);
+}
+static int sq_an_cmp(SqTable *t, SqIndex *ix, int *acols, int klen, const SqVal *a, const SqVal *b) {
+    for (int k = 0; k < klen; k++) {
+        int isn = 0;
+        int c = sqval_cmp_coll(&a[k], &b[k], &isn, sq_an_coll(t, ix, acols, k));
+        if (c) return c;
+    }
+    return 0;
+}
+static void sq_an_msort(SqAnKey *a, SqAnKey *tmp, int lo, int hi, SqTable *t, SqIndex *ix, int *acols, int ncol) {
+    if (hi - lo <= 1) return;
+    int mid = lo + (hi - lo) / 2;
+    sq_an_msort(a, tmp, lo, mid, t, ix, acols, ncol);
+    sq_an_msort(a, tmp, mid, hi, t, ix, acols, ncol);
+    int i = lo, j = mid, k = lo;
+    while (i < mid && j < hi) {
+        if (sq_an_cmp(t, ix, acols, ncol, a[i].v, a[j].v) <= 0) tmp[k++] = a[i++];
+        else tmp[k++] = a[j++];
+    }
+    while (i < mid) tmp[k++] = a[i++];
+    while (j < hi) tmp[k++] = a[j++];
+    for (int q = lo; q < hi; q++) a[q] = tmp[q];
+}
+static void sq_an_stat_add(SqTable *stat, const char *tbl, const char *idx, const char *st) {
+    SqRow *r = sq_row_new(stat->ncol);
+    r->rowid = ++stat->seq;
+    sqval_text(&r->vals[0], tbl ? tbl : "", -1);
+    if (idx) sqval_text(&r->vals[1], idx, -1); else sqval_null(&r->vals[1]);
+    sqval_text(&r->vals[2], st ? st : "", -1);
+    sq_table_append(stat, r);
+}
+static void sq_an_clear_rows(SqTable *stat, const char *tbl) {
+    if (!stat) return;
+    int out = 0;
+    for (int i = 0; i < stat->nrow; i++) {
+        SqRow *r = stat->rows[i];
+        int hit = 0;
+        if (!tbl) hit = 1;
+        else if (r && r->vals[0].t == SQ_TEXT && r->vals[0].s && !strcasecmp(r->vals[0].s, tbl)) hit = 1;
+        if (hit) sq_row_free(r, stat->ncol);
+        else stat->rows[out++] = r;
+    }
+    stat->nrow = out;
+}
+static SqTable *sq_an_ensure_stat(SqDb *db, const char *schema, int temp) {
+    char nm[256];
+    if (temp) snprintf(nm, sizeof(nm), "sqlite_stat1");
+    else if (schema) snprintf(nm, sizeof(nm), "%s.sqlite_stat1", schema);
+    else snprintf(nm, sizeof(nm), "sqlite_stat1");
+    SqTable *st = temp ? sq_find_table_ns(db, "sqlite_stat1", 1)
+                       : (schema ? sq_find_table(db, nm) : sq_find_table_ns(db, "sqlite_stat1", 0));
+    if (st) return st;
+    SqTable *nt = sq_add_table(db, nm);
+    nt->temp = temp; if (temp) db->temp_used = 1;
+    nt->sql = xstrdup("CREATE TABLE sqlite_stat1(tbl,idx,stat)");
+    nt->order = ++db->schema_seq; nt->ncol = 3;
+    nt->cols = (SqCol *)sq_calloc(3, sizeof(SqCol));
+    const char *cns[3] = {"tbl","idx","stat"};
+    for (int ci = 0; ci < 3; ci++) { nt->cols[ci].name = xstrdup(cns[ci]); nt->cols[ci].type = xstrdup(""); sqval_null(&nt->cols[ci].def); }
+    sq_schema_version_bump(db, nm, temp);
+    return nt;
+}
+static SqTable *sq_an_stat_for_table(SqDb *db, SqTable *t) {
+    if (t->temp) return sq_find_table_ns(db, "sqlite_stat1", 1);
+    const char *dot = strchr(t->name, '.');
+    if (dot) {
+        char nm[256];
+        size_t pl = (size_t)(dot - t->name);
+        if (pl > sizeof(nm) - 20) pl = sizeof(nm) - 20;
+        memcpy(nm, t->name, pl); memcpy(nm + pl, ".sqlite_stat1", 15);
+        return sq_find_table(db, nm);
+    }
+    return sq_find_table_ns(db, "sqlite_stat1", 0);
+}
+
+static int sq_an_index_stats(VM *vm, SqDb *db, SqTable *t, SqTable *stat, const char *tbl, SqIndex *ix, int *acols, const char *idxname, int ncols) {
+    int n = 0;
+    for (int i = 0; i < t->nrow; i++) {
+        SqRow *row = t->rows[i];
+        if (!row) continue;
+        if (ix && !sq_index_where_active(vm, db, t, ix, row)) continue;
+        n++;
+    }
+    SqAnKey *arr = n > 0 ? (SqAnKey *)sq_calloc((size_t)n, sizeof(SqAnKey)) : NULL;
+    SqAnKey *tmp = n > 1 ? (SqAnKey *)sq_calloc((size_t)n, sizeof(SqAnKey)) : NULL;
+    int filled = 0;
+    for (int i = 0; i < t->nrow; i++) {
+        SqRow *row = t->rows[i];
+        if (!row) continue;
+        if (ix && !sq_index_where_active(vm, db, t, ix, row)) continue;
+        SqVal *kv = (SqVal *)sq_calloc((size_t)ncols, sizeof(SqVal));
+        for (int k = 0; k < ncols; k++) {
+            if (!sq_an_key_get(vm, db, t, ix, acols, k, row, &kv[k])) {
+                for (int q = 0; q < k; q++) sqval_free(&kv[q]);
+                free(kv);
+                for (int q = 0; q < filled; q++) { for (int j = 0; j < ncols; j++) sqval_free(&arr[q].v[j]); free(arr[q].v); }
+                free(arr); free(tmp);
+                return 0;
+            }
+        }
+        arr[filled++].v = kv;
+    }
+    if (n > 1 && tmp) sq_an_msort(arr, tmp, 0, n, t, ix, acols, ncols);
+    Buf b; buf_init(&b); char z[64];
+    snprintf(z, sizeof(z), "%d", n); buf_append(&b, z);
+    for (int k = 1; k <= ncols; k++) {
+        int d = 0;
+        for (int i = 0; i < n; i++) {
+            if (i == 0 || sq_an_cmp(t, ix, acols, k, arr[i].v, arr[i - 1].v) != 0) d++;
+        }
+        long long term = d > 0 ? ((long long)n + d - 1) / d : 0;
+        buf_putc(&b, ' '); snprintf(z, sizeof(z), "%lld", term); buf_append(&b, z);
+    }
+    char *st = buf_take(&b);
+    sq_an_stat_add(stat, tbl, idxname, st ? st : "0");
+    free(st);
+    for (int i = 0; i < filled; i++) { for (int j = 0; j < ncols; j++) sqval_free(&arr[i].v[j]); free(arr[i].v); }
+    free(arr); free(tmp);
+    return 1;
+}
+static int sq_an_table_stats(VM *vm, SqDb *db, SqTable *t, SqTable *stat) {
+    if (!t || !stat || t->nrow == 0) return 1;
+    const char *tbl = sq_name_local(t->name);
+    int any_full = 0;
+    for (int ii = db->nindexes - 1; ii >= 0; ii--) {
+        SqIndex *ix = &db->indexes[ii];
+        if (!ix->name || !ix->table || !sq_table_in_schema(t, ix->name, ix->temp)) continue;
+        if (!sq_obj_local_eq(ix->table, tbl)) continue;
+        if (ix->ncols <= 0 || (!ix->cols && !ix->exprs)) continue;
+        if (!ix->partial) any_full = 1;
+        if (!sq_an_index_stats(vm, db, t, stat, tbl, ix, NULL, sq_name_local(ix->name), ix->ncols)) return 0;
+    }
+    int nai = sq_table_autoindex_count(t);
+    for (int num = nai; num >= 1; num--) {
+        int cols[128]; int nc = 0, ispk = 0;
+        if (sq_table_autoindex_info(t, num, cols, &nc, &ispk) < 0) continue;
+        if (nc <= 0 || nc > 128) continue;
+        any_full = 1;
+        char aname[256];
+        if (t->wr && ispk) snprintf(aname, sizeof(aname), "%s", tbl);
+        else snprintf(aname, sizeof(aname), "sqlite_autoindex_%s_%d", tbl, num);
+        if (!sq_an_index_stats(vm, db, t, stat, tbl, NULL, cols, aname, nc)) return 0;
+    }
+    if (!any_full) {
+        char nbuf[64]; snprintf(nbuf, sizeof(nbuf), "%d", t->nrow);
+        sq_an_stat_add(stat, tbl, NULL, nbuf);
+    }
+    return 1;
+}
+static int sq_table_is_in_an_schema(SqTable *t, const char *schema, int temp) {
+    if (!t || !t->name) return 0;
+    const char *dot = strchr(t->name, '.');
+    if (temp) return t->temp && !dot;
+    if (t->temp) return 0;
+    if (!schema) return !dot;
+    size_t sl = strlen(schema);
+    return dot && (size_t)(dot - t->name) == sl && !strncasecmp(t->name, schema, sl);
+}
+static int sq_an_populate_schema(VM *vm, SqDb *db, const char *schema, int temp) {
+    SqTable *stat = sq_an_ensure_stat(db, schema, temp);
+    if (!stat) return 1;
+    sq_an_clear_rows(stat, NULL);
+    for (int i = 0; i < db->ntables; i++) {
+        SqTable *t = db->tables[i];
+        if (!t || t == stat || !sq_table_is_in_an_schema(t, schema, temp)) continue;
+        const char *loc = sq_name_local(t->name);
+        if (!loc) continue;
+        if (sq_is_master_name(loc)) continue;
+        if (!strncmp(loc, "sqlite_", 7)) continue;
+        if (!sq_an_table_stats(vm, db, t, stat)) return 0;
+    }
+    return 1;
+}
+static int sq_an_stat_has_tbl(SqTable *stat, const char *tbl) {
+    if (!stat) return 0;
+    for (int i = 0; i < stat->nrow; i++) {
+        SqRow *r = stat->rows[i];
+        if (r && r->vals[0].t == SQ_TEXT && r->vals[0].s && !strcasecmp(r->vals[0].s, tbl)) return 1;
+    }
+    return 0;
+}
+static int sq_an_table_has_index(SqDb *db, SqTable *t) {
+    const char *tbl = sq_name_local(t->name);
+    for (int i = 0; i < db->nindexes; i++) {
+        SqIndex *ix = &db->indexes[i];
+        if (ix->name && ix->table && sq_table_in_schema(t, ix->name, ix->temp) && sq_obj_local_eq(ix->table, tbl)) return 1;
+    }
+    return sq_table_autoindex_count(t) > 0;
+}
+static int sq_an_optimize_schema(VM *vm, SqDb *db, const char *schema, int temp, int *changed) {
+    char snmbuf[256];
+    SqTable *stat;
+    if (temp) stat = sq_find_table_ns(db, "sqlite_stat1", 1);
+    else if (schema) { snprintf(snmbuf, sizeof(snmbuf), "%s.sqlite_stat1", schema); stat = sq_find_table(db, snmbuf); }
+    else stat = sq_find_table_ns(db, "sqlite_stat1", 0);
+    int any = 0;
+    for (int i = 0; i < db->ntables; i++) {
+        SqTable *t = db->tables[i];
+        if (!t || !sq_table_is_in_an_schema(t, schema, temp)) continue;
+        const char *loc = sq_name_local(t->name);
+        if (!loc || sq_is_master_name(loc) || !strncmp(loc, "sqlite_", 7)) continue;
+        if (t->nrow <= 0) continue;
+        if (stat && sq_an_stat_has_tbl(stat, loc)) continue;
+        if (!sq_an_table_has_index(db, t)) continue;
+        any = 1;
+        break;
+    }
+    if (!any) return 1;
+    if (!stat) {
+        stat = sq_an_ensure_stat(db, schema, temp);
+        *changed = 1;
+    }
+    for (int i = 0; i < db->ntables; i++) {
+        SqTable *t = db->tables[i];
+        if (!t || !sq_table_is_in_an_schema(t, schema, temp)) continue;
+        const char *loc = sq_name_local(t->name);
+        if (!loc || sq_is_master_name(loc) || !strncmp(loc, "sqlite_", 7)) continue;
+        if (t->nrow <= 0) continue;
+        if (sq_an_stat_has_tbl(stat, loc)) continue;
+        if (!sq_an_table_has_index(db, t)) continue;
+        if (!sq_an_table_stats(vm, db, t, stat)) return 0;
+        *changed = 1;
+    }
+    return 1;
+}
+static int sq_pragma_optimize(VM *vm, SqDb *db, const char *arg) {
+    if (arg && arg[0]) {
+        char *end = NULL;
+        long long mask = strtoll(arg, &end, 0);
+        if (end == arg || (mask & 0xffff) != 2) return 1;
+    }
+    int changed = 0;
+    if (!sq_an_optimize_schema(vm, db, NULL, 1, &changed)) return 0;
+    if (!sq_an_optimize_schema(vm, db, NULL, 0, &changed)) return 0;
+    for (int i = 0; i < db->nschemas; i++) {
+        if (!sq_an_optimize_schema(vm, db, db->schemas[i].name, 0, &changed)) return 0;
+    }
+    if (changed && !db->tx) sq_db_save(db);
+    return 1;
+}
 static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res, long long *changes_out, long long *lastid_out) {
     if (res) memset(res, 0, sizeof(*res));
     if (changes_out) *changes_out = 0; if (lastid_out) *lastid_out = 0;
@@ -13346,67 +13614,58 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
         sq_throw_sql(vm, "unable to identify the object to be reindexed"); return 0;
     }
     if (s->kind == ST_ANALYZE) {
-        int target_all = 0, target_temp = 0;
+        int target_all = 0, target_temp = 0, has_pre = 0;
         const char *tpre = NULL; char prebuf[128]; const char *tloc = NULL;
         if (!s->table || !s->table[0]) { target_all = 1; }
+        else if (!strcasecmp(s->table, "main")) { has_pre = 1; tpre = NULL; }
+        else if (!strcasecmp(s->table, "temp")) { has_pre = 1; tpre = "temp"; target_temp = 1; }
         else if (sq_name_schema_prefix(s->table, prebuf, sizeof(prebuf))) {
+            has_pre = 1;
             if (!strcasecmp(prebuf, "main")) { tpre = NULL; }
             else if (!strcasecmp(prebuf, "temp")) { tpre = "temp"; target_temp = 1; }
             else if (sq_schema_find(db, prebuf) >= 0) { tpre = prebuf; }
             else { char m[200]; snprintf(m, sizeof(m), "unknown database %s", prebuf); sq_throw_sql(vm, m); return 0; }
             tloc = strchr(s->table, '.') + 1;
-        } else {
-            if (sq_schema_find(db, s->table) >= 0 && !sq_find_table(db, s->table)) { tpre = s->table; target_all = 1; tloc = NULL; }
-            else { tloc = s->table; }
-        }
+        } else if (sq_schema_find(db, s->table) >= 0 && !sq_find_table(db, s->table)) {
+            tpre = s->table; tloc = NULL;
+        } else { tloc = s->table; }
+        SqTable *found_t = NULL;
         if (tloc) {
             if (target_temp) {
-                if (!sq_find_table_ns(db, tloc, 1)) { char m[220]; snprintf(m, sizeof(m), "no such table: %s", tloc); sq_throw_sql(vm, m); return 0; }
+                found_t = sq_find_table_ns(db, tloc, 1);
+            } else if (tpre) {
+                char full[256]; snprintf(full, sizeof(full), "%s.%s", tpre, tloc);
+                found_t = sq_find_table(db, full);
+            } else if (has_pre) {
+                found_t = sq_find_table_ns(db, tloc, 0);
             } else {
-                char full[256];
-                if (tpre) snprintf(full, sizeof(full), "%s.%s", tpre, tloc);
-                else snprintf(full, sizeof(full), "%s", tloc);
-                if (!sq_find_table(db, full)) { char m[220]; snprintf(m, sizeof(m), "no such table: %s", tloc); sq_throw_sql(vm, m); return 0; }
+                found_t = sq_find_table(db, tloc);
             }
+            if (!found_t) { char m[220]; snprintf(m, sizeof(m), "no such table: %s", tloc); sq_throw_sql(vm, m); return 0; }
         }
-        /* Ensure sqlite_stat1 exists in the selected schema(s). */
         if (target_all) {
-            for (int phase = 0; phase < 2 + db->nschemas; phase++) {
-                int is_temp = phase == 0;
-                const char *sche = phase < 2 ? NULL : (phase == 1 ? NULL : db->schemas[phase - 2].name);
-                if (phase == 1) is_temp = 0;
-                int temp = is_temp;
-                if (phase == 0 && db->ntables > 0) { int has_t = 0; for (int i = 0; i < db->ntables; i++) if (db->tables[i]->temp) has_t = 1; if (!has_t) continue; }
-                if (phase == 1 && db->ntables > 0) { /* main always ensured by ANALYZE semantics */ }
-                char nm[256];
-                if (sche) snprintf(nm, sizeof(nm), "%s.sqlite_stat1", sche);
-                else snprintf(nm, sizeof(nm), "sqlite_stat1");
-                SqTable *st = temp ? sq_find_table_ns(db, nm, 1) : (sche ? sq_find_table(db, nm) : sq_find_table_ns(db, nm, 0));
-                if (st) continue;
-                SqTable *nt = sq_add_table(db, nm);
-                nt->temp = temp; if (temp) db->temp_used = 1;
-                nt->sql = xstrdup("CREATE TABLE sqlite_stat1(tbl,idx,stat)");
-                nt->order = ++db->schema_seq; nt->ncol = 3;
-                nt->cols = (SqCol *)sq_calloc(3, sizeof(SqCol));
-                const char *cns[3] = {"tbl","idx","stat"};
-                for (int ci = 0; ci < 3; ci++) { nt->cols[ci].name = xstrdup(cns[ci]); nt->cols[ci].type = xstrdup(""); sqval_null(&nt->cols[ci].def); }
-                sq_schema_version_bump(db, nm, temp);
+            int has_temp = 0;
+            for (int i = 0; i < db->ntables; i++) if (sq_table_is_in_an_schema(db->tables[i], NULL, 1)) { has_temp = 1; break; }
+            if (has_temp && !sq_an_populate_schema(vm, db, NULL, 1)) return 0;
+            if (!sq_an_populate_schema(vm, db, NULL, 0)) return 0;
+            for (int si = 0; si < db->nschemas; si++) {
+                if (!sq_an_populate_schema(vm, db, db->schemas[si].name, 0)) return 0;
             }
-        } else {
-            char nm[256];
-            if (tpre && !target_temp) snprintf(nm, sizeof(nm), "%s.sqlite_stat1", tpre);
-            else snprintf(nm, sizeof(nm), "sqlite_stat1");
-            SqTable *st = target_temp ? sq_find_table_ns(db, "sqlite_stat1", 1) : (tpre ? sq_find_table(db, nm) : sq_find_table_ns(db, "sqlite_stat1", 0));
-            if (!st) {
-                SqTable *nt = sq_add_table(db, nm);
-                nt->temp = target_temp; if (target_temp) db->temp_used = 1;
-                nt->sql = xstrdup("CREATE TABLE sqlite_stat1(tbl,idx,stat)");
-                nt->order = ++db->schema_seq; nt->ncol = 3;
-                nt->cols = (SqCol *)sq_calloc(3, sizeof(SqCol));
-                const char *cns[3] = {"tbl","idx","stat"};
-                for (int ci = 0; ci < 3; ci++) { nt->cols[ci].name = xstrdup(cns[ci]); nt->cols[ci].type = xstrdup(""); sqval_null(&nt->cols[ci].def); }
-                sq_schema_version_bump(db, nm, target_temp);
+        } else if (!tloc) {
+            if (target_temp) { if (!sq_an_populate_schema(vm, db, NULL, 1)) return 0; }
+            else { if (!sq_an_populate_schema(vm, db, tpre, 0)) return 0; }
+        } else if (found_t) {
+            char sch[160]; const char *schp = NULL; int tmp = found_t->temp;
+            const char *dot = strchr(found_t->name, '.');
+            if (dot && !tmp) {
+                size_t n = (size_t)(dot - found_t->name);
+                if (n >= sizeof(sch)) n = sizeof(sch) - 1;
+                memcpy(sch, found_t->name, n); sch[n] = 0; schp = sch;
             }
+            SqTable *stat = sq_an_stat_for_table(db, found_t);
+            if (!stat) stat = sq_an_ensure_stat(db, schp, tmp);
+            sq_an_clear_rows(stat, sq_name_local(found_t->name));
+            if (!sq_an_table_stats(vm, db, found_t, stat)) return 0;
         }
         if (!db->tx) sq_db_save(db);
         return 1;
