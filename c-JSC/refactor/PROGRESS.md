@@ -5291,3 +5291,15 @@
   - 持久化：文件尾在 `CJSCRowid1` 后追加可选 `CJSCWR1` 段（每表 wr/strict 标志），旧文件缺段按 0 读入；表克隆/保存点复制 wr/strict/pk_desc；ALTER TABLE RENAME 同步重写索引/触发器 DDL 中的旧表名以利重放。
 - 验证：O2 构建 `/tmp/w314_build1.log` RC=0、0 error。新增 `/tmp/w314_probe1.cjs`（建表规则/伪列/索引/PRAGMA/整数主键 DESC）仅 `PRAGMA table_list` 行序与 Node v22.24 不同（既有表列表顺序差异）；`/tmp/w314_wr3.cjs`（WITHOUT ROWID 排序、复合 DESC PK、NOCASE、NOCASE/upsert/replace/触发器/savepoint/RETURNING/last_insert_rowid）仅 `nc1` 多行 INSERT 约束失败未整句回滚一项差异；`/tmp/w314_wr4.cjs`（NOCASE 与 DESC 主键排序/更新）与 Node 零 diff；`/tmp/w314_persist2.cjs`（文件重开保留 wr/strict/排序、rename/add column/update）零 diff；`/tmp/w314_strict.cjs` 仅剩 BLOB 在 JS 结果中的渲染差异（Node `{"0":1,"1":2}`，c-JSC `[1,2]`，既有问题）；回归 w313_trig_rowid/w313_probe3、w312_rowid3/4/join/uf/more、w311_coll/more、w305_persist0 零 diff；三份基线 sha256 未变。
 - 遗留：多行 INSERT（以及部分 UPDATE）中途触发约束/STRICT 错误时，c-JSC 已写入的前序行未回滚（SQLite 整句原子回滚，见 w314_wr3 nc1）；`ALTER TABLE t RENAME`+索引+`DROP COLUMN` 组合的文件重开在复检脚本 `/tmp/w314_wr2.cjs` 仍报 `file is not a database`（待定位重放/改列路径）；视图 INSTEAD OF 触发器 `NEW.rowid`、RETURNING columns()、JOIN 无 ON、UPSERT 指定 rowid 为冲突目标及更早遗留不变。
+
+## w315: node:sqlite 语句原子回滚、RETURNING columns() 与约束补全
+
+- `src/node_sqlite.inc.c` 9745→9853（+108）：
+  - 语句级原子回滚：`sq_exec_stmt` 对所有顶层 INSERT/UPDATE/DELETE（不再仅限存在触发器时）在入口克隆表集合与 last_insert_rowid/last_changes/total_changes，遇错恢复；保留 RAISE(FAIL) 保留部分改动、RAISE(ROLLBACK) 在事务内回滚整事务的语义。多行 INSERT/UPDATE、UPDATE FROM、UPSERT、STRICT/NOT NULL/唯一约束/触发器中途失败时整句改动回滚，匹配 SQLite 默认 ABORT。
+  - JOIN 无 ON/USING：SELECT 的 JOIN 解析允许省略 ON 约束，按交叉连接执行（`FROM n JOIN q` 不再报 expected ON）。
+  - RETURNING 的 `columns()` 元数据：不执行语句即可返回 INSERT/UPDATE/DELETE ... RETURNING 的列元数据（name/column/database/table/type），支持 `*` 展开、伪列 rowid 的 column=rowid/type=INTEGER、INTEGER PRIMARY KEY 别名列映射到 PK 元数据、表达式列 column/table/type 为 null。
+  - 视图 INSTEAD OF 触发器：物化视图临时表标记为无 rowid（wr=1），`NEW.rowid`/`OLD.rowid` 在触发器表达式校验阶段报 `no such column: NEW.rowid`，不再在视图 DML 列清单阶段报 `table <view> has no column named rowid`。
+  - ALTER TABLE：RENAME COLUMN 同步更新索引列名与索引 SQL；DROP COLUMN 拒绝被索引引用的列并报 `error in index <idx> after drop column: no such column: <col>`，修复 rename+index+drop 后重开报 file is not a database。
+  - UPDATE 约束补全：单表 UPDATE、UPDATE FROM 与 UPSERT DO UPDATE 在写回前构造候选行并执行 STRICT 校验与 NOT NULL 校验（报 `NOT NULL constraint failed: 表.列`），此前 UPDATE 路径未检查 NOT NULL。
+- 验证：O2 构建 `/tmp/w315_build7.log` RC=0、0 error。新增 `/tmp/w315_atomic.cjs`（多行 UPDATE/INSERT/OR IGNORE/STRICT/触发器/显式事务回滚）、`/tmp/w315_stricttrig.cjs`（STRICT/NOT NULL 与 BEFORE 触发器时序）、`/tmp/w315_updmore.cjs`（UPDATE FROM 与 UPSERT DO UPDATE 约束）均与 Node v22.24 零 diff；回归 w314_wr2（修复后重开零 diff）、w314_wr3、w314_wr4、w314_persist2、w313_labels2、w313_trig_more/more2、w313_trig_rowid、w313_probe3、w312_rowid3/4/join/uf/more、w311_coll/more 均零 diff；w314_strict 仅剩既有 BLOB JS 渲染差异，w314_probe1 仅剩既有 PRAGMA table_list 行序差异；三份基线 sha256 未变。
+- 遗留：ALTER TABLE ADD/DROP COLUMN 仍未回写 t->sql（sqlite_master.sql 可能与实际列不一致）；JOIN USING/NATURAL 未支持；UPSERT 指定 rowid 冲突目标未实现；STRICT 对 BEFORE 触发器自定义 JS 副作用时序未细测；w314 及更早遗留（BLOB JS 渲染、表序、RETURNING 部分边界等）不变。

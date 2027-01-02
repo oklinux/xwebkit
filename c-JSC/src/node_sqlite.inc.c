@@ -2171,7 +2171,6 @@ static void sq_parse_select(SqParser *p, SqStmt *s) {
             if ((jas || sq_cur(p)->kind == SQ_TK_ID) && !sq_is_clause_kw(sq_cur(p))) ja = sq_take_id(p);
             SqExpr *on = NULL;
             if (sq_accept_kw(p, "ON")) on = sq_parse_expr(p);
-            else if (!comma_join) { sq_expect_kw(p, "ON"); on = sq_parse_expr(p); }
             if (s->njoins + 1 > s->njoincap) { s->njoincap = s->njoincap ? s->njoincap * 2 : 4; s->joins = (SqJoin *)xrealloc(s->joins, sizeof(SqJoin) * (size_t)s->njoincap); }
             s->joins[s->njoins].left = left; s->joins[s->njoins].table = jt; s->joins[s->njoins].alias = ja; s->joins[s->njoins].on = on; s->njoins++;
         }
@@ -7534,6 +7533,7 @@ static int sq_exec_view_dml(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult 
     g_sq_view_seq = seq;
     SqTable *vt = sq_find_table(db, vtmp);
     if (!vt) { sq_db_remove_table(db, vtmp); return sq_dml_table_missing(vm, db, s->table); }
+    vt->wr = 1; /* views have no rowid pseudo-column for NEW/OLD validation */
     int rc = 0;
     const char *alias = NULL;
     SqEval ctx; memset(&ctx, 0, sizeof(ctx)); ctx.vm = vm; ctx.db = db; ctx.bind = bind; ctx.table = vt; ctx.alias = alias;
@@ -8295,6 +8295,12 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
             if (!s->alias) { sq_throw_sql(vm, "syntax error"); return 0; }
             if (sq_table_col(t, s->alias) >= 0) { char m[220]; snprintf(m, sizeof(m), "duplicate column name: %s", s->alias); sq_throw_sql(vm, m); return 0; }
             if (t->sql) { char *nsql = sq_rewrite_ddl_ident(t->sql, t->cols[ci].name, s->alias); free(t->sql); t->sql = nsql; }
+            for (int ii = 0; ii < db->nindexes; ii++) {
+                SqIndex *ix = &db->indexes[ii];
+                if (!ix->table || strcasecmp(ix->table, t->name)) continue;
+                for (int k = 0; k < ix->ncols; k++) if (ix->cols[k] && !strcasecmp(ix->cols[k], t->cols[ci].name)) { free(ix->cols[k]); ix->cols[k] = xstrdup(s->alias); }
+                if (ix->sql) { char *nsql = sq_rewrite_ddl_ident(ix->sql, t->cols[ci].name, s->alias); free(ix->sql); ix->sql = nsql; }
+            }
             free(t->cols[ci].name); t->cols[ci].name = xstrdup(s->alias);
         } else if (s->alter_action == 2) {
             if (!s->alter_col) { sq_throw_sql(vm, "syntax error"); return 0; }
@@ -8338,6 +8344,14 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
                     char m[260];
                     if (t->cons[q].is_pk) snprintf(m, sizeof(m), "cannot drop PRIMARY KEY column: \"%s\"", s->alter_col);
                     else snprintf(m, sizeof(m), "cannot drop UNIQUE column: \"%s\"", s->alter_col);
+                    sq_throw_sql(vm, m); return 0;
+                }
+            }
+            for (int ii = 0; ii < db->nindexes; ii++) {
+                SqIndex *ix = &db->indexes[ii];
+                if (!ix->table || strcasecmp(ix->table, t->name)) continue;
+                for (int k = 0; k < ix->ncols; k++) if (ix->cols[k] && !strcasecmp(ix->cols[k], s->alter_col)) {
+                    char m[300]; snprintf(m, sizeof(m), "error in index %s after drop column: no such column: %s", ix->name ? ix->name : "", s->alter_col);
                     sq_throw_sql(vm, m); return 0;
                 }
             }
@@ -8634,6 +8648,24 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
                                 }
                             }
                         }
+                        {
+                            SqVal *sc = (SqVal *)sq_calloc((size_t)(t->ncol ? t->ncol : 1), sizeof(SqVal));
+                            for (int k = 0; k < t->ncol; k++) sqval_copy(&sc[k], &orow->vals[k]);
+                            for (int ui = 0; ui < nups; ui++) { int col = ucols[ui]; sqval_free(&sc[col]); sqval_copy(&sc[col], &unvs[ui]); sq_affinity(t->cols[col].type, &sc[col]); }
+                            int vok = 1;
+                            if (t->strict && !sq_strict_check_row(vm, t, sc)) vok = 0;
+                            if (vok) for (int k = 0; k < t->ncol; k++) if (t->cols[k].notnull && sc[k].t == SQ_NULL) {
+                                char m[220]; snprintf(m, sizeof(m), "NOT NULL constraint failed: %s.%s", t->name, t->cols[k].name);
+                                sq_throw_sql(vm, m); vok = 0; break;
+                            }
+                            for (int k = 0; k < t->ncol; k++) sqval_free(&sc[k]);
+                            free(sc);
+                            if (!vok) {
+                                if (oldcopy) { sq_row_free(oldcopy, t->ncol); sq_row_free(unew, t->ncol); }
+                                for (int ui = 0; ui < nups; ui++) sqval_free(&unvs[ui]); free(unvs); free(ucols);
+                                for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); free(target); { if (has_insel) sq_result_free(&insel); return 0; }
+                            }
+                        }
                         for (int ui = 0; ui < nups; ui++) { int col = ucols[ui]; sqval_free(&orow->vals[col]); sqval_copy(&orow->vals[col], &unvs[ui]); sq_affinity(t->cols[col].type, &orow->vals[col]); }
                         for (int ui = 0; ui < nups; ui++) sqval_free(&unvs[ui]);
                         free(unvs);
@@ -8772,14 +8804,19 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
                         free(tcols); return 0;
                     }
                 }
-                if (t->strict) {
+                {
                     SqVal *sc = (SqVal *)sq_calloc((size_t)(t->ncol ? t->ncol : 1), sizeof(SqVal));
                     for (int k = 0; k < t->ncol; k++) sqval_copy(&sc[k], &row->vals[k]);
                     for (int i = 0; i < s->nset; i++) { int ci = tcols[i]; if (ci < t->ncol) { sqval_free(&sc[ci]); sqval_copy(&sc[ci], &nv[i]); sq_affinity(t->cols[ci].type, &sc[ci]); } }
-                    int sok = sq_strict_check_row(vm, t, sc);
+                    int vok = 1;
+                    if (t->strict && !sq_strict_check_row(vm, t, sc)) vok = 0;
+                    if (vok) for (int k = 0; k < t->ncol; k++) if (t->cols[k].notnull && sc[k].t == SQ_NULL) {
+                        char m[220]; snprintf(m, sizeof(m), "NOT NULL constraint failed: %s.%s", t->name, t->cols[k].name);
+                        sq_throw_sql(vm, m); vok = 0; break;
+                    }
                     for (int k = 0; k < t->ncol; k++) sqval_free(&sc[k]);
                     free(sc);
-                    if (!sok) {
+                    if (!vok) {
                         for (int i = 0; i < s->nset; i++) sqval_free(&nv[i]); free(nv);
                         if (uold) { sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol); }
                         free(tcols); return 0;
@@ -8877,14 +8914,19 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
                                 }
                             }
                             if (nv) {
-                            if (t->strict) {
+                            {
                                 SqVal *sc = (SqVal *)sq_calloc((size_t)(t->ncol ? t->ncol : 1), sizeof(SqVal));
                                 for (int k = 0; k < t->ncol; k++) sqval_copy(&sc[k], &row->vals[k]);
                                 for (int i = 0; i < s->nset; i++) { int ci2 = tcols[i]; if (ci2 < t->ncol) { sqval_free(&sc[ci2]); sqval_copy(&sc[ci2], &nv[i]); sq_affinity(t->cols[ci2].type, &sc[ci2]); } }
-                                int sok = sq_strict_check_row(vm, t, sc);
+                                int vok = 1;
+                                if (t->strict && !sq_strict_check_row(vm, t, sc)) vok = 0;
+                                if (vok) for (int k = 0; k < t->ncol; k++) if (t->cols[k].notnull && sc[k].t == SQ_NULL) {
+                                    char m[220]; snprintf(m, sizeof(m), "NOT NULL constraint failed: %s.%s", t->name, t->cols[k].name);
+                                    sq_throw_sql(vm, m); vok = 0; break;
+                                }
                                 for (int k = 0; k < t->ncol; k++) sqval_free(&sc[k]);
                                 free(sc);
-                                if (!sok) {
+                                if (!vok) {
                                     for (int i = 0; i < s->nset; i++) sqval_free(&nv[i]); free(nv); nv = NULL; eval_ok = 0; trig_abort = 1;
                                 }
                             }
@@ -9044,7 +9086,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
 }
 
 static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res, long long *changes_out, long long *lastid_out) {
-    int need_snap = db && s && db->ntriggers > 0 && db->trig_depth == 0 &&
+    int need_snap = db && s && db->trig_depth == 0 &&
         (s->kind == ST_INSERT || s->kind == ST_UPDATE || s->kind == ST_DELETE);
     SqTable **snap = NULL; int nsnap = 0;
     long long sc = 0, st = 0, sli = 0;
@@ -9403,20 +9445,86 @@ static Value sq_run_stmt_mode(VM *vm, Value thisv, int argc, Value *argv, int mo
     }
     if (mode == 15125) { /* columns */
         Obj *arr = obj_new(OBJ_ARRAY);
-        if (!st->ast || st->ast->kind != ST_SELECT) return v_obj(arr);
-        SqBind b; memset(&b, 0, sizeof(b)); b.allow_bare = 1;
-        SqResult res; memset(&res, 0, sizeof(res));
-        if (!sq_exec_stmt(vm, db, st->ast, &b, &res, NULL, NULL)) { sq_result_free(&res); return v_undef(); }
-        for (int i = 0; i < res.ncol; i++) {
-            Obj *c = obj_new(OBJ_OBJECT); c->proto = NULL; c->proto_is_null_explicit = 1;
-            obj_set(c, "column", res.columns[i] ? v_str(res.columns[i]) : v_null());
-            obj_set(c, "database", res.columns[i] ? v_str("main") : v_null());
-            obj_set(c, "name", v_str(res.names[i] ? res.names[i] : ""));
-            obj_set(c, "table", res.tables[i] ? v_str(res.tables[i]) : v_null());
-            obj_set(c, "type", res.types[i] ? v_str(res.types[i]) : v_null());
-            array_push_raw(arr, v_obj(c));
+        if (!st->ast) return v_obj(arr);
+        if (st->ast->kind == ST_SELECT) {
+            SqBind b; memset(&b, 0, sizeof(b)); b.allow_bare = 1;
+            SqResult res; memset(&res, 0, sizeof(res));
+            if (!sq_exec_stmt(vm, db, st->ast, &b, &res, NULL, NULL)) { sq_result_free(&res); return v_undef(); }
+            for (int i = 0; i < res.ncol; i++) {
+                Obj *c = obj_new(OBJ_OBJECT); c->proto = NULL; c->proto_is_null_explicit = 1;
+                obj_set(c, "column", res.columns[i] ? v_str(res.columns[i]) : v_null());
+                obj_set(c, "database", res.columns[i] ? v_str("main") : v_null());
+                obj_set(c, "name", v_str(res.names[i] ? res.names[i] : ""));
+                obj_set(c, "table", res.tables[i] ? v_str(res.tables[i]) : v_null());
+                obj_set(c, "type", res.types[i] ? v_str(res.types[i]) : v_null());
+                array_push_raw(arr, v_obj(c));
+            }
+            sq_result_free(&res);
+            return v_obj(arr);
         }
-        sq_result_free(&res);
+        if ((st->ast->kind == ST_INSERT || st->ast->kind == ST_UPDATE || st->ast->kind == ST_DELETE) &&
+            st->ast->returning && st->ast->table) {
+            SqTable *t = sq_find_table(db, st->ast->table);
+            if (t) {
+                const char *dbname = t->temp ? "temp" : "main";
+                for (int i = 0; i < st->ast->nitems; i++) {
+                    SqSelItem *it = &st->ast->items[i];
+                    SqExpr *e = it->e;
+                    if (e && e->kind == EX_STAR) {
+                        for (int ci = 0; ci < t->ncol; ci++) {
+                            Obj *c = obj_new(OBJ_OBJECT); c->proto = NULL; c->proto_is_null_explicit = 1;
+                            const char *cn = t->cols[ci].name ? t->cols[ci].name : "";
+                            obj_set(c, "column", v_str(cn));
+                            obj_set(c, "database", v_str(dbname));
+                            obj_set(c, "name", v_str(cn));
+                            obj_set(c, "table", v_str(t->name ? t->name : ""));
+                            obj_set(c, "type", (t->cols[ci].type && t->cols[ci].type[0]) ? v_str(t->cols[ci].type) : v_null());
+                            array_push_raw(arr, v_obj(c));
+                        }
+                        continue;
+                    }
+                    char *nm = NULL; int ci = -1, pseudo = 0;
+                    int alias_set = (it->alias && it->alias[0]);
+                    if (alias_set) nm = xstrdup(it->alias);
+                    if (e && e->kind == EX_COL && e->name) {
+                        ci = sq_table_col(t, e->name);
+                        if (ci < 0 && !t->wr && sq_is_rowid_name(e->name)) {
+                            int ac = sq_rowid_alias_col(t);
+                            if (ac >= 0) {
+                                ci = ac;
+                                if (!nm) nm = xstrdup(t->cols[ac].name ? t->cols[ac].name : e->name);
+                            } else {
+                                pseudo = 1;
+                                if (!nm) nm = xstrdup("rowid");
+                            }
+                        } else if (ci >= 0 && !nm) nm = xstrdup(e->name);
+                    }
+                    if (!nm) nm = sq_expr_label(e, it->alias);
+                    Obj *c = obj_new(OBJ_OBJECT); c->proto = NULL; c->proto_is_null_explicit = 1;
+                    if (pseudo) {
+                        obj_set(c, "column", v_str("rowid"));
+                        obj_set(c, "database", v_str(dbname));
+                        obj_set(c, "name", v_str(nm));
+                        obj_set(c, "table", v_str(t->name ? t->name : ""));
+                        obj_set(c, "type", v_str("INTEGER"));
+                    } else if (ci >= 0 && ci < t->ncol) {
+                        obj_set(c, "column", v_str(t->cols[ci].name ? t->cols[ci].name : ""));
+                        obj_set(c, "database", v_str(dbname));
+                        obj_set(c, "name", v_str(nm));
+                        obj_set(c, "table", v_str(t->name ? t->name : ""));
+                        obj_set(c, "type", (t->cols[ci].type && t->cols[ci].type[0]) ? v_str(t->cols[ci].type) : v_null());
+                    } else {
+                        obj_set(c, "column", v_null());
+                        obj_set(c, "database", v_null());
+                        obj_set(c, "name", v_str(nm));
+                        obj_set(c, "table", v_null());
+                        obj_set(c, "type", v_null());
+                    }
+                    free(nm);
+                    array_push_raw(arr, v_obj(c));
+                }
+            }
+        }
         return v_obj(arr);
     }
     SqBind bind;
