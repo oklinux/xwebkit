@@ -5505,7 +5505,10 @@ static void sq_fts_set_tokenizer(const SqTable *t) {
 static void sq_fts_reset_query(void) { g_sq_fts_q[0] = 0; g_sq_fts_tab = NULL; g_sq_fts_row = NULL; }
 static int sq_fts_split(const char *str, char out[][64], int maxw);
 static int sq_fts_row_match(const SqTable *t, const SqRow *row, const char *q, const char *col);
-static void sq_fts_highlight_text(Buf *b, const char *text, const char *open, const char *close, int snippet_mode);
+typedef struct SqHlRange { int s, e, pid; } SqHlRange;
+static int sq_fts_hl_ranges(const SqTable *ft, int ci, const char *text, SqHlRange *out, int maxr);
+static void sq_fts_highlight_column(Buf *b, const SqTable *ft, int ci, const char *text, const char *open, const char *close);
+static void sq_fts_snippet_column(Buf *b, const SqTable *ft, int ci, const char *text, const char *open, const char *close, const char *ellip, long long max_tok);
 static double sq_fts_bm25_score(const SqTable *ft, const SqRow *fr, const double *weights, int nw);
 static int sq_eval_func_builtin(SqEval *ctx, SqExpr *e, SqVal *out) {
     VM *vm = ctx->vm;
@@ -5513,31 +5516,16 @@ static int sq_eval_func_builtin(SqEval *ctx, SqExpr *e, SqVal *out) {
     int na = e->nargs;
     if (!strcasecmp(fn, "highlight") || !strcasecmp(fn, "snippet") || !strcasecmp(fn, "bm25")) {
         int isbm = !strcasecmp(fn, "bm25"), issnip = !strcasecmp(fn, "snippet");
+        if (!isbm && na != (issnip ? 6 : 4)) {
+            char mm[128]; snprintf(mm, sizeof(mm), "wrong number of arguments to function %s()", issnip ? "snippet" : "highlight");
+            return sq_eval_error(vm, mm);
+        }
         const SqTable *ft = g_sq_fts_tab;
         const SqRow *fr = ctx->row ? ctx->row : g_sq_fts_row;
         if (!ft && ctx->table && ctx->table->fts) ft = ctx->table;
         if (!ft && ctx->nsources > 0) { for (int si = 0; si < ctx->nsources; si++) if (ctx->tables[si] && ctx->tables[si]->fts) { ft = ctx->tables[si]; break; } }
         if (isbm && (!ft || !fr)) { sqval_real(out, 0.0); return 1; }
         if (!ft || !fr) { sqval_null(out); return 1; }
-        if (g_sq_fts_col[0]) { /* column filter does not restrict highlight target */ }
-        int ai0 = isbm ? 0 : 1;
-        int ci = 0;
-        if (!isbm) {
-            if (na < 1) { sqval_null(out); return 1; }
-            if (e->args[0] && e->args[0]->kind == EX_COL) ci = 0; /* table-name arg */
-            SqVal cv; if (na >= 2) {
-                if (!sq_eval(ctx, e->args[1], &cv)) return 0;
-                ci = (int)sqval_i64(&cv); sqval_free(&cv);
-                if (ci < 0) ci = 0;
-            }
-            if (ci >= ft->ncol) { sqval_null(out); return 1; }
-        }
-        char *open = NULL, *close = NULL;
-        if (!isbm && !issnip && na >= 4) {
-            SqVal ov; if (!sq_eval(ctx, e->args[2], &ov)) return 0;
-            SqVal clv; if (!sq_eval(ctx, e->args[3], &clv)) { sqval_free(&ov); return 0; }
-            open = sqval_text_dup(&ov); close = sqval_text_dup(&clv); sqval_free(&ov); sqval_free(&clv);
-        }
         if (isbm) {
             int nw = na > 1 ? na - 1 : 0;
             double *ws = nw > 0 ? (double *)xmalloc(sizeof(double) * (size_t)nw) : NULL;
@@ -5547,26 +5535,65 @@ static int sq_eval_func_builtin(SqEval *ctx, SqExpr *e, SqVal *out) {
                 ws[wi] = sqval_num(&wv); sqval_free(&wv);
             }
             double sc = sq_fts_bm25_score(ft, fr, ws, nw);
-            free(ws); free(open); free(close);
-            sqval_real(out, sc); return 1;
+            free(ws); sqval_real(out, sc); return 1;
+        }
+        int ci = 0, ci_raw = 0;
+        {
+            SqVal cv; if (!sq_eval(ctx, e->args[1], &cv)) return 0;
+            if (cv.t == SQ_TEXT && cv.s && cv.s[0]) {
+                ci = -1;
+                for (int k = 0; k < ft->ncol; k++) if (ft->cols[k].name && !strcasecmp(ft->cols[k].name, cv.s)) { ci = k; break; }
+                if (ci < 0) { sqval_free(&cv); return sq_eval_error(vm, "no such column: invalid column number"); }
+                ci_raw = ci;
+            } else {
+                ci_raw = (int)sqval_i64(&cv);
+                ci = ci_raw < 0 ? 0 : ci_raw;
+            }
+            sqval_free(&cv);
+        }
+        if (ci_raw >= ft->ncol) { sqval_null(out); return 1; }
+        if (issnip && ci_raw == -1) {
+            int bestci = 0, bestsc = -1;
+            sq_fts_set_tokenizer(ft);
+            for (int k = 0; k + ci < ft->ncol && k < ft->ncol; k++) {
+                const SqVal *vv = &fr->vals[k];
+                if (vv->t != SQ_TEXT || !vv->s || !vv->s[0]) continue;
+                SqHlRange tr[256];
+                int tnr = sq_fts_hl_ranges(ft, k, vv->s, tr, 256);
+                int seen[256]; memset(seen, 0, sizeof(seen)); int sc = 0;
+                for (int j = 0; j < tnr; j++) { int pid = tr[j].pid; if (pid < 0) pid = 0; if (pid > 255) pid = 255; if (!seen[pid]) { seen[pid] = 1; sc++; } }
+                if (sc > bestsc) { bestsc = sc; bestci = k; if (sc >= 64) break; }
+            }
+            ci = bestci;
+        }
+        char *open = NULL, *close = NULL, *ellip = NULL;
+        {
+            SqVal ov, clv;
+            if (!sq_eval(ctx, e->args[2], &ov)) return 0;
+            if (!sq_eval(ctx, e->args[3], &clv)) { sqval_free(&ov); return 0; }
+            if (ov.t != SQ_NULL) open = sqval_text_dup(&ov);
+            if (clv.t != SQ_NULL) close = sqval_text_dup(&clv);
+            sqval_free(&ov); sqval_free(&clv);
+            if (issnip) {
+                SqVal ev;
+                if (!sq_eval(ctx, e->args[4], &ev)) { free(open); free(close); return 0; }
+                if (ev.t != SQ_NULL) ellip = sqval_text_dup(&ev);
+                sqval_free(&ev);
+            }
+        }
+        long long max_tok = 64;
+        if (issnip) {
+            SqVal nv; if (!sq_eval(ctx, e->args[5], &nv)) { free(open); free(close); free(ellip); return 0; }
+            max_tok = (nv.t == SQ_NULL) ? 64 : sqval_i64(&nv); sqval_free(&nv);
         }
         const SqVal *v = &fr->vals[ci];
         char *txt = v->t == SQ_TEXT ? xstrdup(v->s ? v->s : "") : sqval_text_dup(v);
         Buf hb; buf_init(&hb);
         sq_fts_set_tokenizer(ft);
-        sq_fts_highlight_text(&hb, txt, issnip && na >= 3 ? NULL : open, issnip && na >= 3 ? NULL : close, issnip);
-        if (issnip) {
-            /* open/close for snippet are args 2,3; ellipsis arg 4 */
-            SqVal ov, clv; char *oo = NULL, *cc = NULL;
-            if (na >= 4) { if (!sq_eval(ctx, e->args[2], &ov)) { free(txt); free(hb.data); free(open); free(close); return 0; } oo = sqval_text_dup(&ov); sqval_free(&ov); }
-            if (na >= 5) { if (!sq_eval(ctx, e->args[3], &clv)) { free(txt); free(hb.data); free(oo); free(open); free(close); return 0; } cc = sqval_text_dup(&clv); sqval_free(&clv); }
-            free(hb.data); buf_init(&hb);
-            sq_fts_set_tokenizer(ft);
-            sq_fts_highlight_text(&hb, txt, oo, cc, 1);
-            free(oo); free(cc);
-        }
+        if (issnip) sq_fts_snippet_column(&hb, ft, ci, txt, open, close, ellip, max_tok);
+        else sq_fts_highlight_column(&hb, ft, ci, txt, open, close);
         sqval_text(out, hb.data ? hb.data : "", (int)hb.len);
-        free(txt); free(hb.data); free(open); free(close); return 1;
+        free(txt); free(hb.data); free(open); free(close); free(ellip); return 1;
     }
     { int dtr = sq_eval_datetime_builtin(ctx, e, fn, out); if (dtr >= 0) return dtr; }
     { int mth = sq_eval_math_builtin(ctx, e, fn, out); if (mth >= 0) return mth; }
@@ -8047,37 +8074,146 @@ static void sq_fts_tri_highlight(Buf *b, const char *text, const char *open, con
     }
     if (i < end) buf_append_n(b, text + i, (size_t)(end - i));
 }
-static void sq_fts_highlight_text(Buf *b, const char *text, const char *open, const char *close, int snippet_mode) {
-    if (!text) return;
-    if (g_sq_fts_tab) sq_fts_set_tokenizer(g_sq_fts_tab);
-    if (g_sq_fts_trigram) { sq_fts_tri_highlight(b, text, open, close, snippet_mode); return; }
-    char qw[64][64]; int nq = sq_fts_split(g_sq_fts_q, qw, 64);
-    char tw[1024][64]; int tst[1024], ten[1024];
-    int nt = sq_fts_tokenize(text, tw, tst, ten, 1024);
-    int n = (int)strlen(text), first = -1;
-    for (int t = 0; t < nt && first < 0; t++)
-        for (int k = 0; k < nq; k++)
-            if (!strcmp(tw[t], qw[k])) { first = tst[t]; break; }
-    int start = 0, end = n;
-    if (snippet_mode) {
-        if (first < 0) first = 0;
-        start = first > 20 ? first - 20 : 0;
-        end = start + 80 < n ? start + 80 : n;
+static int sq_hl_range_cmp(const void *a, const void *b) {
+    const SqHlRange *x = (const SqHlRange *)a, *y = (const SqHlRange *)b;
+    if (x->s != y->s) return x->s < y->s ? -1 : 1;
+    if (x->e != y->e) return x->e < y->e ? -1 : 1;
+    return 0;
+}
+static void sq_hl_merge(SqHlRange *rs, int *nrs) {
+    if (*nrs <= 1) return;
+    qsort(rs, (size_t)*nrs, sizeof(SqHlRange), sq_hl_range_cmp);
+    int out = 0;
+    for (int i = 0; i < *nrs; i++) {
+        if (out > 0 && rs[i].s <= rs[out - 1].e) {
+            if (rs[i].e > rs[out - 1].e) rs[out - 1].e = rs[i].e;
+        } else rs[out++] = rs[i];
     }
-    int i = start, ti = 0;
-    while (i < end) {
-        while (ti < nt && ten[ti] <= i) ti++;
-        int hl = 0;
-        if (ti < nt && tst[ti] == i && ten[ti] <= n) {
-            for (int k = 0; k < nq; k++) if (!strcmp(tw[ti], qw[k])) {
-                buf_append(b, open ? open : "");
-                buf_append_n(b, text + tst[ti], (size_t)(ten[ti] - tst[ti]));
-                buf_append(b, close ? close : "");
-                i = ten[ti]; ti++; hl = 1; break;
+    *nrs = out;
+}
+static int sq_fts_tok_range_match(char tw[][64], int idx, const SqFtsPhrase *ph) {
+    for (int k = 0; k < ph->ntok; k++) {
+        int last = (k == ph->ntok - 1);
+        if (last && ph->prefix) { if (strncmp(tw[idx + k], ph->toks[k], strlen(ph->toks[k])) != 0) return 0; }
+        else if (strcmp(tw[idx + k], ph->toks[k]) != 0) return 0;
+    }
+    return 1;
+}
+static int sq_fts_hl_ranges(const SqTable *ft, int ci, const char *text, SqHlRange *out, int maxr) {
+    if (!ft || !text || maxr <= 0) return 0;
+    if (g_sq_fts_tab) sq_fts_set_tokenizer(ft);
+    char tw[2048][64]; int tst[2048], ten[2048];
+    int nt = sq_fts_tokenize(text, tw, tst, ten, 2048);
+    if (nt <= 0) return 0;
+    const char *cname = (ci >= 0 && ci < ft->ncol && ft->cols[ci].name) ? ft->cols[ci].name : "";
+    int nr = 0;
+    if (g_sq_fts_trigram) {
+        char qw[256][64]; int nq = sq_fts_tri_collect_query(qw, 256);
+        for (int t = 0; t < nt && nr < maxr; t++) {
+            int hit = -1;
+            for (int k = 0; k < nq; k++) if (!strcmp(tw[t], qw[k])) { hit = k; break; }
+            if (hit >= 0) { out[nr].s = tst[t]; out[nr].e = ten[t]; out[nr].pid = hit; nr++; }
+        }
+        sq_hl_merge(out, &nr);
+        return nr;
+    }
+    if (g_sq_fts_col[0] && (!cname[0] || strcasecmp(g_sq_fts_col, cname))) return 0;
+    SqFtsPhrase qp[64]; int nq = sq_fts_query_phrases(qp, 64);
+    for (int qi = 0; qi < nq && nr < maxr; qi++) {
+        const SqFtsPhrase *ph = &qp[qi];
+        if (ph->ntok <= 0) continue;
+        if (ph->col[0] && (!cname[0] || strcasecmp(ph->col, cname))) continue;
+        if (ph->colset[0] && (!cname[0] || !sq_fts_colset_has(ph->colset, cname))) continue;
+        for (int i = 0; i + ph->ntok <= nt && nr < maxr; i++) {
+            if (!sq_fts_tok_range_match(tw, i, ph)) continue;
+            out[nr].s = tst[i]; out[nr].e = ten[i + ph->ntok - 1]; out[nr].pid = qi; nr++;
+        }
+    }
+    sq_hl_merge(out, &nr);
+    return nr;
+}
+static void sq_fts_render_ranges(Buf *b, const char *text, int from, int to, const SqHlRange *rs, int nrs, const char *open, const char *close) {
+    if (!text || to < from) return;
+    int i = from;
+    for (int k = 0; k < nrs && i < to; k++) {
+        int ss = rs[k].s > from ? rs[k].s : from;
+        int ee = rs[k].e < to ? rs[k].e : to;
+        if (ee <= ss || ee <= i) continue;
+        if (ss < i) ss = i;
+        if (ss > i) buf_append_n(b, text + i, (size_t)(ss - i));
+        if (open) buf_append(b, open);
+        buf_append_n(b, text + ss, (size_t)(ee - ss));
+        if (close) buf_append(b, close);
+        i = ee;
+    }
+    if (i < to) buf_append_n(b, text + i, (size_t)(to - i));
+}
+static void sq_fts_highlight_column(Buf *b, const SqTable *ft, int ci, const char *text, const char *open, const char *close) {
+    if (!text) return;
+    SqHlRange rs[256];
+    int nr = sq_fts_hl_ranges(ft, ci, text, rs, 256);
+    sq_fts_render_ranges(b, text, 0, (int)strlen(text), rs, nr, open, close);
+}
+static void sq_fts_snippet_column(Buf *b, const SqTable *ft, int ci, const char *text, const char *open, const char *close, const char *ellip, long long max_tok) {
+    if (!text || !text[0]) return;
+    if (g_sq_fts_tab) sq_fts_set_tokenizer(ft);
+    char tw[2048][64]; int ts[2048], te[2048];
+    int nt = sq_fts_tokenize(text, tw, ts, te, 2048);
+    int tl = (int)strlen(text);
+    if (nt <= 0) {
+        if (max_tok > 0) buf_append(b, text);
+        else if (ellip) buf_append(b, ellip);
+        return;
+    }
+    SqHlRange rs[256];
+    int nr = sq_fts_hl_ranges(ft, ci, text, rs, 256);
+    int ha[256], hb[256];
+    for (int k = 0; k < nr; k++) {
+        ha[k] = 0; hb[k] = nt - 1;
+        for (int t = 0; t < nt; t++) { if (ts[t] == rs[k].s) { ha[k] = t; break; } }
+        for (int t = nt - 1; t >= 0; t--) { if (te[t] == rs[k].e) { hb[k] = t; break; } }
+        if (hb[k] < ha[k]) hb[k] = ha[k];
+    }
+    int st = 0, en = nt - 1;
+    if (max_tok <= 0) {
+        if (nr <= 0) { if (ellip) buf_append(b, ellip); return; }
+        st = 0; en = hb[0];
+    } else if (max_tok < nt) {
+        int n = (int)max_tok;
+        int cands[1024]; int nc = 0;
+        #define SQ_ADD_CAND(v) do { int _v = (v); if (_v < 0) _v = 0; if (_v > nt - n) _v = nt - n; int _dup = 0; for (int _j = 0; _j < nc; _j++) if (cands[_j] == _v) { _dup = 1; break; } if (!_dup && nc < 1024) cands[nc++] = _v; } while (0)
+        SQ_ADD_CAND(0); SQ_ADD_CAND(nt - n);
+        int shift = (n - 1) / 2;
+        int desired = 0;
+        if (nr > 0) { desired = (ha[0] < n) ? 0 : ha[0] - shift; if (desired < 0) desired = 0; if (desired > nt - n) desired = nt - n; }
+        for (int k = 0; k < nr; k++) {
+            SQ_ADD_CAND(ha[k]);
+            SQ_ADD_CAND(hb[k] - n + 1);
+            SQ_ADD_CAND(ha[k] - shift);
+            SQ_ADD_CAND(hb[k] - shift);
+        }
+        int best = 0, bestcov = -1, bestdist = 0x7fffffff;
+        for (int c = 0; c < nc; c++) {
+            int s = cands[c], e = s + n - 1, cov = 0;
+            unsigned char seen[256]; memset(seen, 0, sizeof(seen));
+            for (int k = 0; k < nr; k++) if (ha[k] >= s && hb[k] <= e) {
+                int pid = rs[k].pid; if (pid < 0) pid = 0; if (pid > 255) pid = 255;
+                if (!seen[pid]) { seen[pid] = 1; cov++; }
+            }
+            int dist = s > desired ? s - desired : desired - s;
+            if (cov > bestcov || (cov == bestcov && (dist < bestdist || (dist == bestdist && s < best)))) {
+                best = s; bestcov = cov; bestdist = dist;
             }
         }
-        if (!hl) buf_putc(b, text[i++]);
+        st = best; en = best + n - 1;
+        #undef SQ_ADD_CAND
     }
+    int from = st == 0 ? 0 : ts[st];
+    int to = en >= nt - 1 ? tl : te[en];
+    if (from < 0) from = 0; if (to > tl) to = tl;
+    if (st > 0 && ellip) buf_append(b, ellip);
+    sq_fts_render_ranges(b, text, from, to, rs, nr, open, close);
+    if ((max_tok <= 0 || en < nt - 1) && ellip) buf_append(b, ellip);
 }
 static int sq_eval_binary(SqEval *ctx, SqExpr *e, SqVal *out) {
     VM *vm = ctx->vm; int op = e->op;
