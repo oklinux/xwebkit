@@ -372,6 +372,7 @@ typedef struct {
     int threads, soft_heap_limit, hard_heap_limit, secure_delete, automatic_index, cache_spill;
     int analysis_limit, locking_excl;
     int read_only;
+    int opt_allow_bare, opt_allow_unknown, opt_read_bigints, opt_return_arrays;
     SqSchema *schemas;
     int nschemas, schemacap;
 } SqDb;
@@ -4175,9 +4176,28 @@ static SqStmt *sq_parse_stmt(SqParser *p) {
                 char *cn = sq_take_id(p);
                 char tybuf[128]; tybuf[0] = 0;
                 if (sq_cur(p)->kind == SQ_TK_ID && !sq_is_kw(sq_cur(p), "PRIMARY") && !sq_is_kw(sq_cur(p), "NOT") && !sq_is_kw(sq_cur(p), "NULL") && !sq_is_kw(sq_cur(p), "UNIQUE") && !sq_is_kw(sq_cur(p), "DEFAULT") && !sq_is_kw(sq_cur(p), "CHECK") && !sq_is_kw(sq_cur(p), "REFERENCES") && !sq_is_kw(sq_cur(p), "COLLATE") && !sq_is_kw(sq_cur(p), "GENERATED") && !sq_is_kw(sq_cur(p), "AS") && !sq_is_kw(sq_cur(p), "STORED") && !sq_is_kw(sq_cur(p), "VIRTUAL")) {
-                    char *ty = sq_take_id(p);
-                    if (ty) { snprintf(tybuf, sizeof(tybuf), "%s", ty); free(ty); }
-                    if (sq_accept_ch(p, "(")) { int d = 1; while (sq_cur(p)->kind != SQ_TK_EOF && d > 0) { if (sq_is_ch(sq_cur(p), "(")) d++; else if (sq_is_ch(sq_cur(p), ")")) d--; sq_next(p); } }
+                    int t0 = p->pos;
+                    while (sq_cur(p)->kind == SQ_TK_ID &&
+                           !sq_is_kw(sq_cur(p), "PRIMARY") && !sq_is_kw(sq_cur(p), "NOT") && !sq_is_kw(sq_cur(p), "NULL") &&
+                           !sq_is_kw(sq_cur(p), "UNIQUE") && !sq_is_kw(sq_cur(p), "DEFAULT") && !sq_is_kw(sq_cur(p), "CHECK") &&
+                           !sq_is_kw(sq_cur(p), "REFERENCES") && !sq_is_kw(sq_cur(p), "COLLATE") && !sq_is_kw(sq_cur(p), "GENERATED") &&
+                           !sq_is_kw(sq_cur(p), "AS") && !sq_is_kw(sq_cur(p), "STORED") && !sq_is_kw(sq_cur(p), "VIRTUAL")) {
+                        sq_next(p);
+                        if (sq_accept_ch(p, "(")) { int d = 1; while (sq_cur(p)->kind != SQ_TK_EOF && d > 0) { if (sq_is_ch(sq_cur(p), "(")) d++; else if (sq_is_ch(sq_cur(p), ")")) d--; sq_next(p); } }
+                    }
+                    if (p->pos > t0) {
+                        char *ty = sq_stmt_src_slice(p->src, &p->tl, t0, p->pos < p->tl.n ? p->pos : p->tl.n - 1);
+                        if (ty) {
+                            /* SQLite canonicalizes bare built-in type keywords to upper case. */
+                            if (!strcasecmp(ty, "int")) snprintf(tybuf, sizeof(tybuf), "INT");
+                            else if (!strcasecmp(ty, "integer")) snprintf(tybuf, sizeof(tybuf), "INTEGER");
+                            else if (!strcasecmp(ty, "text")) snprintf(tybuf, sizeof(tybuf), "TEXT");
+                            else if (!strcasecmp(ty, "blob")) snprintf(tybuf, sizeof(tybuf), "BLOB");
+                            else if (!strcasecmp(ty, "real")) snprintf(tybuf, sizeof(tybuf), "REAL");
+                            else snprintf(tybuf, sizeof(tybuf), "%s", ty);
+                            free(ty);
+                        }
+                    }
                 }
                 int pk = 0, nn = 0, uq = 0, autoin = 0, pk_desc = 0;
                 char *genexpr = NULL; int genstored = 0;
@@ -11536,6 +11556,9 @@ static int sq_view_materialize(VM *vm, SqDb *db, SqView *v, char out[96], int *s
         else nm = "column";
         t->cols[c].name = xstrdup(nm);
         const char *ty = (r.types && r.types[c]) ? r.types[c] : "";
+        /* Direct references to an untyped table column report BLOB in view metadata
+           (SQLite fills the declared type slot from the referenced column). */
+        if ((!ty || !ty[0]) && r.columns && r.columns[c] && r.columns[c][0]) ty = "BLOB";
         t->cols[c].type = xstrdup(ty);
         t->cols[c].pk = 0; t->cols[c].notnull = 0; t->cols[c].unique = 0;
         t->cols[c].has_default = 0; sqval_null(&t->cols[c].def);
@@ -15632,6 +15655,7 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
         char *path = xstrdup(argv[0].u.s ? argv[0].u.s : "");
         int do_open = 1;
         int opt_fk = -1; int opt_timeout = -1; int opt_ro = 0;
+        int opt_bare = 1, opt_unknown = 0, opt_bigint = 0, opt_arrays = 0;
         if (argc > 1 && argv[1].t == V_OBJ && argv[1].u.o) {
             Value ov = get_property(vm, argv[1], "open"); if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
             else if (ov.t != V_UNDEF) do_open = value_to_bool(ov);
@@ -15641,10 +15665,19 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
             else if (tv.t != V_UNDEF) opt_timeout = (int)value_to_number(tv);
             Value rv = get_property(vm, argv[1], "readOnly"); if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
             else if (rv.t != V_UNDEF) opt_ro = value_to_bool(rv);
+            const char *optnames[4] = {"allowBareNamedParameters", "allowUnknownNamedParameters", "readBigInts", "returnArrays"};
+            int *optptrs[4] = {&opt_bare, &opt_unknown, &opt_bigint, &opt_arrays};
+            for (int oi = 0; oi < 4; oi++) {
+                Value qv = get_property(vm, argv[1], optnames[oi]);
+                if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+                else if (qv.t != V_UNDEF) *optptrs[oi] = value_to_bool(qv);
+            }
         }
         SqDb *db = (SqDb *)xmalloc(sizeof(SqDb)); memset(db, 0, sizeof(*db));
         db->path = path; db->open = 0; db->tx = 0; db->foreign_keys = opt_fk >= 0 ? opt_fk : 1;
         db->read_only = opt_ro;
+        db->opt_allow_bare = opt_bare; db->opt_allow_unknown = opt_unknown;
+        db->opt_read_bigints = opt_bigint; db->opt_return_arrays = opt_arrays;
         db->cache_size = -2000; db->busy_timeout = opt_timeout >= 0 ? opt_timeout : 0; db->synchronous = 2; db->temp_store = 0;
         db->trusted_schema = 1; db->query_only = 0; db->max_page_count = 4294967294LL;
         db->auto_vacuum = 0; db->journal_size_limit = -1; db->read_uncommitted = 0;
@@ -15734,7 +15767,8 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
             sq_tok_free(&tl);
             SqStatement *st = (SqStatement *)xmalloc(sizeof(SqStatement)); memset(st, 0, sizeof(*st));
             st->db_id = sq_db_id(db); st->sql = xstrdup(sql); st->ast = ast; st->max_param = maxparam;
-            st->allow_bare = 1;
+            st->allow_bare = db->opt_allow_bare; st->allow_unknown = db->opt_allow_unknown;
+            st->read_bigints = db->opt_read_bigints; st->return_arrays = db->opt_return_arrays;
             int id = sq_add_stmt(st);
             Obj *so = obj_new(OBJ_OBJECT); so->proto = sq_stmt_proto_get(vm); so->helper_items = v_num(id);
             obj_set(so, "sourceSQL", v_str(sql));

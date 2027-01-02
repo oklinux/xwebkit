@@ -5665,3 +5665,12 @@
   - `ALTER TABLE RENAME COLUMN` 与 `DROP COLUMN` 的索引/视图/触发器/外键依赖更新同样按 schema 隔离，避免同名 temp/main 表之间互相改写；表达式重命名改用本地表名。
 - 验证：最终 O2 构建 `/tmp/w349_b4.log` RC=0、`error:` 0。新探针：`/tmp/w349_b.cjs`（不同列结构 main/temp 同名表自动索引 PRAGMA、RENAME 冲突检查表/索引/视图、跨 namespace）与 Node v22.24 零 diff；`/tmp/w349_c.cjs`（main/temp/aux 三套同名表 RENAME、SQL 文本引号、aux 视图/触发器/索引随重命名、跨 namespace 重名）除 Node 在同名临时表存在时拒绝重命名 main.t 的自身报错差异外，本引擎完成隔离且语义自洽；`/tmp/w349_d.cjs`（schema 限定 foreign_key_list/table_info/table_xinfo 视图）视图选择已对齐，仅剩视图列类型推断（无类型列 Node 返回 BLOB、引擎返回空串）既有差异；`/tmp/w349_e.cjs`（temp/main 同名表 RENAME COLUMN 依赖隔离）确认主库对象不再被临时表重命名污染，另有 Node 对存在依赖视图时拒绝重命名列的差异（引擎继续重写）。回归 w348_t2/t3/t4、w347_j 零 diff，w348_tmp 仅 table_list 行序差异。
 - 遗留：视图列类型推断（无类型列 BLOB vs 空串）；视图/触发器内部未限定表名在加载/阴影下仍按运行时解析可能被同名 temp 表遮蔽；`ALTER TABLE RENAME` 对同名 main/temp 同时存在时 Node 自身报错行为未复刻；`ALTER TABLE RENAME COLUMN` 对依赖视图的严格校验/报错未复刻；附加库 `journal_mode` 共享、附加 schema 事务回滚、FTS5、表达式索引、触发器 changes 计数、VACUUM INTO 表达式参数、`parg_alloc` 泄漏等遗留不变。
+
+## w350: node:sqlite DatabaseSync 语句默认选项、列声明类型保真与视图列类型
+
+- `src/node_sqlite.inc.c` 15925→15959（+34）：
+  - `SqDb` 新增 `opt_allow_bare/opt_allow_unknown/opt_read_bigints/opt_return_arrays`；`DatabaseSync(path, options)` 解析 `allowBareNamedParameters`（默认 true）、`allowUnknownNamedParameters`（默认 false）、`readBigInts`（默认 false）、`returnArrays`（默认 false），`prepare()` 新建 `StatementSync` 时继承为实例默认（后续 `setAllowBareNamedParameters/setAllowUnknownNamedParameters/setReadBigInts/setReturnArrays` 仍逐语句覆盖）。
+  - CREATE TABLE 列声明类型不再丢弃括号参数与多词类型：从源 SQL 切片保留完整声明文本（如 `varChar(10)`、`numeric(5,2)`、`double precision`、`unsigned big int`），仅对裸内置类型关键字 `int/integer/text/blob/real` 按 SQLite 行为规范化为 `INT/INTEGER/TEXT/BLOB/REAL`（大小写混合或带参数时按写法保留）。
+  - 视图物化时对直接引用未声明类型的列（`r.columns` 非空且类型为空）填 `BLOB`，与 Node/SQLite 的 `PRAGMA table_info(view)` 一致；表达式列仍为空类型。
+- 验证：最终 O2 构建 `/tmp/w350_b4.log` RC=0、`error:` 0。新探针与 Node v22.24 零 diff：`/tmp/w350_chk.cjs`（构造选项 readBigInts/returnArrays/allowBare/allowUnknown 与 setter 行为）、`/tmp/w350_kw.cjs`（27 种类型声明 `PRAGMA table_info` 文本）、`/tmp/w350_n2.cjs`（表与视图列类型，未声明列视图 BLOB）；回归 w349_b、w348_t2 零 diff。额外探针 `/tmp/w350_ty.cjs`（varChar(10)/int/numeric(5,2) 等）对齐。
+- 遗留：此前视图/触发器内部未限定表名阴影、ALTER TABLE 严格校验、附加 schema 回滚、FTS5、表达式索引等遗留不变；`PRAGMA table_info` 中 `char/varchar/double/float/numeric` 等非关键字类型保留声明原大小写与 Node 一致，多词/参数类型支持已补齐。
