@@ -5358,3 +5358,14 @@
   - 新增 SQLite `unistr()`：支持 `\XXXX`、`\uXXXX`、`\UXXXXXXXX`、`\\`，非法转义报 `invalid Unicode escape`，NULL 传播。
 - 验证：O2 构建 `/tmp/w321_build7.log` RC=0、0 error。新增 `/tmp/w321_join_ok.cjs`（RIGHT/FULL/JOIN USING/NATURAL 合并列/链式连接/派生表/IS [NOT] DISTINCT FROM）与 Node v22.24 零 diff；`/tmp/w321_aggord.cjs`（聚合 ORDER BY/NULLS/DISTINCT/FILTER/表达式/窗口报错）零 diff；`/tmp/w321_unistr2.cjs`（转义与错误）零 diff；`/tmp/w321_wo.cjs` 窗口聚合 ORDER BY 报错零 diff。回归 w320_*、w319_fts/fts2/fts4、w318_fk/fk2/fk3、w317_probe、w316_join、w315_atomic 零 diff；三份基线 sha256 未变。
 - 遗留：`SELECT 1 IS DISTINCT FROM 1, 2 IS DISTINCT FROM 3` 无别名时表达式列名仍为通用 `expr`（值与语义正确，属既有表达式列名近似）；`unistr()` 未对孤立代理项/超范围码点做 WTF-8 细节复刻；聚合内部 ORDER BY 对错误路径的临时排序数组释放未全覆盖（正常路径已释放）；聚合 ORDER BY 与窗口帧、FILTER 组合仅做了基础测试。
+
+## w322: node:sqlite GENERATED ALWAYS AS 生成列（VIRTUAL/STORED）
+
+- `src/node_sqlite.inc.c` 11229→11423（+194）：
+  - 解析/元数据：`SqCol` 新增 `generated/gen_stored/gen_expr/gen_ast`；列定义支持 `GENERATED ALWAYS AS (expr)` 与省略式 `AS (expr)`，可选 `STORED`/`VIRTUAL`（默认 VIRTUAL）；`SqStmt.cgen_expr/cgen_stored` 保存原文表达式；克隆、释放、DDL 重放同步；新增 `sq_table_load_generated()` 在文件重开时从 `t->sql` 恢复生成列元数据，`PRAGMA table_xinfo` 返回 hidden=2(VIRTUAL)/3(STORED)，`table_info` 隐藏生成列。
+  - 求值：`sq_table_compile_generated()` 缓存表达式 AST；`sq_gen_compute_row()` 按生成列之间的依赖分轮求值并做类型亲和性转换，支持前向引用与链式依赖（如 `c AS (b+1)`、`d AS (c+1)`），检测自引用/循环；在 INSERT（VALUES/DEFAULT VALUES/INSERT SELECT）、REPLACE/UPSERT、单表 UPDATE 与 UPDATE FROM 的取值、约束校验、触发器 NEW/OLD、RETURNING 各阶段一致计算。
+  - INSERT/UPDATE 约束：显式 `INSERT INTO t(cols)` 引用生成列报 `cannot INSERT into generated column "col"`；无列名 `INSERT INTO t VALUES(...)` 的目标仅包含非生成列（列数按非生成列校验）；`UPDATE ... SET gen=...` 与 `ON CONFLICT DO UPDATE SET gen=...` 在准备/执行阶段报 `cannot UPDATE generated column "col"`（即使未发生冲突）。
+  - CREATE TABLE 校验：全生成列表报 `must have at least one non-generated column`；生成列不得为 PK/UNIQUE/带 DEFAULT；检测生成列循环报 `generated column loop on "col"`。
+  - ALTER TABLE：`ADD COLUMN ... AS (...) [VIRTUAL]`（拒绝 STORED、DEFAULT、PK 等，并为已有行计算生成值）；`RENAME COLUMN` 重写生成列表达式文本并清 AST；`DROP COLUMN` 检查其它生成列引用并清理元数据。
+- 验证：O2 构建 `/tmp/w322_build4.log` RC=0、0 error。新增 `/tmp/genprobe0.cjs`、`/tmp/w322_gen2.cjs`（文件重开、INSERT SELECT、UPDATE、触发器、UPSERT、链式依赖、限制错误）、`/tmp/w322_gen3.cjs`（UPDATE FROM、多行插入、NOT NULL/STRICT/WITHOUT ROWID、ALTER ADD/DROP/RENAME）、`/tmp/w322_gen5.cjs`（UPSERT RETURNING、DROP 依赖）、`/tmp/w322_persist.cjs`（持久化重开及后续 DML）、`/tmp/w322_gen6.cjs`（RENAME TO、typeof、除法 NULL、复合 PK、REPLACE 等）均与 Node v22.24 零 diff（仅 `UPDATE OR IGNORE` 为既有未支持语法差异，与生成列无关，`/tmp/w322_gen4.cjs` 中该脚本项为多语句调用问题）。回归 w320_*、w319_fts/fts2/fts4、w318_fk/fk2/fk3、w317_probe、w316_join、w315_atomic、w321_join_ok/w321_aggord/w321_unistr2 零 diff；三份基线 sha256 未变。
+- 遗留：生成列表达式的约束校验仍只按既有能力（未禁止非确定性函数/子查询按 SQLite 规则校验）；RENAME TABLE 不会重写生成表达式中的旧表限定名；生成列与 ALTER DROP COLUMN 对索引/外键/触发器引用联动未完整校验；虚拟生成列值与存储生成列均持久化当前值（与 SQLite 重开语义一致但非独立惰性重算）；表达式列名、视图列 hidden 标记等历史遗留不变。
