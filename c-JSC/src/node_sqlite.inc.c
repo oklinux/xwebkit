@@ -216,6 +216,7 @@ typedef struct {
     int wr;
     int strict;
     int fts;
+    int fts_porter;
     unsigned long long fts_unidx;
     int vocab;
     char *vocab_target;
@@ -375,7 +376,7 @@ static SqTable *sq_table_clone(const SqTable *t) {
     memset(n, 0, sizeof(*n));
     n->name = xstrdup(t->name); n->ncol = t->ncol; n->seq = t->seq;
     n->sql = t->sql ? xstrdup(t->sql) : NULL; n->order = t->order; n->temp = t->temp;
-    n->wr = t->wr; n->strict = t->strict; n->fts = t->fts; n->fts_unidx = t->fts_unidx;
+    n->wr = t->wr; n->strict = t->strict; n->fts = t->fts; n->fts_porter = t->fts_porter; n->fts_unidx = t->fts_unidx;
     n->vocab = t->vocab; n->vocab_target = t->vocab_target ? xstrdup(t->vocab_target) : NULL; n->vocab_mode = t->vocab_mode ? xstrdup(t->vocab_mode) : NULL;
     n->cols = (SqCol *)xmalloc(sizeof(SqCol) * (size_t)(n->ncol ? n->ncol : 1));
     memset(n->cols, 0, sizeof(SqCol) * (size_t)(n->ncol ? n->ncol : 1));
@@ -1749,6 +1750,7 @@ typedef struct SqStmt {
     int create_without_rowid;
     int create_strict;
     int create_fts;
+    int fts_porter;
     int create_vocab;
     char *vocab_target;
     char *vocab_mode;
@@ -3104,6 +3106,13 @@ static SqStmt *sq_parse_stmt(SqParser *p) {
                                 s->cnames[s->ncols] = cn; s->ctypes[s->ncols] = xstrdup(""); s->ccoll[s->ncols] = NULL;
                                 s->cpk[s->ncols] = 0; s->cpk_desc[s->ncols] = 0; s->cnotnull[s->ncols] = 0; s->cunique[s->ncols] = 0; s->cautoin[s->ncols] = 0; s->cdef_idx[s->ncols] = -1; s->cdef_exprs[s->ncols] = NULL;
                                 s->ncols++;
+                            }
+                        }
+                        if (s->create_fts && sq_cur(p)->kind == SQ_TK_ID && sq_cur(p)->s && !strcasecmp(sq_cur(p)->s, "tokenize") && sq_is_ch(sq_peek(p,1), "=")) {
+                            sq_next(p); sq_next(p);
+                            if ((sq_cur(p)->kind == SQ_TK_STR || sq_cur(p)->kind == SQ_TK_ID) && sq_cur(p)->s) {
+                                if (strcasestr(sq_cur(p)->s, "porter")) s->fts_porter = 1;
+                                sq_next(p);
                             }
                         }
                         segstart = 0;
@@ -5284,6 +5293,7 @@ static char g_sq_fts_q[1024];
 static char g_sq_fts_col[128];
 static const SqTable *g_sq_fts_tab = NULL;
 static const SqRow *g_sq_fts_row = NULL;
+static int g_sq_fts_porter = 0;
 static void sq_fts_reset_query(void) { g_sq_fts_q[0] = 0; g_sq_fts_tab = NULL; g_sq_fts_row = NULL; }
 static int sq_fts_split(const char *str, char out[][64], int maxw);
 static int sq_fts_row_match(const SqTable *t, const SqRow *row, const char *q, const char *col);
@@ -5335,6 +5345,7 @@ static int sq_eval_func_builtin(SqEval *ctx, SqExpr *e, SqVal *out) {
         const SqVal *v = &fr->vals[ci];
         char *txt = v->t == SQ_TEXT ? xstrdup(v->s ? v->s : "") : sqval_text_dup(v);
         Buf hb; buf_init(&hb);
+        g_sq_fts_porter = ft->fts_porter ? 1 : 0;
         sq_fts_highlight_text(&hb, txt, issnip && na >= 3 ? NULL : open, issnip && na >= 3 ? NULL : close, issnip);
         if (issnip) {
             /* open/close for snippet are args 2,3; ellipsis arg 4 */
@@ -5342,6 +5353,7 @@ static int sq_eval_func_builtin(SqEval *ctx, SqExpr *e, SqVal *out) {
             if (na >= 4) { if (!sq_eval(ctx, e->args[2], &ov)) { free(txt); free(hb.data); free(open); free(close); return 0; } oo = sqval_text_dup(&ov); sqval_free(&ov); }
             if (na >= 5) { if (!sq_eval(ctx, e->args[3], &clv)) { free(txt); free(hb.data); free(oo); free(open); free(close); return 0; } cc = sqval_text_dup(&clv); sqval_free(&clv); }
             free(hb.data); buf_init(&hb);
+            g_sq_fts_porter = ft->fts_porter ? 1 : 0;
             sq_fts_highlight_text(&hb, txt, oo, cc, 1);
             free(oo); free(cc);
         }
@@ -6791,21 +6803,230 @@ static int sq_eval_func(SqEval *ctx, SqExpr *e, SqVal *out) {
 
 /* ---------- FTS5-style virtual table support (dynamic token scan) ---------- */
 static int sq_fts_isword(unsigned char c) { return isalnum(c) || c >= 0x80; }
-static int sq_fts_split(const char *str, char out[][64], int maxw) {
-    int n = 0; const char *p = str ? str : "";
-    while (*p && n < maxw) {
-        while (*p && !sq_fts_isword((unsigned char)*p)) p++;
-        if (!*p) break;
-        int k = 0;
-        while (*p && sq_fts_isword((unsigned char)*p)) {
-            unsigned char c = (unsigned char)*p++;
-            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
-            if (k < 63) out[n][k++] = (char)c;
-        }
-        out[n][k] = 0;
-        if (k > 0) n++;
+/* unicode61-style tokenizer: token characters are Unicode letters/numbers/private-use;
+ * case folding uses the Unicode simple case fold table and Latin diacritics are stripped. */
+static int sq_fts_cp_has_prop(unsigned cp, const char *prop) {
+    const RxURange *rs = NULL; int rn = 0;
+    if (!rx_unicode_lookup(NULL, prop, &rs, &rn)) return 0;
+    int lo = 0, hi = rn;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (rs[mid].hi < cp) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < rn && rs[lo].lo <= cp && cp <= rs[lo].hi;
+}
+static int sq_fts_cp_isword(unsigned cp) {
+    if (cp < 0x80u) return isalnum((int)cp) != 0;
+    if (cp >= 0x110000u) return 0;
+    static const char *cats[9] = {"Lu","Ll","Lt","Lm","Lo","Nd","Nl","No","Co"};
+    for (int i = 0; i < 9; i++) if (sq_fts_cp_has_prop(cp, cats[i])) return 1;
+    return 0;
+}
+static unsigned sq_fts_fold_cp(unsigned cp) {
+    cp = rx_simple_fold(cp);
+    if (cp < 0x80u) return cp;
+    /* unicode61 remove_diacritics=1: strip combining accents from Latin letters. */
+    if (!((cp >= 0xC0u && cp <= 0x2FFu) || (cp >= 0x1E00u && cp <= 0x1EFFu))) return cp;
+    for (int depth = 0; depth < 4; depth++) {
+        const NormDecompEntry *e = norm_decomp_lookup(norm_canon_tbl, sizeof(norm_canon_tbl)/sizeof(norm_canon_tbl[0]), cp);
+        if (!e || !e->len) break;
+        unsigned base = norm_canon_pool[e->off];
+        if (base == cp || !sq_fts_cp_isword(base)) break;
+        cp = base;
+    }
+    return cp;
+}
+static void sq_fts_append_cp(char *buf, int *len, int maxb, unsigned cp) {
+    unsigned char tmp[4]; int n = 0;
+    if (cp <= 0x7Fu) tmp[n++] = (unsigned char)cp;
+    else if (cp <= 0x7FFu) { tmp[n++] = (unsigned char)(0xC0 | (cp >> 6)); tmp[n++] = (unsigned char)(0x80 | (cp & 0x3F)); }
+    else if (cp <= 0xFFFFu) { tmp[n++] = (unsigned char)(0xE0 | (cp >> 12)); tmp[n++] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F)); tmp[n++] = (unsigned char)(0x80 | (cp & 0x3F)); }
+    else { tmp[n++] = (unsigned char)(0xF0 | (cp >> 18)); tmp[n++] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F)); tmp[n++] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F)); tmp[n++] = (unsigned char)(0x80 | (cp & 0x3F)); }
+    if (*len + n > maxb) return;
+    memcpy(buf + *len, tmp, (size_t)n);
+    *len += n;
+}
+/* Porter (1980) stemmer applied after unicode61 folding when tokenize='porter ...' is configured. */
+static int sq_porter_iscons(const char *w, int i) {
+    char c = w[i];
+    if (c=='a'||c=='e'||c=='i'||c=='o'||c=='u') return 0;
+    if (c=='y') return i == 0 ? 1 : !sq_porter_iscons(w, i - 1);
+    return 1;
+}
+static int sq_porter_m(const char *w, int len) {
+    int n = 0, i = 0;
+    while (i < len && sq_porter_iscons(w, i)) i++;
+    while (i < len) {
+        while (i < len && !sq_porter_iscons(w, i)) i++;
+        if (i >= len) break;
+        n++;
+        while (i < len && sq_porter_iscons(w, i)) i++;
     }
     return n;
+}
+static int sq_porter_vowel_in_stem(const char *w, int len) {
+    for (int i = 0; i < len; i++) if (!sq_porter_iscons(w, i)) return 1;
+    return 0;
+}
+static int sq_porter_doublec(const char *w, int len) {
+    if (len < 2) return 0;
+    if (w[len-1] != w[len-2]) return 0;
+    return sq_porter_iscons(w, len - 1);
+}
+static int sq_porter_cvc(const char *w, int len) {
+    if (len < 3) return 0;
+    int i = len - 1;
+    if (!sq_porter_iscons(w, i) || sq_porter_iscons(w, i-1) || !sq_porter_iscons(w, i-2)) return 0;
+    char c = w[i];
+    return !(c=='w'||c=='x'||c=='y');
+}
+static int sq_porter_ends(const char *w, int len, const char *suf, int sl) {
+    return len >= sl && memcmp(w + len - sl, suf, (size_t)sl) == 0;
+}
+static int sq_porter_apply_step2(char *w, int len) {
+    if (len < 2) return len;
+    int r = 0;
+    struct { const char *a, *b; int *r; } dummy; (void)dummy;
+    static const struct { const char *suf, *rep; } map[] = {
+        {"ational","ate"},{"tional","tion"},{"enci","ence"},{"anci","ance"},{"izer","ize"},
+        {"bli","ble"},{"alli","al"},{"entli","ent"},{"eli","e"},{"ousli","ous"},
+        {"ization","ize"},{"ation","ate"},{"ator","ate"},{"alism","al"},{"iveness","ive"},
+        {"fulness","ful"},{"ousness","ous"},{"aliti","al"},{"iviti","ive"},{"biliti","ble"},{"logi","log"}
+    };
+    for (int i = 0; i < (int)(sizeof(map)/sizeof(map[0])); i++) {
+        int sl = (int)strlen(map[i].suf);
+        if (sq_porter_ends(w, len, map[i].suf, sl)) {
+            int m = sq_porter_m(w, len - sl);
+            r = len - sl;
+            if (m > 0) {
+                int rl = (int)strlen(map[i].rep);
+                memcpy(w + r, map[i].rep, (size_t)rl);
+                r += rl;
+                return r;
+            }
+            return len;
+        }
+    }
+    return len;
+}
+static int sq_porter_stem(char *w) {
+    for (char *q = w; *q; q++) if (*q < 'a' || *q > 'z') return (int)strlen(w);
+    int len = (int)strlen(w);
+    if (len <= 2) return len;
+    /* step 1ab */
+    if (sq_porter_ends(w, len, "sses", 4)) len -= 2;
+    else if (sq_porter_ends(w, len, "ies", 3)) len -= 2;
+    else if (sq_porter_ends(w, len, "ss", 2)) {}
+    else if (sq_porter_ends(w, len, "s", 1) && !sq_porter_ends(w, len, "us", 2)) len -= 1;
+    int stripped = 0;
+    if (sq_porter_ends(w, len, "eed", 3)) {
+        if (sq_porter_m(w, len - 3) > 0) len -= 1;
+    } else if (sq_porter_ends(w, len, "ed", 2) && sq_porter_vowel_in_stem(w, len - 2)) {
+        len -= 2; stripped = 1;
+    } else if (sq_porter_ends(w, len, "ing", 3) && sq_porter_vowel_in_stem(w, len - 3)) {
+        len -= 3; stripped = 1;
+    }
+    w[len] = 0;
+    if (stripped) {
+        if (sq_porter_ends(w, len, "at", 2) || sq_porter_ends(w, len, "bl", 2) || sq_porter_ends(w, len, "iz", 2)) {
+            if (len < 62) { w[len++] = 'e'; w[len] = 0; }
+        } else if (sq_porter_doublec(w, len)) {
+            char c = w[len-1];
+            if (c != 'l' && c != 's' && c != 'z') { len--; w[len] = 0; }
+        } else if (sq_porter_m(w, len) == 1 && sq_porter_cvc(w, len)) {
+            if (len < 62) { w[len++] = 'e'; w[len] = 0; }
+        }
+    }
+    /* step 1c */
+    if (len > 1 && w[len-1] == 'y' && sq_porter_vowel_in_stem(w, len - 1)) w[len-1] = 'i';
+    /* step 2 */
+    if (len > 2) len = sq_porter_apply_step2(w, len);
+    w[len] = 0;
+    /* step 3 */
+    static const struct { const char *suf, *rep; } m3[] = {
+        {"icate","ic"},{"ative",""},{"alize","al"},{"iciti","ic"},{"ical","ic"},{"ful",""},{"ness",""}
+    };
+    for (int i = 0; i < (int)(sizeof(m3)/sizeof(m3[0])); i++) {
+        int sl = (int)strlen(m3[i].suf);
+        if (sq_porter_ends(w, len, m3[i].suf, sl)) {
+            if (sq_porter_m(w, len - sl) > 0) {
+                int rl = (int)strlen(m3[i].rep);
+                memcpy(w + len - sl, m3[i].rep, (size_t)rl);
+                len = len - sl + rl;
+                w[len] = 0;
+            }
+            break;
+        }
+    }
+    /* step 4 */
+    static const char *m4[] = {"al","ance","ence","er","ic","able","ible","ant","ement","ment","ent","ou","ism","ate","iti","ous","ive","ize"};
+    for (int i = 0; i < (int)(sizeof(m4)/sizeof(m4[0])); i++) {
+        int sl = (int)strlen(m4[i]);
+        if (sq_porter_ends(w, len, m4[i], sl)) {
+            if (sq_porter_m(w, len - sl) > 1) { len -= sl; w[len] = 0; }
+            break;
+        }
+    }
+    if (sq_porter_ends(w, len, "ion", 3)) {
+        if (sq_porter_m(w, len - 3) > 1 && len >= 4 && (w[len-4] == 's' || w[len-4] == 't')) { len -= 3; w[len] = 0; }
+    }
+    /* step 5a */
+    if (len > 1 && w[len-1] == 'e') {
+        int m = sq_porter_m(w, len - 1);
+        if (m > 1 || (m == 1 && !sq_porter_cvc(w, len - 1))) { len--; w[len] = 0; }
+    }
+    /* step 5b */
+    if (len > 1 && w[len-1] == 'l' && sq_porter_doublec(w, len) && sq_porter_m(w, len) > 1) { len--; w[len] = 0; }
+    return len;
+}
+static int sq_fts_tokenize(const char *str, char out[][64], int *starts, int *ends, int maxw) {
+    int n = 0;
+    const char *p = str ? str : "";
+    size_t len = strlen(p), i = 0;
+    int in_tok = 0, tl = 0, tstart = 0, tend = 0;
+    char tok[256];
+    while (i < len) {
+        unsigned cp = 0; size_t used = 1;
+        int ok = string_decode_wtf8((const unsigned char *)p + i, len - i, &cp, &used);
+        if (!ok) { used = 1; cp = 0xFFFDu; }
+        if (ok && sq_fts_cp_isword(cp)) {
+            unsigned f = sq_fts_fold_cp(cp);
+            if (!in_tok) { in_tok = 1; tl = 0; tstart = (int)i; }
+            sq_fts_append_cp(tok, &tl, 63, f);
+            tend = (int)(i + used);
+        } else if (ok && in_tok && (sq_fts_cp_has_prop(cp, "Mn") || sq_fts_cp_has_prop(cp, "Mc") || sq_fts_cp_has_prop(cp, "Me"))) {
+            /* combining marks attach to the preceding token and are dropped */
+            tend = (int)(i + used);
+        } else {
+            if (in_tok) {
+                tok[tl] = 0;
+                if (tl > 0 && n < maxw) {
+                    if (g_sq_fts_porter) tl = sq_porter_stem(tok);
+                    memcpy(out[n], tok, (size_t)tl + 1);
+                    if (starts) starts[n] = tstart;
+                    if (ends) ends[n] = tend;
+                    n++;
+                }
+                in_tok = 0; tl = 0;
+            }
+        }
+        i += used;
+    }
+    if (in_tok) {
+        tok[tl] = 0;
+        if (tl > 0 && n < maxw) {
+            if (g_sq_fts_porter) tl = sq_porter_stem(tok);
+            memcpy(out[n], tok, (size_t)tl + 1);
+            if (starts) starts[n] = tstart;
+            if (ends) ends[n] = tend;
+            n++;
+        }
+    }
+    return n;
+}
+static int sq_fts_split(const char *str, char out[][64], int maxw) {
+    return sq_fts_tokenize(str, out, NULL, NULL, maxw);
 }
 static int sq_fts_row_tokens(const SqVal *v, char out[][64], int maxw) {
     if (!v || v->t != SQ_TEXT) return 0;
@@ -6829,26 +7050,13 @@ static int sq_vocab_cmp(const void *pa, const void *pb) {
     return a->doc < b->doc ? -1 : (a->doc > b->doc ? 1 : 0);
 }
 static int sq_vocab_scan(const char *str, char out[][64], int *offs, int maxw) {
-    int n = 0, idx = 0; const char *p = str ? str : "";
-    while (*p) {
-        while (*p && !sq_fts_isword((unsigned char)*p)) p++;
-        if (!*p) break;
-        int k = 0; char tok[64];
-        while (*p && sq_fts_isword((unsigned char)*p)) {
-            unsigned char c = (unsigned char)*p++;
-            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
-            if (k < 63) tok[k++] = (char)c;
-        }
-        tok[k] = 0;
-        if (k > 0) {
-            if (n < maxw) { snprintf(out[n], 64, "%s", tok); offs[n] = idx; n++; }
-            idx++;
-        }
-    }
+    int n = sq_fts_tokenize(str, out, NULL, NULL, maxw);
+    for (int i = 0; i < n; i++) if (offs) offs[i] = i;
     return n;
 }
 static int sq_vocab_refresh(SqDb *db, SqTable *t, VM *vm) {
     if (!db || !t || !t->vocab) return 1;
+    g_sq_fts_porter = 0;
     for (int i = 0; i < t->nrow; i++) {
         SqRow *r = t->rows[i];
         if (!r) continue;
@@ -6862,6 +7070,7 @@ static int sq_vocab_refresh(SqDb *db, SqTable *t, VM *vm) {
         if (vm) sq_throw_sql(vm, em);
         return 0;
     }
+    g_sq_fts_porter = ft->fts_porter ? 1 : 0;
     int mode = !strcasecmp(t->vocab_mode, "col") ? 1 : (!strcasecmp(t->vocab_mode, "instance") ? 2 : 0);
     SqVocEnt *ents = NULL; int ne = 0, ecap = 0;
     char toks[1024][64]; int offs[1024];
@@ -6922,15 +7131,8 @@ static int sq_fts_phrase_tok_match(const char *tok, const char *pat, int prefix)
 }
 static int sq_fts_split_phrase_raw(const char *raw, int prefix, const char *col, SqFtsPhrase *out) {
     memset(out, 0, sizeof(*out));
-    char tmp[1024]; int k = 0;
-    for (const char *p = raw ? raw : ""; *p && k < 1023; p++) {
-        unsigned char ch = (unsigned char)*p;
-        if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32);
-        tmp[k++] = (char)ch;
-    }
-    tmp[k] = 0;
     char tw[512][64];
-    int n = sq_fts_split(tmp, tw, 512);
+    int n = sq_fts_split(raw, tw, 512);
     if (n <= 0) return 0;
     if (n > 8) n = 8;
     out->ntok = n;
@@ -7010,8 +7212,8 @@ static int sq_fts_query_phrases(SqFtsPhrase *out, int maxn) {
         while (*p && sq_fts_isword((unsigned char)*p)) p++;
         if (p == st) { p++; continue; }
         char tok[64]; int tl = (int)(p - st); if (tl > 63) tl = 63;
-        for (int i = 0; i < tl; i++) { unsigned char c = (unsigned char)st[i]; if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32); tok[i] = (char)c; }
-        tok[tl] = 0;
+        char rawtok[68]; memcpy(rawtok, st, (size_t)tl); rawtok[tl] = 0;
+        { char tw[4][64]; int tn = sq_fts_split(rawtok, tw, 4); if (tn > 0) snprintf(tok, sizeof(tok), "%s", tw[0]); else tok[0] = 0; }
         if (*p == ':') { snprintf(pending_col, sizeof(pending_col), "%s", tok); p++; continue; }
         if (sq_fts_is_kw(tok)) continue;
         int prefix = 0; if (*p == '*') { prefix = 1; p++; }
@@ -7058,6 +7260,7 @@ static unsigned long long g_sq_fts_near_mask = 0;
 static int sq_fts_parse_or(SqFtsCtx *c, const char *colonly);
 static double sq_fts_bm25_score(const SqTable *ft, const SqRow *fr, const double *weights, int nw) {
     if (!ft || !fr || !g_sq_fts_q[0]) return 0.0;
+    g_sq_fts_porter = ft->fts_porter ? 1 : 0;
     int near_mode = strstr(g_sq_fts_q, "NEAR") || strstr(g_sq_fts_q, "near");
     unsigned long long nmask = 0;
     if (near_mode) {
@@ -7423,6 +7626,7 @@ static int sq_fts_parse_or(SqFtsCtx *c, const char *colonly) {
 }
 static int sq_fts_row_match(const SqTable *t, const SqRow *row, const char *q, const char *col) {
     if (!t || !row || !q) return 0;
+    g_sq_fts_porter = t->fts_porter ? 1 : 0;
     SqFtsCtx c; c.t = t; c.row = row; c.p = q;
     int r = sq_fts_parse_or(&c, col);
     sq_fts_skipws(&c);
@@ -7433,30 +7637,30 @@ static int sq_fts_row_match(const SqTable *t, const SqRow *row, const char *q, c
 }
 static void sq_fts_highlight_text(Buf *b, const char *text, const char *open, const char *close, int snippet_mode) {
     if (!text) return;
+    if (g_sq_fts_tab) g_sq_fts_porter = g_sq_fts_tab->fts_porter ? 1 : 0;
     char qw[64][64]; int nq = sq_fts_split(g_sq_fts_q, qw, 64);
+    char tw[1024][64]; int tst[1024], ten[1024];
+    int nt = sq_fts_tokenize(text, tw, tst, ten, 1024);
     int n = (int)strlen(text), first = -1;
-    for (int i = 0; i < n && first < 0; i++) {
-        for (int k = 0; k < nq; k++) {
-            int wl = (int)strlen(qw[k]);
-            if (wl > 0 && i + wl <= n && strncasecmp(text + i, qw[k], (size_t)wl) == 0 && (i == 0 || !sq_fts_isword((unsigned char)text[i-1])) && (i + wl >= n || !sq_fts_isword((unsigned char)text[i+wl]))) { first = i; break; }
-        }
-    }
+    for (int t = 0; t < nt && first < 0; t++)
+        for (int k = 0; k < nq; k++)
+            if (!strcmp(tw[t], qw[k])) { first = tst[t]; break; }
     int start = 0, end = n;
     if (snippet_mode) {
         if (first < 0) first = 0;
         start = first > 20 ? first - 20 : 0;
         end = start + 80 < n ? start + 80 : n;
     }
-    int i = start;
+    int i = start, ti = 0;
     while (i < end) {
+        while (ti < nt && ten[ti] <= i) ti++;
         int hl = 0;
-        for (int k = 0; k < nq; k++) {
-            int wl = (int)strlen(qw[k]);
-            if (wl > 0 && i + wl <= end && strncasecmp(text + i, qw[k], (size_t)wl) == 0 && (i == 0 || !sq_fts_isword((unsigned char)text[i-1])) && (i + wl >= n || !sq_fts_isword((unsigned char)text[i+wl]))) {
+        if (ti < nt && tst[ti] == i && ten[ti] <= n) {
+            for (int k = 0; k < nq; k++) if (!strcmp(tw[ti], qw[k])) {
                 buf_append(b, open ? open : "");
-                buf_append_n(b, text + i, (size_t)wl);
+                buf_append_n(b, text + tst[ti], (size_t)(ten[ti] - tst[ti]));
                 buf_append(b, close ? close : "");
-                i += wl; hl = 1; break;
+                i = ten[ti]; ti++; hl = 1; break;
             }
         }
         if (!hl) buf_putc(b, text[i++]);
@@ -7882,6 +8086,7 @@ static void sq_table_restore_fts(SqTable *t) {
     SqParser p; memset(&p, 0, sizeof(p)); p.tl = tl; p.src = t->sql; p.pos = 0;
     int p0 = 0; SqStmt *ast = sq_parse_stmt(&p);
     if (ast && !p.err && ast->create_fts && ast->cunidx) {
+        t->fts_porter = ast->fts_porter;
         for (int i = 0; i < ast->ncols && i < 63; i++) if (ast->cunidx[i]) t->fts_unidx |= (1ULL << i);
     }
     if (!ast && p0) { }
@@ -11010,7 +11215,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
         SqTable *t = sq_add_table(db, s->table);
         t->sql = s->src_sql ? sq_norm_ddl_sql(s->src_sql) : NULL; t->order = ++db->schema_seq; t->temp = s->create_temp; if (t->temp) db->temp_used = 1;
         t->wr = s->create_without_rowid; t->strict = s->create_strict;
-        if (s->create_fts) { t->fts = 1; for (int fi = 0; fi < s->ncols && fi < 63; fi++) if (s->cunidx && s->cunidx[fi]) t->fts_unidx |= (1ULL << fi); }
+        if (s->create_fts) { t->fts = 1; t->fts_porter = s->fts_porter; for (int fi = 0; fi < s->ncols && fi < 63; fi++) if (s->cunidx && s->cunidx[fi]) t->fts_unidx |= (1ULL << fi); }
         t->ncol = s->ncols;
         t->cols = (SqCol *)sq_calloc((size_t)(t->ncol ? t->ncol : 1), sizeof(SqCol));
         for (int i = 0; i < t->ncol; i++) {
