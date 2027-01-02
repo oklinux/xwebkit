@@ -2879,6 +2879,246 @@ static int modn_deep_eq_rec(VM *vm, Value a, Value b, int depth) {
     }
     return ca == cb;
 }
+static Value modn_assert_fail(VM *vm, const char *msg, Value actual, Value expected, const char *op);
+static void modn_assert_type_desc(Value v, char *out, size_t n) {
+    if (v.t == V_UNDEF) { snprintf(out, n, "undefined"); return; }
+    if (v.t == V_NULL) { snprintf(out, n, "null"); return; }
+    if (v.t == V_BOOL) { snprintf(out, n, "type boolean (%s)", v.u.b ? "true" : "false"); return; }
+    if (v.t == V_NUM) {
+        char b[64]; double d = v.u.n;
+        if (isnan(d)) snprintf(b, sizeof(b), "NaN");
+        else if (isinf(d)) snprintf(b, sizeof(b), d < 0 ? "-Infinity" : "Infinity");
+        else if (d == (double)(long long)d) snprintf(b, sizeof(b), "%lld", (long long)d);
+        else snprintf(b, sizeof(b), "%.17g", d);
+        snprintf(out, n, "type number (%s)", b); return;
+    }
+    if (v.t == V_STR) { snprintf(out, n, "type string ('%s')", v.u.s ? v.u.s : ""); return; }
+    if (v.t == V_OBJ && v.u.o) {
+        if (v.u.o->type == OBJ_FUNC || v.u.o->type == OBJ_NATIVE) { snprintf(out, n, "function"); return; }
+        if (v.u.o->type == OBJ_ARRAY) { snprintf(out, n, "an instance of Array"); return; }
+        snprintf(out, n, "an instance of %s", v.u.o->type == OBJ_ERROR ? "Error" : "Object"); return;
+    }
+    snprintf(out, n, "unknown");
+}
+/* Match a thrown/rejected error against assert validation: RegExp (tests
+ * String(error)), constructor (prototype chain), validation function, or
+ * partial property object. Returns 1 match, 0 mismatch, -1 exception thrown. */
+static int modn_assert_match_error(VM *vm, Value err, Value exp, char *why, size_t cap) {
+    if (exp.t == V_UNDEF) return 1;
+    if (exp.t == V_OBJ && exp.u.o && exp.u.o->type == OBJ_REGEXP) {
+        Value sv = value_to_string(vm, err);
+        if (vm_stopped(vm)) return -1;
+        char *s = value_to_cstring(vm, sv);
+        Value tf = get_property(vm, exp, "test");
+        if (vm_stopped(vm)) { free(s); return -1; }
+        if (value_is_callable_value(tf)) {
+            Value arg = v_str(s ? s : "");
+            Value r = call_value(vm, tf, exp, 1, &arg);
+            if (vm_stopped(vm)) { free(s); return -1; }
+            int ok = value_to_bool(r);
+            if (!ok && why && cap) snprintf(why, cap, "The input did not match the regular expression /%s/. Input:\n\n'%s'",
+                (exp.u.o->regex_pattern ? exp.u.o->regex_pattern : ""), s ? s : "");
+            free(s);
+            return ok;
+        }
+        free(s);
+        return 0;
+    }
+    if (value_is_callable_value(exp)) {
+        Value proto = get_property(vm, exp, "prototype");
+        if (vm_stopped(vm)) return -1;
+        if (proto.t == V_OBJ && proto.u.o && err.t == V_OBJ && err.u.o && proto.u.o->type == OBJ_OBJECT) {
+            for (Obj *q = err.u.o->proto; q; q = q->proto) if (q == proto.u.o) return 1;
+        }
+        /* Constructor check first (prototype chain), then plain validator function. */
+        int is_ctor = 0;
+        if (proto.t == V_OBJ && proto.u.o) {
+            Prop *cp = obj_find_prop(proto.u.o, "constructor");
+            if (cp && !cp->accessor && cp->val.t == V_OBJ && cp->val.u.o == exp.u.o) is_ctor = 1;
+            if (exp.u.o->type == OBJ_NATIVE && !strcmp(exp.u.o->name ? exp.u.o->name : "", "Error")) is_ctor = 1;
+        }
+        if (is_ctor) {
+            if (why && cap) {
+                Value en = (err.t == V_OBJ && err.u.o) ? get_property(vm, err, "constructor") : v_undef();
+                if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); en = v_undef(); }
+                const char *enm = (en.t == V_OBJ && en.u.o && en.u.o->name) ? en.u.o->name : "Object";
+                snprintf(why, cap, "The error is expected to be an instance of \"%s\". Received \"%s\"", exp.u.o->name ? exp.u.o->name : "Object", enm);
+            }
+            return 0;
+        }
+        Value r = call_value(vm, exp, v_undef(), 1, &err);
+        if (vm_stopped(vm)) return -1;
+        int ok = value_to_bool(r);
+        if (!ok && why && cap) snprintf(why, cap, "The validation function is expected to return \"true\". Received %s", ok ? "true" : "false");
+        return ok;
+    }
+    if (exp.t == V_OBJ && exp.u.o) {
+        Obj *eo = exp.u.o;
+        if (eo->type == OBJ_ARRAY) { if (why && cap) snprintf(why, cap, "The error did not match expected validation"); return 0; }
+        for (Prop *p = eo->props; p; p = p->next) {
+            if (!p->key || p->key[0] == '\001' || !p->enumerable || !strncmp(p->key, "Symbol.", 7)) continue;
+            Value ev = get_property(vm, exp, p->key);
+            if (vm_stopped(vm)) return -1;
+            Value av = get_property(vm, err, p->key);
+            if (vm_stopped(vm)) return -1;
+            if (!modn_deep_eq_rec(vm, av, ev, 0)) {
+                if (why && cap) snprintf(why, cap, "Expected values to be strictly deep-equal");
+                return 0;
+            }
+        }
+        return 1;
+    }
+    char desc[160];
+    modn_assert_type_desc(exp, desc, sizeof(desc));
+    if (why && cap) snprintf(why, cap, "The \"error\" argument must be of type function or an instance of Error, RegExp, or Object. Received %s", desc);
+    return -2;
+}
+static void modn_assert_fail_msg(VM *vm, Value msgv, const char *def, char *out, size_t cap) {
+    if (msgv.t != V_UNDEF && msgv.t != V_NULL) {
+        char *s = value_to_cstring(vm, value_to_string(vm, msgv));
+        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); s = NULL; }
+        if (s && *s) {
+            size_t dl = strlen(def);
+            while (dl > 0 && def[dl - 1] == '.') dl--;
+            snprintf(out, cap, "%.*s: %s", (int)dl, def, s);
+            free(s); return;
+        }
+        free(s);
+    }
+    snprintf(out, cap, "%s", def);
+}
+static void modn_assert_reject_with(VM *vm, Obj *p, const char *msg, Value actual, Value expected, const char *op) {
+    modn_assert_fail(vm, msg, actual, expected, op);
+    Value err = vm->thrown;
+    vm->thrown = v_undef(); vm->throwing = 0;
+    promise_settle(vm, p, 2, err);
+}
+static Value modn_assert_rejects_settled(VM *vm, Obj *fn, int fulfilled, Value v) {
+    Value data = (fn && fn->helper_items.t == V_OBJ && fn->helper_items.u.o) ? fn->helper_items : v_undef();
+    if (data.t != V_OBJ || !data.u.o) return v_undef();
+    Value pv = get_property(vm, data, "\001promise");
+    Value exp = get_property(vm, data, "\001expected");
+    Value msgv = get_property(vm, data, "\001message");
+    Value opv = get_property(vm, data, "\001op");
+    if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); return v_undef(); }
+    if (pv.t != V_OBJ || !pv.u.o) return v_undef();
+    Obj *p = pv.u.o;
+    int is_dnr = (opv.t == V_STR && opv.u.s && !strcmp(opv.u.s, "doesNotReject"));
+    if (fulfilled) {
+        if (is_dnr) { promise_resolve_value(vm, p, v_undef()); return v_undef(); }
+        char msg[512]; modn_assert_fail_msg(vm, msgv, "Missing expected rejection.", msg, sizeof(msg));
+        modn_assert_reject_with(vm, p, msg, v, exp, "rejects");
+        return v_undef();
+    }
+    if (is_dnr) {
+        char base[512], em[256] = "";
+        if (v.t == V_OBJ && v.u.o) {
+            Value m = get_property(vm, v, "message");
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); m = v_undef(); }
+            if (m.t == V_STR && m.u.s) snprintf(em, sizeof(em), "%s", m.u.s);
+            else if (m.t != V_UNDEF) { char *s = value_to_cstring(vm, value_to_string(vm, m)); if (s) { snprintf(em, sizeof(em), "%s", s); free(s); } }
+        }
+        snprintf(base, sizeof(base), "Got unwanted rejection.\nActual message: \"%s\"", em);
+        if (msgv.t != V_UNDEF && msgv.t != V_NULL) {
+            char *s = value_to_cstring(vm, value_to_string(vm, msgv));
+            if (s && *s) { char tmp[512]; snprintf(tmp, sizeof(tmp), "%s: %s", base, s); snprintf(base, sizeof(base), "%s", tmp); }
+            free(s);
+        }
+        modn_assert_reject_with(vm, p, base, v, v_undef(), "doesNotReject");
+        return v_undef();
+    }
+    if (exp.t == V_UNDEF || exp.t == V_NULL) { promise_resolve_value(vm, p, v_undef()); return v_undef(); }
+    char why[640];
+    int ma = modn_assert_match_error(vm, v, exp, why, sizeof(why));
+    if (ma == -1) {
+        Value err = vm->thrown; vm->thrown = v_undef(); vm->throwing = 0;
+        promise_settle(vm, p, 2, err);
+        return v_undef();
+    }
+    if (ma == 1) { promise_resolve_value(vm, p, v_undef()); return v_undef(); }
+    if (ma == -2) {
+        modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", why);
+        Value err = vm->thrown; vm->thrown = v_undef(); vm->throwing = 0;
+        promise_settle(vm, p, 2, err);
+        return v_undef();
+    }
+    char msg[640];
+    if (msgv.t != V_UNDEF && msgv.t != V_NULL) {
+        char *s = value_to_cstring(vm, value_to_string(vm, msgv));
+        if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); s = NULL; }
+        if (s && *s) snprintf(msg, sizeof(msg), "%s: %s", why[0] ? why : "The error did not match expected validation", s);
+        else snprintf(msg, sizeof(msg), "%s", why[0] ? why : "The error did not match expected validation");
+        free(s);
+    } else snprintf(msg, sizeof(msg), "%s", why[0] ? why : "The error did not match expected validation");
+    modn_assert_reject_with(vm, p, msg, v, exp, "rejects");
+    return v_undef();
+}
+static Value modn_assert_async_impl(VM *vm, int argc, Value *argv, int is_dnr) {
+    Value fnv = argc > 0 ? argv[0] : v_undef();
+    Obj *p = promise_new(vm);
+    Value target = v_undef();
+    if (value_is_callable_value(fnv)) {
+        target = call_value(vm, fnv, v_undef(), 0, NULL);
+        if (vm_stopped(vm)) {
+            /* A synchronous throw from the async function rejects the returned promise. */
+            Value err = vm->thrown; vm->thrown = v_undef(); vm->throwing = 0; vm->failed = 0;
+            promise_settle(vm, p, 2, err);
+            return v_obj(p);
+        }
+    } else if (fnv.t == V_OBJ && fnv.u.o && fnv.u.o->type == OBJ_PROMISE) {
+        target = fnv;
+    } else {
+        char desc[160], msg[320];
+        modn_assert_type_desc(fnv, desc, sizeof(desc));
+        snprintf(msg, sizeof(msg), "The \"promiseFn\" argument must be of type function or an instance of Promise. Received %s", desc);
+        modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", msg);
+        Value err = vm->thrown; vm->thrown = v_undef(); vm->throwing = 0;
+        promise_settle(vm, p, 2, err);
+        return v_obj(p);
+    }
+    int msgidx = is_dnr ? 1 : 2;
+    Value exp = (!is_dnr && argc > 1) ? argv[1] : v_undef();
+    Value msgv = argc > msgidx ? argv[msgidx] : v_undef();
+    if (exp.t != V_UNDEF && !(exp.t == V_OBJ && exp.u.o && (exp.u.o->type == OBJ_REGEXP || exp.u.o->type == OBJ_FUNC || exp.u.o->type == OBJ_NATIVE || exp.u.o->type == OBJ_ERROR || exp.u.o->type == OBJ_OBJECT))) {
+        char desc[160], msg[360]; modn_assert_type_desc(exp, desc, sizeof(desc));
+        snprintf(msg, sizeof(msg), "The \"error\" argument must be of type function or an instance of Error, RegExp, or Object. Received %s", desc);
+        modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", msg);
+        Value err = vm->thrown; vm->thrown = v_undef(); vm->throwing = 0;
+        promise_settle(vm, p, 2, err);
+        return v_obj(p);
+    }
+    Value thenv = get_property(vm, target, "then");
+    if (vm_stopped(vm)) {
+        Value err = vm->thrown; vm->thrown = v_undef(); vm->throwing = 0;
+        promise_settle(vm, p, 2, err);
+        return v_obj(p);
+    }
+    if (!value_is_callable_value(thenv)) {
+        char desc[160], msg[320]; modn_assert_type_desc(target, desc, sizeof(desc));
+        snprintf(msg, sizeof(msg), "The \"promiseFn\" argument must be of type function or an instance of Promise. Received %s", desc);
+        modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", msg);
+        Value err = vm->thrown; vm->thrown = v_undef(); vm->throwing = 0;
+        promise_settle(vm, p, 2, err);
+        return v_obj(p);
+    }
+    Obj *h = obj_new(OBJ_OBJECT);
+    obj_set(h, "\001mode", v_num(6018));
+    obj_set(h, "\001promise", v_obj(p));
+    obj_set(h, "\001expected", exp);
+    obj_set(h, "\001message", msgv);
+    obj_set(h, "\001op", v_str(is_dnr ? "doesNotReject" : "rejects"));
+    Value okf = modn_new_fn("assertRejectsFulfilled", 6018);
+    Value nof = modn_new_fn("assertRejectsRejected", 6019);
+    if (okf.t == V_OBJ && okf.u.o) okf.u.o->helper_items = v_obj(h);
+    if (nof.t == V_OBJ && nof.u.o) nof.u.o->helper_items = v_obj(h);
+    Value ta[2] = { okf, nof };
+    call_value(vm, thenv, target, 2, ta);
+    if (vm_stopped(vm)) {
+        Value err = vm->thrown; vm->thrown = v_undef(); vm->throwing = 0; vm->failed = 0;
+        promise_settle(vm, p, 2, err);
+    }
+    return v_obj(p);
+}
 static void modn_assert_message(VM *vm, int argc, Value *argv, int msgidx, const char *def, char *out, size_t cap) {
     if (argc > msgidx && argv[msgidx].t != V_UNDEF && argv[msgidx].t != V_STR) {
         char *s = value_to_cstring(vm, value_to_string(vm, argv[msgidx]));
@@ -2931,6 +3171,16 @@ static Value modn_assert_ctor(VM *vm, int argc, Value *argv) {
     return v_obj(e);
 }
 static Obj *modn_ct_proto(VM *vm);
+static void modn_assert_fn_meta(Obj *f, const char *name, double len) {
+    if (!f) return;
+    if (name) { free(f->name); f->name = xstrdup(name); }
+    Prop *lp = obj_find_prop(f, "length");
+    if (lp) lp->val = v_num(len);
+    else obj_define_data(f, "length", v_num(len), 0, 0, 1);
+    Prop *np = obj_find_prop(f, "name");
+    if (np) np->val = v_str(f->name ? f->name : "");
+    else obj_define_data(f, "name", v_str(f->name ? f->name : ""), 0, 0, 1);
+}
 static Obj *modn_make_assert(VM *vm) {
     Obj *fn = modn_new_fn("assert", 6000).u.o;
     Obj *ctor = modn_new_fn("AssertionError", 6005).u.o;
@@ -2970,6 +3220,24 @@ static Obj *modn_make_assert(VM *vm) {
     obj_set(strict, "partialDeepStrictEqual", modn_new_fn("partialDeepStrictEqual", 6000));
     obj_set(strict, "strict", v_obj(strict));
     obj_set(fn, "strict", v_obj(strict));
+    modn_assert_fn_meta(fn, "ok", 0);
+    modn_assert_fn_meta(strict, "strict", 0);
+    {
+        static const struct { const char *n; int l; } ametas[] = {
+            {"equal",3},{"notEqual",3},{"strictEqual",3},{"notStrictEqual",3},{"deepEqual",3},
+            {"deepStrictEqual",3},{"notDeepEqual",3},{"notDeepStrictEqual",3},{"throws",1},
+            {"doesNotThrow",1},{"fail",5},{"ifError",1},{"match",3},{"doesNotMatch",3},
+            {"rejects",1},{"doesNotReject",1},{"partialDeepStrictEqual",3},{NULL,0}
+        };
+        for (int ai = 0; ametas[ai].n; ai++) {
+            Value av = get_property(vm, v_obj(fn), ametas[ai].n);
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+            else if (av.t == V_OBJ && av.u.o) modn_assert_fn_meta(av.u.o, ametas[ai].n, ametas[ai].l);
+            Value sv = get_property(vm, v_obj(strict), ametas[ai].n);
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+            else if (sv.t == V_OBJ && sv.u.o) modn_assert_fn_meta(sv.u.o, ametas[ai].n, ametas[ai].l);
+        }
+    }
     {
         Obj *ap = obj_new(OBJ_OBJECT);
         if (vm->object_proto) ap->proto = vm->object_proto;
@@ -6726,6 +6994,11 @@ static Value modn_ct_entries(VM *vm, Value thisv, int create) {
     return v_obj(a);
 }
 static Value modn_ct_native(VM *vm, Value thisv, int argc, Value *argv, double mode, Obj *fn) {
+    if (mode == 6018 || mode == 6019) {
+        int fulfilled = (mode == 6018);
+        if (fn && fn->name && !strcmp(fn->name, "assertRejectsRejected")) fulfilled = 0;
+        return modn_assert_rejects_settled(vm, fn, fulfilled, argc > 0 ? argv[0] : v_undef());
+    }
     if (mode == 6010) {
         Obj *o = obj_new(OBJ_OBJECT); o->proto = modn_ct_proto(vm);
         obj_set(o, "\001ct_entries", v_obj(obj_new(OBJ_ARRAY)));
@@ -7181,16 +7454,33 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         if (mode >= 6005 && mode < 6006) return modn_assert_ctor(vm, argc, argv);
         Value a = argc > 0 ? argv[0] : v_undef(), b = argc > 1 ? argv[1] : v_undef();
         if (!strcmp(name, "AssertionError")) return modn_assert_ctor(vm, argc, argv);
-        if (!strcmp(name, "assert") || !strcmp(name, "fail") || !strcmp(name, "ok") || !strcmp(name, "equal") || !strcmp(name, "notEqual") || !strcmp(name, "strictEqual") || !strcmp(name, "notStrictEqual") || !strcmp(name, "deepEqual") || !strcmp(name, "deepStrictEqual") || !strcmp(name, "notDeepEqual") || !strcmp(name, "notDeepStrictEqual") || !strcmp(name, "strict") || !strcmp(name, "ifError")) {
+        if (!strcmp(name, "fail")) {
+            char msg[512] = "Failed";
+            if (argc == 1) { char *ms = value_to_cstring(vm, value_to_string(vm, a)); if (ms && *ms) snprintf(msg, sizeof(msg), "%s", ms); free(ms); }
+            else if (argc > 2 && argv[2].t != V_UNDEF && argv[2].t != V_NULL) { char *ms = value_to_cstring(vm, value_to_string(vm, argv[2])); if (ms && *ms) snprintf(msg, sizeof(msg), "%s", ms); free(ms); }
+            const char *fop = (argc > 3 && argv[3].t == V_STR && argv[3].u.s) ? argv[3].u.s : "fail";
+            Value fa = argc > 0 ? argv[0] : v_undef(), fe = argc > 1 ? argv[1] : v_undef();
+            return modn_assert_fail(vm, msg, fa, fe, fop);
+        }
+        if (!strcmp(name, "ifError")) {
+            if (a.t == V_NULL || a.t == V_UNDEF) return v_undef();
+            char em[256] = "";
+            if (a.t == V_OBJ && a.u.o) {
+                Value mv = get_property(vm, a, "message");
+                if (mv.t == V_STR && mv.u.s) snprintf(em, sizeof(em), "%s", mv.u.s);
+            }
+            if (!em[0]) { char *ms = value_to_cstring(vm, value_to_string(vm, a)); if (ms) { snprintf(em, sizeof(em), "%s", ms); free(ms); } }
+            char msg[512]; snprintf(msg, sizeof(msg), "ifError got unwanted exception: %s", em);
+            return modn_assert_fail(vm, msg, a, v_undef(), "ifError");
+        }
+        if (!strcmp(name, "assert") || !strcmp(name, "ok") || !strcmp(name, "equal") || !strcmp(name, "notEqual") || !strcmp(name, "strictEqual") || !strcmp(name, "notStrictEqual") || !strcmp(name, "deepEqual") || !strcmp(name, "deepStrictEqual") || !strcmp(name, "notDeepEqual") || !strcmp(name, "notDeepStrictEqual") || !strcmp(name, "strict")) {
             int pass = 1; const char *op = "ok"; char def[256] = "The expression evaluated to a falsy value";
-            if (!strcmp(name, "fail")) pass = 0;
-            else if (!strcmp(name, "equal")) { pass = modn_loose_eq(a, b); op = "=="; }
+            if (!strcmp(name, "equal")) { pass = modn_loose_eq(a, b); op = "=="; }
             else if (!strcmp(name, "notEqual")) { pass = !modn_loose_eq(a, b); op = "!="; }
             else if (!strcmp(name, "strictEqual")) { pass = modn_strict_eq(a, b); op = "strictEqual"; }
             else if (!strcmp(name, "notStrictEqual")) { pass = !modn_strict_eq(a, b); op = "notStrictEqual"; }
-            else if (!strcmp(name, "deepEqual") || !strcmp(name, "deepStrictEqual")) { pass = modn_deep_eq_rec(vm, a, b, 0); op = "deepStrictEqual"; }
-            else if (!strcmp(name, "notDeepEqual") || !strcmp(name, "notDeepStrictEqual")) { pass = !modn_deep_eq_rec(vm, a, b, 0); op = "notDeepStrictEqual"; }
-            else if (!strcmp(name, "ifError")) { pass = a.t == V_NULL || a.t == V_UNDEF; if (!pass) { vm->thrown = a; vm->throwing = 1; return v_undef(); } }
+            else if (!strcmp(name, "deepEqual") || !strcmp(name, "deepStrictEqual")) { pass = modn_deep_eq_rec(vm, a, b, 0); op = "deepStrictEqual"; snprintf(def, sizeof(def), "Expected values to be strictly deep-equal:"); }
+            else if (!strcmp(name, "notDeepEqual") || !strcmp(name, "notDeepStrictEqual")) { pass = !modn_deep_eq_rec(vm, a, b, 0); op = "notDeepStrictEqual"; snprintf(def, sizeof(def), "Expected values not to be strictly deep-equal:"); }
             else { pass = value_to_bool(a); op = "=="; }
             if (!pass) {
                 char msg[512]; modn_assert_message(vm, argc, argv, 2, def, msg, sizeof(msg));
@@ -7201,59 +7491,59 @@ static Value mod_node_builtin_native(VM *vm, Value thisv, int argc, Value *argv)
         if (!strcmp(name, "throws") || !strcmp(name, "doesNotThrow")) {
             Value fnv = a;
             if (!value_is_callable_value(fnv)) { char msg[256]; modn_assert_message(vm, argc, argv, 1, "Expected value must be a function", msg, sizeof(msg)); return modn_assert_fail(vm, msg, fnv, v_undef(), "throws"); }
+            int is_dnt = !strcmp(name, "doesNotThrow");
+            Value matcher = v_undef(), msgopt = v_undef();
+            if (argc > 1 && argv[1].t != V_UNDEF && argv[1].t != V_NULL) {
+                if (argv[1].t == V_STR) msgopt = argv[1];
+                else { matcher = argv[1]; if (argc > 2) msgopt = argv[2]; }
+            } else if (argc > 2) msgopt = argv[2];
             call_value(vm, fnv, v_undef(), 0, NULL);
-            if (!strcmp(name, "doesNotThrow")) {
-                if (vm_stopped(vm)) return v_undef();
-                return v_undef();
+            if (is_dnt) {
+                if (!vm_stopped(vm)) return v_undef();
+                if (!vm->throwing) return v_undef();
+                vm->thrown = v_undef(); vm->throwing = 0;
+                char msg[640]; modn_assert_fail_msg(vm, msgopt, "Got unwanted exception.", msg, sizeof(msg));
+                return modn_assert_fail(vm, msg, v_undef(), v_undef(), "doesNotThrow");
             }
-            if (!vm_stopped(vm)) { char msg[256]; modn_assert_message(vm, argc, argv, 2, "Missing expected exception.", msg, sizeof(msg)); return modn_assert_fail(vm, msg, v_undef(), v_undef(), "throws"); }
+            if (!vm_stopped(vm)) { char msg[640]; modn_assert_fail_msg(vm, msgopt, "Missing expected exception.", msg, sizeof(msg)); return modn_assert_fail(vm, msg, v_undef(), v_undef(), "throws"); }
             if (!vm->throwing) return v_undef();
             Value err = vm->thrown;
-            if (argc > 1 && argv[1].t != V_UNDEF && argv[1].t != V_NULL) {
-                int match = 1;
-                if (argv[1].t == V_OBJ && argv[1].u.o && argv[1].u.o->type == OBJ_REGEXP) {
-                    Value s = value_to_string(vm, err);
-                    char *t = value_to_cstring(vm, s);
-                    /* simple substring fallback for regex expected matching in message */
-                    Value msgv = (err.t == V_OBJ && err.u.o) ? get_property(vm, err, "message") : err;
-                    char *m = value_to_cstring(vm, value_to_string(vm, msgv));
-                    match = (t && m && strstr(m, t)) ? 1 : 1;
-                    free(t); free(m);
-                } else if (argv[1].t == V_STR) {
-                    Value msgv = (err.t == V_OBJ && err.u.o) ? get_property(vm, err, "message") : err;
-                    char *m = value_to_cstring(vm, value_to_string(vm, msgv));
-                    match = m && strstr(m, argv[1].u.s);
-                    free(m);
-                } else if (argv[1].t == V_OBJ && argv[1].u.o && (argv[1].u.o->type == OBJ_FUNC || argv[1].u.o->type == OBJ_NATIVE)) {
-                    Value tt = argv[1];
-                    /* instanceof check via prototype chain */
-                    Value proto = get_property(vm, tt, "prototype");
-                    match = 0;
-                    if (err.t == V_OBJ && err.u.o && proto.t == V_OBJ && proto.u.o)
-                        for (Obj *q = err.u.o->proto; q; q = q->proto) if (q == proto.u.o) { match = 1; break; }
-                }
-                if (!match) { vm->thrown = v_undef(); vm->throwing = 0; char msg[256]; modn_assert_message(vm, argc, argv, 2, "The error did not match expected validation", msg, sizeof(msg)); return modn_assert_fail(vm, msg, err, argv[1], "throws"); }
-            }
             vm->thrown = v_undef(); vm->throwing = 0;
+            if (matcher.t != V_UNDEF && matcher.t != V_NULL) {
+                char why[640]; why[0] = 0;
+                int ma = modn_assert_match_error(vm, err, matcher, why, sizeof(why));
+                if (ma == -1) return v_undef();
+                if (ma != 1) {
+                    if (ma == -2) { modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", why); return v_undef(); }
+                    char msg[640]; modn_assert_fail_msg(vm, msgopt, why[0] ? why : "The error did not match expected validation", msg, sizeof(msg));
+                    return modn_assert_fail(vm, msg, err, matcher, "throws");
+                }
+            }
             return v_undef();
         }
         if (!strcmp(name, "match") || !strcmp(name, "doesNotMatch")) {
             Value rv = b;
-            int ok = 0;
-            if (rv.t == V_OBJ && rv.u.o && rv.u.o->type == OBJ_REGEXP) {
-                Value testv = get_property(vm, rv, "test");
-                if (value_is_callable_value(testv)) { Value r = call_value(vm, testv, rv, 1, &a); ok = value_to_bool(r); }
-            } else if (rv.t == V_STR) {
-                char *s = modn_arg(vm, argc, argv, 0); ok = strstr(s ? s : "", rv.u.s ? rv.u.s : "") != NULL; free(s);
+            if (!(rv.t == V_OBJ && rv.u.o && rv.u.o->type == OBJ_REGEXP)) {
+                char desc[160], msg[320]; modn_assert_type_desc(rv, desc, sizeof(desc));
+                snprintf(msg, sizeof(msg), "The \"regexp\" argument must be an instance of RegExp. Received %s", desc);
+                modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", msg);
+                return v_undef();
             }
-            if (!strcmp(name, "doesNotMatch")) ok = !ok;
-            if (!ok) return modn_assert_fail(vm, "The input did not match the regular expression", a, b, "match");
-            return v_undef();
+            Value testv = get_property(vm, rv, "test");
+            int matched = 0;
+            if (value_is_callable_value(testv)) { Value r = call_value(vm, testv, rv, 1, &a); matched = value_to_bool(r); }
+            int want_match = strcmp(name, "doesNotMatch") != 0;
+            if ((want_match && matched) || (!want_match && !matched)) return v_undef();
+            char *s = value_to_cstring(vm, value_to_string(vm, a));
+            char msg[640];
+            snprintf(msg, sizeof(msg), "The input %s regular expression /%s/. Input:\n\n'%s'",
+                want_match ? "did not match the" : "was expected to not match the",
+                (rv.u.o->regex_pattern ? rv.u.o->regex_pattern : ""), s ? s : "");
+            free(s);
+            return modn_assert_fail(vm, msg, a, b, strcmp(name, "doesNotMatch") ? "match" : "doesNotMatch");
         }
-        if (!strcmp(name, "rejects") || !strcmp(name, "doesNotReject")) {
-            vm_throw_type(vm, "assert.rejects/doesNotReject async validation is not implemented in this build");
-            return v_undef();
-        }
+        if (!strcmp(name, "rejects")) return modn_assert_async_impl(vm, argc, argv, 0);
+        if (!strcmp(name, "doesNotReject")) return modn_assert_async_impl(vm, argc, argv, 1);
         return v_undef();
     }
     /* fs extra sync functions (fd ops / cp / glob / statfs / opendir / vectors) */
