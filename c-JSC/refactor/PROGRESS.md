@@ -5245,3 +5245,17 @@
   - GROUP BY：新增序号与别名解析——整数（含负整数一元表达式）序号按 1..ncol 映射到输出列表达式，越界报 `Nth GROUP BY term out of range - should be between 1 and N`；非源表列名的别名回退匹配输出列（源表存在同名列时优先源表列）；GROUP BY 中出现聚合函数报 `aggregate functions are not allowed in the GROUP BY clause`。修复 w309_date_sql 中 `GROUP BY 1` 被当常量分组的问题（现按日期表达式正确分 3 组）。
 - 验证：O2 构建 `/tmp/w310_build6.log` RC=0、0 error；ASAN 构建 `/tmp/w310_asan_build.log` RC=0，运行 w310_dist2/w310_group/w310_math 均退出 0、0 ASAN 报告；新增探针 `/tmp/w310_math.cjs`（14 组数学函数值/类型/域/参数错误）、`/tmp/w310_dist2.cjs`（聚合 DISTINCT/分组/FILTER/JSON/NULL/参数错误）、`/tmp/w310_nulls.cjs`（10 组 NULLS FIRST/LAST 单表与复合查询）、`/tmp/w310_group.cjs`（GROUP BY 序号/别名/越界/聚合错误）、`/tmp/w310_arity.cjs`：w310_nulls、w310_arity 与 Node 零 diff；w310_dist2 仅剩表达式输出列名差异（既有问题）；w310_math 数值/类型/错误全一致，仅 `printf('%.17g',大数/超越函数)` 文本末位格式与 Node 不同（既有 printf 精度实现差异）；w310_group 仅剩 `COLLATE` 表达式语法未支持（既有解析器缺口），其余含负序号报错一致；回归 w309_date、w308_compound、w308_pragma_tx、w308_sp 与 Node 零 diff；三份基线 sha256 未变，未改 JS 接口清单。
 - 遗留：SQLite `COLLATE` 表达式及列级排序规则未实现；表达式作输出列名沿用函数基名/缺少完整调用原文（既有列名差异）；`printf('%.17g')` 文本格式化精度差异；REAL 转文本（如 group_concat 中 1.0 输出 "1" 而非 "1.0"）既有差异；w309 及更早遗留不变。
+
+## w311: node:sqlite COLLATE 排序规则（表达式/列/索引/窗口/唯一约束/持久化）与表达式列名
+
+- `src/node_sqlite.inc.c` 9177→9357（+180）：
+  - 新增内置排序规则 `BINARY`/`NOCASE`/`RTRIM`：`sqval_cmp_coll` 支持 NOCASE（ASCII 大小写折叠）与 RTRIM（忽略文本尾部空格），`sqval_cmp` 保持 BINARY 默认；未知排序规则报 `no such collation sequence: X`。
+  - COLLATE 语法与列声明：表达式后置 `COLLATE`（任意 primary 表达式后，含字面量/列/函数/括号），列约束 `COLLATE` 保存至 `SqCol.coll`，ALTER TABLE ADD COLUMN 支持并保存；表克隆/释放/删除列同步维护。
+  - 比较语义接入：二元比较 `= != < <= > >=`、IN、BETWEEN、CASE 基表达式、IS、IN 子查询、标量 min/max、聚合 min/max 与 DISTINCT 去重按操作数显式 COLLATE 或列声明排序规则比较；聚合 DISTINCT 沿用参数列排序规则（`count(DISTINCT s)` 对 NOCASE 列大小写不敏感）。
+  - ORDER BY/GROUP BY/DISTINCT：单表 ORDER BY 解析输出序号/别名/源列排序规则（支持 `ORDER BY 1 COLLATE NOCASE`、别名继承输出列排序规则、源表列声明），复合查询使用显式 COLLATE；GROUP BY 保留显式 COLLATE 并按解析后列排序规则分组（`GROUP BY 1 COLLATE NOCASE` 修复 w310 遗留）；DISTINCT 输出按各输出列排序规则去重。
+  - 唯一约束与索引：列级 UNIQUE/PK、表级约束比较按列排序规则；`CREATE [UNIQUE] INDEX ... (col COLLATE X)` 解析并保存索引列排序规则（`SqIndex.colls`），唯一索引冲突检测按索引优先/列默认排序规则；`PRAGMA index_xinfo` 输出实际排序规则（显式索引、列默认、autoindex）。
+  - 窗口函数：`PARTITION BY` 与 `OVER (ORDER BY ... COLLATE)` 分区/排序/peer 分组按排序规则比较，`sq_win_okey_eq`、`sq_win_part_cmp`、`sq_win_val_cmp` 支持 collation；窗口聚合 min/max 使用参数排序规则。
+  - 持久化：文件库尾部追加可选 `CJSCColl1` 段（每非 temp 表逐列保存排序规则名），旧文件无该段仍可加载；列排序规则经关闭重开保留。
+  - 输出列名：`sq_expr_label` 重建函数调用（含参数与 DISTINCT）、字符串/数值/BLOB/NULL 字面量、CAST、一元负号、常见二元运算符标签，`COLLATE` 表达式标签为 `inner COLLATE name`（不再只返回函数基名/裸文本）。
+- 验证：O2 构建 `/tmp/w311_build6.log` RC=0、0 error；新增 `/tmp/w311_coll.cjs`（列/表达式 COLLATE、WHERE/ORDER/GROUP/CASE/IN/BETWEEN/UNIQUE/ALTER/未知排序规则）与 Node v22.24 零 diff；`/tmp/w311_idx.cjs`（UNIQUE 索引 COLLATE、`PRAGMA index_xinfo`、文件重开保留列排序规则与冲突）除 Node ExperimentalWarning 行外零 diff；`/tmp/w311_win.cjs` 仅剩分组代表值选择差异（Node 取组内 "A"，c-JSC 取首行 "a"，聚合值/窗口/排序全一致）；新增 `/tmp/w311_more.cjs`（JOIN ON、HAVING、IN 子查询、UPDATE/DELETE WHERE、GROUP BY 1 COLLATE）与 Node 零 diff；回归 w310_nulls、w310_arity、w310_group（w310 的 COLLATE 遗留项已清零）、w309_date、w308_compound、w308_pragma_tx、w305_persist0、w306_auto2、w307_autoinc、w307_probe 与 Node 零 diff；ASAN 构建 `/tmp/w311_asan_build.log` RC=0，运行 w311_coll/w311_idx/w311_win/w305_persist0/w310_nulls 均 rc=0、0 ASAN 报告；三份基线 sha256 未变，未改 JS 接口清单。
+- 遗留：`GROUP BY` 非聚合列在多行组中的代表值选取与 SQLite 物理执行顺序差异（既有）；子查询/CTE 派生列的排序规则未传播；窗口函数无外层 ORDER BY 时输出行序沿用输入顺序（既有）；w310 及更早遗留不变。
