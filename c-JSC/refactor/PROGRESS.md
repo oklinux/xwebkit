@@ -5631,3 +5631,15 @@
   - `PRAGMA table_list` 对未显式声明列名的视图按需执行视图获取 ncol（不再固定返回 0）；补齐 `temp.sqlite_master`/`temp.sqlite_schema` 元数据表构建与清理，并为 `sq_norm_obj_name` 保留 temp 前缀这两个名称。
 - 验证：最终 O2 构建 `/tmp/w346_b.log` RC=0、`error:` 0。新探针 `/tmp/w346_t.cjs`（附加库文件建表/索引/视图/触发器/CHECK、关闭重开主库后重新 ATTACH、再次写入、坏文件拒绝，全程与 Node v22.24 在相同流程下零 diff）；`/tmp/w346_vac.cjs`、`/tmp/w346_vs.cjs`（`VACUUM INTO`/`VACUUM main/temp INTO`/已存在/事务内/未知库）与 Node 对齐（仅脚本 unlink ENOENT 文案大小写差异）；`/tmp/w346_v.cjs` 视图 ncol 与 Node 零 diff；w345 探针 `/tmp/w345_chk.cjs` 正常运行。三份基线 sha256 未变。
 - 遗留：附加库视图/触发器内部的非限定表名在重新加载后经查找回退解析，若主库存在同名表可能遮蔽附加表（待内部 temp/附加 schema 限定解析完善）；附加库本身的 `user_version/application_id` 仍共享主库字段；主库/临时表同名遮蔽（SQLite temp 优先）仍未实现，`PRAGMA table_list` 对同名 temp/main 表只显示一条；`VACUUM` 只生成自研格式副本而非真实 SQLite 文件且不支持 `VACUUM INTO` 表达式参数；附加库 SQL 触发器/视图 SQL 文本保持本地名；既有 `changes`/`lastInsertRowid` 计数、`PRAGMA aux.table_list` 顺序、FTS5、表达式索引、`parg_alloc` 泄漏等遗留不变。
+
+## w347: node:sqlite 附加/临时 schema pragma、持久化 journal_mode 与 DDL 后 changes 语义
+
+- `src/node_sqlite.inc.c` 15595→15660（+65）：
+  - `SqSchema` 新增 `schema_version`，`SqDb` 新增 `temp_user_version/temp_application_id/journal_mode[16]`；`sq_db_save_scope` 按 schema 前缀写入对应 `user_version/application_id/schema_version`，`sq_attach_load_file` 读取后迁入对应 `SqSchema`。
+  - `PRAGMA [schema.]user_version/application_id/schema_version` 支持 main/temp/已附加 schema 各自独立读写并持久化：`PRAGMA aux.user_version`/`application_id` 随附加库文件保存、重开主库并重新 ATTACH 后恢复，且不影响主库同名字段；`PRAGMA temp.user_version` 与主库隔离（按 Node 行为）。
+  - `PRAGMA journal_mode` 支持 `delete/wal/...` 状态保存到文件（`CJSCJM1` 可选尾块），重新打开仍返回之前设置的 `wal`；内存库固定返回 `memory`；旧文件无该尾块时按默认 `delete` 兼容读取。
+  - `ATTACH DATABASE ":memory:" AS aux` 接受双引号包裹的数据库文件名（tokenizer 中双引号 ID 按 Node/SQLite 文件名处理）。
+  - DDL/PRAGMA/ATTACH/DETACH/no-op 语句不再把 `db->last_changes` 清零（SQLite `sqlite3_changes` 在非 DML 后保留上一次 DML 的变更数）；`CREATE TABLE IF NOT EXISTS`/`DROP ... IF EXISTS` 同样保留，DML 0 行更新仍按 0 统计。修复 Node 探针中 DDL 后 `run().changes` 差异。
+  - `PRAGMA synchronous` 接受 `off/normal/full/extra` 名称映射 0/1/2/3，`PRAGMA temp_store` 接受 `default/file/memory` 映射 0/1/2。
+- 验证：最终 O2 构建 `/tmp/w347_b.log` RC=0、`error:` 0。新探针 `/tmp/w347_p.cjs`（DML 后 CREATE/INDEX/DROP/PRAGMA/ATTACH/DETACH 的 `run().changes` 与 user_version）、`/tmp/w347_s.cjs`（附加库 user_version/application_id/schema_version 跨重开持久化与主库隔离，除脚本路径标签外与 Node 零 diff）、`/tmp/w347_q.cjs`（temp.user_version 隔离/journal_mode 内存/事务内 ATTACH 与 foreign_keys）、`/tmp/w347_j.cjs`（文件库 journal_mode 设置与重开持久化）、`/tmp/w347_sync.cjs`（synchronous/temp_store 名称映射）均与 Node v22.24 对齐；回归 w346_t/vac/v/vs 与 w345_chk 通过（vs 仍仅脚本 unlink ENOENT 大小写文案差异）。三份基线 sha256 未变。
+- 遗留：附加库 `journal_mode` 未按各文件独立保存（共享 `db->journal_mode`）；附加库 DDL 未单独递增其 `schema_version`（仍写主库 `schema_version` 保存快照）；附加 schema 字段在事务 ROLLBACK/SAVEPOINT 中未随主库 tx_user_version 一并回滚；`PRAGMA synchronous=full` 等仅映射整数值不回显名称（Node 同样返回整数）；此前附加库同名遮蔽、temp/main 表阴影、changes 在触发器路径、FTS5、表达式索引、`parg_alloc` 泄漏等遗留不变。
