@@ -168,6 +168,18 @@ typedef struct SqView {
     char **cols;
     int ncols;
 } SqView;
+typedef struct SqTrigger {
+    char *name;
+    char *table;
+    int timing; /* 0 BEFORE, 1 AFTER, 2 INSTEAD OF */
+    int event;  /* 1 INSERT, 2 UPDATE, 3 DELETE */
+    char **update_cols;
+    int nupdate_cols;
+    struct SqExpr *when;
+    struct SqStmt **stmts;
+    int nstmts;
+    int firing;
+} SqTrigger;
 typedef struct {
     char *path;
     int open;
@@ -185,12 +197,20 @@ typedef struct {
     int nviews, viewcap;
     SqIndex *indexes;
     int nindexes, indexcap;
+    SqTrigger *triggers;
+    int ntriggers, triggercap;
     int user_version, application_id, foreign_keys, schema_version;
+    int recursive_triggers;
     char *view_stack[32];
     int nview_stack;
+    SqTable *trig_table;
+    SqRow *trig_old, *trig_new;
+    int trig_depth;
+    int trig_ignore;
 } SqDb;
 static void sq_db_clear_views(SqDb *db);
 static void sq_db_clear_indexes(SqDb *db);
+static void sq_db_clear_triggers(SqDb *db);
 
 static SqDb *g_sqdb[64];
 static int g_sqdb_count = 0;
@@ -406,6 +426,7 @@ static void sq_db_free(SqDb *db) {
     sq_func_free(db->funcs);
     sq_db_clear_views(db);
     sq_db_clear_indexes(db);
+    sq_db_clear_triggers(db);
     free(db);
 }
 
@@ -571,7 +592,7 @@ static void sq_tokenize(const char *sql, SqTokList *tl) {
 enum {
     EX_LIT = 1, EX_PARAM, EX_COL, EX_STAR, EX_UNARY, EX_BINARY,
     EX_FUNC, EX_CASE, EX_IN, EX_BETWEEN, EX_LIKE, EX_ISNULL, EX_IS, EX_CAST,
-    EX_SUBQUERY, EX_EXISTS
+    EX_SUBQUERY, EX_EXISTS, EX_RAISE
 };
 enum {
     SQ_OP_EQ = 1, SQ_OP_NE, SQ_OP_LT, SQ_OP_LE, SQ_OP_GT, SQ_OP_GE,
@@ -638,7 +659,8 @@ static void sq_expr_free(SqExpr *e) {
 enum {
     ST_SELECT = 1, ST_INSERT, ST_UPDATE, ST_DELETE, ST_CREATE_TABLE,
     ST_DROP_TABLE, ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_NOOP, ST_ALTER_TABLE,
-    ST_CREATE_VIEW, ST_DROP_VIEW, ST_PRAGMA, ST_CREATE_INDEX, ST_DROP_INDEX
+    ST_CREATE_VIEW, ST_DROP_VIEW, ST_PRAGMA, ST_CREATE_INDEX, ST_DROP_INDEX,
+    ST_CREATE_TRIGGER, ST_DROP_TRIGGER
 };
 typedef struct {
     SqExpr *e;
@@ -731,6 +753,13 @@ typedef struct SqStmt {
     /* pragma */
     char *pragma_arg;
     int pragma_has_arg, pragma_has_val;
+    /* create trigger */
+    int trig_timing, trig_event;
+    char **trig_update_cols;
+    int ntrig_update_cols;
+    SqExpr *trig_when;
+    struct SqStmt **trig_stmts;
+    int ntrig_stmts;
 } SqStmt;
 
 typedef struct {
@@ -888,6 +917,21 @@ static SqExpr *sq_parse_primary(SqParser *p) {
         }
         if (sq_accept_kw(p, "ELSE")) e->else_e = sq_parse_expr(p);
         sq_expect_kw(p, "END");
+        return e;
+    }
+    if (sq_is_kw(t, "RAISE") && sq_is_ch(sq_peek(p, 1), "(")) {
+        sq_next(p); sq_next(p);
+        SqExpr *e = sq_expr_new(EX_RAISE);
+        if (sq_accept_kw(p, "IGNORE")) e->op = 1;
+        else if (sq_accept_kw(p, "ABORT")) e->op = 2;
+        else if (sq_accept_kw(p, "FAIL")) e->op = 3;
+        else if (sq_accept_kw(p, "ROLLBACK")) e->op = 4;
+        else { sq_perr(p, "near syntax error: expected RAISE action"); return NULL; }
+        if (e->op > 1) {
+            if (!sq_expect_ch(p, ",")) { sq_expr_free(e); return NULL; }
+            e->a = sq_parse_expr(p);
+        }
+        if (!sq_expect_ch(p, ")")) { sq_expr_free(e); return NULL; }
         return e;
     }
     if (t->kind == SQ_TK_ID) {
@@ -1085,6 +1129,11 @@ static void sq_stmt_free(SqStmt *s) {
     for (int i = 0; i < s->nvcols; i++) free(s->vcols[i]);
     free(s->vcols);
     free(s->pragma_arg);
+    for (int i = 0; i < s->ntrig_update_cols; i++) free(s->trig_update_cols[i]);
+    free(s->trig_update_cols);
+    sq_expr_free(s->trig_when);
+    for (int i = 0; i < s->ntrig_stmts; i++) sq_stmt_free(s->trig_stmts[i]);
+    free(s->trig_stmts);
     free(s);
 }
 static void sq_db_clear_views(SqDb *db) {
@@ -1105,6 +1154,35 @@ static void sq_db_clear_indexes(SqDb *db) {
         free(db->indexes[i].cols);
     }
     free(db->indexes); db->indexes = NULL; db->nindexes = 0; db->indexcap = 0;
+}
+static void sq_trigger_free_fields(SqTrigger *tr) {
+    if (!tr) return;
+    free(tr->name); free(tr->table);
+    for (int i = 0; i < tr->nupdate_cols; i++) free(tr->update_cols[i]);
+    free(tr->update_cols);
+    sq_expr_free(tr->when);
+    for (int i = 0; i < tr->nstmts; i++) sq_stmt_free(tr->stmts[i]);
+    free(tr->stmts);
+    memset(tr, 0, sizeof(*tr));
+}
+static void sq_db_clear_triggers(SqDb *db) {
+    if (!db) return;
+    for (int i = 0; i < db->ntriggers; i++) sq_trigger_free_fields(&db->triggers[i]);
+    free(db->triggers); db->triggers = NULL; db->ntriggers = 0; db->triggercap = 0;
+}
+static SqTrigger *sq_find_trigger(SqDb *db, const char *name) {
+    if (!db || !name) return NULL;
+    for (int i = 0; i < db->ntriggers; i++) if (db->triggers[i].name && !strcasecmp(db->triggers[i].name, name)) return &db->triggers[i];
+    return NULL;
+}
+static void sq_remove_triggers_for_table(SqDb *db, const char *table) {
+    if (!db || !table) return;
+    int out = 0;
+    for (int i = 0; i < db->ntriggers; i++) {
+        if (!strcasecmp(db->triggers[i].table, table)) sq_trigger_free_fields(&db->triggers[i]);
+        else { if (out != i) db->triggers[out] = db->triggers[i]; out++; }
+    }
+    db->ntriggers = out;
 }
 static SqIndex *sq_find_index(SqDb *db, const char *name) {
     if (!db || !name) return NULL;
@@ -1601,7 +1679,47 @@ static SqStmt *sq_parse_stmt(SqParser *p) {
             if (sq_accept_kw(p, "WHERE")) { s->idx_partial = 1; sq_expr_free(sq_parse_expr(p)); }
             return s;
         }
-        if (sq_accept_kw(p, "TRIGGER")) { s = sq_stmt_new(ST_NOOP); sq_skip_until_terminator(p); return s; }
+        if (sq_accept_kw(p, "TRIGGER")) {
+            s = sq_stmt_new(ST_CREATE_TRIGGER);
+            if (sq_accept_kw(p, "IF")) { sq_expect_kw(p, "NOT"); sq_expect_kw(p, "EXISTS"); s->if_not_exists = 1; }
+            s->table = sq_take_id(p); if (!s->table) { sq_stmt_free(s); return NULL; }
+            if (sq_accept_ch(p, ".")) { char *t2 = sq_take_id(p); free(s->table); s->table = t2; if (!s->table) { sq_stmt_free(s); return NULL; } }
+            if (sq_accept_kw(p, "BEFORE")) s->trig_timing = 0;
+            else if (sq_accept_kw(p, "AFTER")) s->trig_timing = 1;
+            else if (sq_accept_kw(p, "INSTEAD")) { sq_expect_kw(p, "OF"); s->trig_timing = 2; }
+            else s->trig_timing = 0;
+            if (sq_accept_kw(p, "DELETE")) s->trig_event = 3;
+            else if (sq_accept_kw(p, "INSERT")) s->trig_event = 1;
+            else if (sq_accept_kw(p, "UPDATE")) {
+                s->trig_event = 2;
+                if (sq_accept_kw(p, "OF")) {
+                    for (;;) {
+                        char *cn = sq_take_id(p); if (!cn) { sq_stmt_free(s); return NULL; }
+                        s->trig_update_cols = (char **)xrealloc(s->trig_update_cols, sizeof(char *) * (size_t)(s->ntrig_update_cols + 1));
+                        s->trig_update_cols[s->ntrig_update_cols++] = cn;
+                        if (!sq_accept_ch(p, ",")) break;
+                    }
+                }
+            } else { sq_perr(p, "near syntax error: expected INSERT, UPDATE or DELETE"); sq_stmt_free(s); return NULL; }
+            if (!sq_expect_kw(p, "ON")) { sq_stmt_free(s); return NULL; }
+            s->alias = sq_take_id(p); if (!s->alias) { sq_stmt_free(s); return NULL; }
+            if (sq_accept_ch(p, ".")) { char *t2 = sq_take_id(p); free(s->alias); s->alias = t2; if (!s->alias) { sq_stmt_free(s); return NULL; } }
+            if (sq_accept_kw(p, "FOR")) { sq_expect_kw(p, "EACH"); sq_expect_kw(p, "ROW"); }
+            if (sq_accept_kw(p, "WHEN")) { s->trig_when = sq_parse_expr(p); if (!s->trig_when) { sq_stmt_free(s); return NULL; } }
+            if (!sq_expect_kw(p, "BEGIN")) { sq_stmt_free(s); return NULL; }
+            for (;;) {
+                while (sq_accept_ch(p, ";")) { }
+                if (p->err) { sq_stmt_free(s); return NULL; }
+                if (sq_is_kw(sq_cur(p), "END")) { sq_next(p); break; }
+                if (sq_cur(p)->kind == SQ_TK_EOF) { sq_perr(p, "incomplete input"); sq_stmt_free(s); return NULL; }
+                SqStmt *bs = sq_parse_stmt(p);
+                if (!bs || p->err) { sq_stmt_free(bs); sq_stmt_free(s); return NULL; }
+                s->trig_stmts = (SqStmt **)xrealloc(s->trig_stmts, sizeof(SqStmt *) * (size_t)(s->ntrig_stmts + 1));
+                s->trig_stmts[s->ntrig_stmts++] = bs;
+                sq_accept_ch(p, ";");
+            }
+            return s;
+        }
         s = sq_stmt_new(ST_NOOP); sq_skip_until_terminator(p); return s;
     }
     if (sq_accept_kw(p, "DROP")) {
@@ -1620,6 +1738,13 @@ static SqStmt *sq_parse_stmt(SqParser *p) {
         }
         if (sq_accept_kw(p, "VIEW")) {
             s = sq_stmt_new(ST_DROP_VIEW);
+            if (sq_accept_kw(p, "IF")) { sq_expect_kw(p, "EXISTS"); s->if_exists = 1; }
+            s->table = sq_take_id(p);
+            if (sq_accept_ch(p, ".")) { char *t2 = sq_take_id(p); free(s->table); s->table = t2; }
+            return s;
+        }
+        if (sq_accept_kw(p, "TRIGGER")) {
+            s = sq_stmt_new(ST_DROP_TRIGGER);
             if (sq_accept_kw(p, "IF")) { sq_expect_kw(p, "EXISTS"); s->if_exists = 1; }
             s->table = sq_take_id(p);
             if (sq_accept_ch(p, ".")) { char *t2 = sq_take_id(p); free(s->table); s->table = t2; }
@@ -3886,6 +4011,16 @@ static int sq_eval(SqEval *ctx, SqExpr *e, SqVal *out) {
         case EX_LIT: sqval_copy(out, &e->lit); return 1;
         case EX_PARAM: return sq_bind_get(vm, ctx->bind, e->pidx, e->has_name, e->name, out, 1);
         case EX_COL: {
+            if (e->table && ctx->db && ctx->db->trig_table && (!strcasecmp(e->table, "new") || !strcasecmp(e->table, "old"))) {
+                int isnew = !strcasecmp(e->table, "new");
+                SqTable *tt = ctx->db->trig_table;
+                SqRow *tr = isnew ? ctx->db->trig_new : ctx->db->trig_old;
+                int ci = sq_table_col(tt, e->name);
+                if (tr && ci >= 0) { sqval_copy(out, &tr->vals[ci]); return 1; }
+                char m[240];
+                snprintf(m, sizeof(m), "no such column: %s.%s", isnew ? "NEW" : "OLD", e->name ? e->name : "");
+                return sq_eval_error(vm, m);
+            }
             if (e->table && ctx->excl_vals && ctx->table && !strcasecmp(e->table, "excluded")) {
                 int eci = sq_table_col(ctx->table, e->name);
                 if (eci >= 0 && eci < ctx->excl_ncol) { sqval_copy(out, &ctx->excl_vals[eci]); return 1; }
@@ -3937,6 +4072,20 @@ static int sq_eval(SqEval *ctx, SqExpr *e, SqVal *out) {
             sqval_free(&a); sqval_null(out); return 1;
         }
         case EX_BINARY: return sq_eval_binary(ctx, e, out);
+        case EX_RAISE: {
+            if (e->op == 1) {
+                if (ctx->db) ctx->db->trig_ignore = 1;
+                sqval_null(out); return 1;
+            }
+            char *msg = NULL;
+            if (e->a) {
+                SqVal m; if (!sq_eval(ctx, e->a, &m)) return 0;
+                msg = sqval_text_dup(&m); sqval_free(&m);
+            }
+            sq_throw_sql(vm, msg ? msg : "abort");
+            free(msg);
+            return 0;
+        }
         case EX_FUNC: return sq_eval_func(ctx, e, out);
         case EX_CASE: {
             SqVal base; int have_base = 0;
@@ -5167,6 +5316,11 @@ static int sq_exec_pragma(VM *vm, SqDb *db, SqStmt *s, SqResult *res) {
         const char *cn[1] = {"foreign_keys"}; sq_result_free(res); sq_res_init_cols(res, cn, 1);
         SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal)); sqval_int(&vals[0], db->foreign_keys ? 1 : 0); sq_res_push_row(res, vals); return 1;
     }
+    if (!strcasecmp(name, "recursive_triggers")) {
+        if (arg) { db->recursive_triggers = sq_pragma_truth_arg(arg); return 1; }
+        const char *cn[1] = {"recursive_triggers"}; sq_result_free(res); sq_res_init_cols(res, cn, 1);
+        SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal)); sqval_int(&vals[0], db->recursive_triggers ? 1 : 0); sq_res_push_row(res, vals); return 1;
+    }
     if (!strcasecmp(name, "journal_mode")) {
         int ismem = !db->path || !db->path[0] || !strcmp(db->path, ":memory:");
         if (arg && !ismem) {
@@ -5223,6 +5377,149 @@ static int sq_dml_table_missing(VM *vm, SqDb *db, const char *name) {
         sq_throw_sql(vm, m);
     }
     return 0;
+}
+
+
+static int sq_validate_trig_expr(VM *vm, SqTable *t, SqExpr *e) {
+    if (!e) return 1;
+    if (e->kind == EX_COL && e->table && (!strcasecmp(e->table, "new") || !strcasecmp(e->table, "old"))) {
+        if (sq_table_col(t, e->name) < 0) {
+            char m[240]; snprintf(m, sizeof(m), "no such column: %s.%s", !strcasecmp(e->table, "new") ? "NEW" : "OLD", e->name ? e->name : "");
+            sq_throw_sql(vm, m); return 0;
+        }
+    }
+    if (!sq_validate_trig_expr(vm, t, e->a)) return 0;
+    if (!sq_validate_trig_expr(vm, t, e->b)) return 0;
+    if (!sq_validate_trig_expr(vm, t, e->c)) return 0;
+    for (int i = 0; i < e->nargs; i++) if (!sq_validate_trig_expr(vm, t, e->args[i])) return 0;
+    for (int i = 0; i < e->ncase; i++) { if (!sq_validate_trig_expr(vm, t, e->when_e[i])) return 0; if (!sq_validate_trig_expr(vm, t, e->then_e[i])) return 0; }
+    if (!sq_validate_trig_expr(vm, t, e->else_e)) return 0;
+    for (int i = 0; i < e->nwparts; i++) if (!sq_validate_trig_expr(vm, t, e->wparts[i])) return 0;
+    for (int i = 0; i < e->nworder; i++) if (!sq_validate_trig_expr(vm, t, e->worder[i].e)) return 0;
+    if (!sq_validate_trig_expr(vm, t, e->fstart_expr)) return 0;
+    if (!sq_validate_trig_expr(vm, t, e->fend_expr)) return 0;
+    if (!sq_validate_trig_expr(vm, t, e->filter)) return 0;
+    if (e->subquery) {
+        SqStmt *ss = e->subquery;
+        for (int i = 0; i < ss->nitems; i++) if (!sq_validate_trig_expr(vm, t, ss->items[i].e)) return 0;
+        if (!sq_validate_trig_expr(vm, t, ss->where)) return 0;
+        if (!sq_validate_trig_expr(vm, t, ss->having)) return 0;
+        for (int i = 0; i < ss->ngroup; i++) if (!sq_validate_trig_expr(vm, t, ss->group[i])) return 0;
+        for (int i = 0; i < ss->norder; i++) if (!sq_validate_trig_expr(vm, t, ss->order[i].e)) return 0;
+        if (!sq_validate_trig_expr(vm, t, ss->limit)) return 0;
+        if (!sq_validate_trig_expr(vm, t, ss->offset)) return 0;
+        for (int r = 0; r < ss->nirows; r++) for (int i = 0; i < ss->irow_n[r]; i++) if (!sq_validate_trig_expr(vm, t, ss->iexprs[r][i])) return 0;
+        for (int i = 0; i < ss->nset; i++) if (!sq_validate_trig_expr(vm, t, ss->set_exprs[i])) return 0;
+        for (int i = 0; i < ss->njoins; i++) if (!sq_validate_trig_expr(vm, t, ss->joins[i].on)) return 0;
+    }
+    return 1;
+}
+static int sq_validate_table_triggers(VM *vm, SqDb *db, SqTable *t, int event) {
+    if (!db || !t || db->ntriggers == 0) return 1;
+    for (int i = 0; i < db->ntriggers; i++) {
+        SqTrigger *tr = &db->triggers[i];
+        if (!tr->table || strcasecmp(tr->table, t->name) || tr->event != event) continue;
+        if (tr->when && !sq_validate_trig_expr(vm, t, tr->when)) return 0;
+        for (int bi = 0; bi < tr->nstmts; bi++) {
+            SqStmt *bs = tr->stmts[bi];
+            if (!bs) continue;
+            for (int i = 0; i < bs->nitems; i++) if (!sq_validate_trig_expr(vm, t, bs->items[i].e)) return 0;
+            if (!sq_validate_trig_expr(vm, t, bs->where)) return 0;
+            if (!sq_validate_trig_expr(vm, t, bs->having)) return 0;
+            for (int i = 0; i < bs->ngroup; i++) if (!sq_validate_trig_expr(vm, t, bs->group[i])) return 0;
+            for (int i = 0; i < bs->norder; i++) if (!sq_validate_trig_expr(vm, t, bs->order[i].e)) return 0;
+            if (!sq_validate_trig_expr(vm, t, bs->limit)) return 0;
+            if (!sq_validate_trig_expr(vm, t, bs->offset)) return 0;
+            for (int i = 0; i < bs->njoins; i++) if (!sq_validate_trig_expr(vm, t, bs->joins[i].on)) return 0;
+            for (int r = 0; r < bs->nirows; r++) for (int i = 0; i < bs->irow_n[r]; i++) if (!sq_validate_trig_expr(vm, t, bs->iexprs[r][i])) return 0;
+            for (int i = 0; i < bs->nset; i++) if (!sq_validate_trig_expr(vm, t, bs->set_exprs[i])) return 0;
+            for (int i = 0; i < bs->nupsert_set; i++) if (!sq_validate_trig_expr(vm, t, bs->upsert_set_exprs[i])) return 0;
+            if (bs->insert_select) {
+                SqStmt *ss = bs->insert_select;
+                for (int i = 0; i < ss->nitems; i++) if (!sq_validate_trig_expr(vm, t, ss->items[i].e)) return 0;
+                if (!sq_validate_trig_expr(vm, t, ss->where)) return 0;
+                for (int i = 0; i < ss->njoins; i++) if (!sq_validate_trig_expr(vm, t, ss->joins[i].on)) return 0;
+            }
+            if (bs->derived) {
+                for (int i = 0; i < bs->derived->nitems; i++) if (!sq_validate_trig_expr(vm, t, bs->derived->items[i].e)) return 0;
+                if (!sq_validate_trig_expr(vm, t, bs->derived->where)) return 0;
+            }
+            for (int i = 0; i < bs->nctes; i++) if (bs->ctes[i].query) {
+                SqStmt *ss = bs->ctes[i].query;
+                for (int j = 0; j < ss->nitems; j++) if (!sq_validate_trig_expr(vm, t, ss->items[j].e)) return 0;
+                if (!sq_validate_trig_expr(vm, t, ss->where)) return 0;
+            }
+            for (int i = 0; i < bs->ncompound; i++) if (bs->compound[i]) {
+                SqStmt *ss = bs->compound[i];
+                for (int j = 0; j < ss->nitems; j++) if (!sq_validate_trig_expr(vm, t, ss->items[j].e)) return 0;
+                if (!sq_validate_trig_expr(vm, t, ss->where)) return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int sq_fire_triggers(VM *vm, SqDb *db, SqTable *t, int event, int timing, SqRow *oldrow, SqRow *newrow, const int *upd_cols, int nupd_cols) {
+    if (!db || !t || db->ntriggers == 0) return 1;
+    SqTable *save_table = db->trig_table;
+    SqRow *save_old = db->trig_old, *save_new = db->trig_new;
+    int save_depth = db->trig_depth;
+    int count = db->ntriggers;
+    for (int ti = count - 1; ti >= 0; ti--) {
+        if (ti >= db->ntriggers) continue;
+        SqTrigger *tr = &db->triggers[ti];
+        if (!tr->table || strcasecmp(tr->table, t->name)) continue;
+        if (tr->timing != timing || tr->event != event) continue;
+        if (tr->firing && !db->recursive_triggers) continue;
+        if (event == 2 && tr->nupdate_cols > 0) {
+            int hit = 0;
+            for (int ui = 0; ui < tr->nupdate_cols && !hit; ui++) {
+                int ci = sq_table_col(t, tr->update_cols[ui]);
+                if (ci < 0) continue;
+                if (upd_cols) {
+                    for (int k = 0; k < nupd_cols; k++) if (upd_cols[k] == ci) { hit = 1; break; }
+                } else if (oldrow && newrow) {
+                    int isn = 0;
+                    if (sqval_cmp(&oldrow->vals[ci], &newrow->vals[ci], &isn) != 0 || isn) hit = 1;
+                } else hit = 1;
+            }
+            if (!hit) continue;
+        }
+        db->trig_table = t; db->trig_old = oldrow; db->trig_new = newrow;
+        int skip = 0;
+        if (tr->when) {
+            SqEval wc; memset(&wc, 0, sizeof(wc)); wc.vm = vm; wc.db = db;
+            SqBind wb; memset(&wb, 0, sizeof(wb)); wc.bind = &wb;
+            SqVal w; if (!sq_eval(&wc, tr->when, &w)) { skip = 1; }
+            else { skip = !sqval_truth(&w); sqval_free(&w); }
+        }
+        if (!skip) {
+            if (db->trig_depth >= 1000) {
+                db->trig_table = save_table; db->trig_old = save_old; db->trig_new = save_new; db->trig_depth = save_depth;
+                sq_throw_sql(vm, "too many levels of trigger recursion");
+                return 0;
+            }
+            tr->firing = 1;
+            db->trig_depth = save_depth + 1;
+            for (int bi = 0; bi < tr->nstmts; bi++) {
+                SqResult br; memset(&br, 0, sizeof(br));
+                SqBind bb; memset(&bb, 0, sizeof(bb));
+                int ok = sq_exec_stmt(vm, db, tr->stmts[bi], &bb, &br, NULL, NULL);
+                sq_result_free(&br);
+                if (!ok) {
+                    tr->firing = 0;
+                    db->trig_table = save_table; db->trig_old = save_old; db->trig_new = save_new; db->trig_depth = save_depth;
+                    return 0;
+                }
+                if (db->trig_ignore) break;
+            }
+            tr->firing = 0;
+        }
+        db->trig_table = save_table; db->trig_old = save_old; db->trig_new = save_new; db->trig_depth = save_depth;
+        if (db->trig_ignore) break;
+    }
+    db->trig_table = save_table; db->trig_old = save_old; db->trig_new = save_new; db->trig_depth = save_depth;
+    return 1;
 }
 static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res, long long *changes_out, long long *lastid_out) {
     if (res) memset(res, 0, sizeof(*res));
@@ -5522,6 +5819,55 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
         db->last_changes = 0;
         return 1;
     }
+    if (s->kind == ST_CREATE_TRIGGER) {
+        if (!s->table || !s->alias || s->trig_event == 0) { sq_throw_sql(vm, "syntax error"); return 0; }
+        SqTrigger *ex = sq_find_trigger(db, s->table);
+        if (ex) {
+            if (s->if_not_exists) { db->last_changes = 0; return 1; }
+            char m[240]; snprintf(m, sizeof(m), "trigger %s already exists", s->table); sq_throw_sql(vm, m); return 0;
+        }
+        SqTable *trtbl = sq_find_table(db, s->alias);
+        SqView *trview = sq_find_view(db, s->alias);
+        if (s->trig_timing == 2 && !trview) {
+            if (trtbl) { char m[240]; snprintf(m, sizeof(m), "cannot create INSTEAD OF trigger on table: %s", s->alias); sq_throw_sql(vm, m); return 0; }
+            char m[240]; snprintf(m, sizeof(m), "no such table: main.%s", s->alias); sq_throw_sql(vm, m); return 0;
+        }
+        if (s->trig_timing != 2 && trview) {
+            char m[240]; snprintf(m, sizeof(m), "cannot create %s trigger on view: %s", s->trig_timing == 0 ? "BEFORE" : "AFTER", s->alias); sq_throw_sql(vm, m); return 0;
+        }
+        if (!trtbl && !trview) { char m[240]; snprintf(m, sizeof(m), "no such table: main.%s", s->alias); sq_throw_sql(vm, m); return 0; }
+        if (db->ntriggers + 1 > db->triggercap) {
+            db->triggercap = db->triggercap ? db->triggercap * 2 : 8;
+            db->triggers = (SqTrigger *)xrealloc(db->triggers, sizeof(SqTrigger) * (size_t)db->triggercap);
+        }
+        SqTrigger *tr = &db->triggers[db->ntriggers++];
+        memset(tr, 0, sizeof(*tr));
+        tr->name = xstrdup(s->table); tr->table = xstrdup(s->alias);
+        tr->timing = s->trig_timing; tr->event = s->trig_event;
+        tr->update_cols = s->trig_update_cols; tr->nupdate_cols = s->ntrig_update_cols;
+        s->trig_update_cols = NULL; s->ntrig_update_cols = 0;
+        tr->when = s->trig_when; s->trig_when = NULL;
+        tr->stmts = s->trig_stmts; tr->nstmts = s->ntrig_stmts;
+        s->trig_stmts = NULL; s->ntrig_stmts = 0;
+        db->schema_version++;
+        db->last_changes = 0;
+        return 1;
+    }
+    if (s->kind == ST_DROP_TRIGGER) {
+        if (!s->table) { sq_throw_sql(vm, "syntax error"); return 0; }
+        int ti = -1;
+        for (int i = 0; i < db->ntriggers; i++) if (db->triggers[i].name && !strcasecmp(db->triggers[i].name, s->table)) { ti = i; break; }
+        if (ti < 0) {
+            if (s->if_exists) { db->last_changes = 0; return 1; }
+            char m[240]; snprintf(m, sizeof(m), "no such trigger: %s", s->table); sq_throw_sql(vm, m); return 0;
+        }
+        sq_trigger_free_fields(&db->triggers[ti]);
+        for (int i = ti; i + 1 < db->ntriggers; i++) db->triggers[i] = db->triggers[i + 1];
+        db->ntriggers--;
+        db->schema_version++;
+        db->last_changes = 0;
+        return 1;
+    }
     if (s->kind == ST_BEGIN) {
         if (db->tx) { sq_throw_sql(vm, "cannot start a transaction within a transaction"); return 0; }
         db->snap = sq_tables_clone(db->tables, db->ntables); db->nsnap = db->ntables; db->tx = 1;
@@ -5573,6 +5919,7 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
             char m[220]; snprintf(m, sizeof(m), "no such table: %s", s->table); sq_throw_sql(vm, m); return 0;
         }
         sq_remove_indexes_for_table(db, s->table);
+        sq_remove_triggers_for_table(db, s->table);
         sq_db_remove_table(db, s->table);
         db->schema_version++;
         db->last_changes = 0;
@@ -5587,6 +5934,8 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
             if (!s->alias) { sq_throw_sql(vm, "syntax error"); return 0; }
             SqTable *ex = sq_find_table(db, s->alias);
             if (ex && ex != t) { char m[240]; snprintf(m, sizeof(m), "there is already another table or index with this name: %s", s->alias); sq_throw_sql(vm, m); return 0; }
+            for (int ti = 0; ti < db->ntriggers; ti++) if (db->triggers[ti].table && !strcasecmp(db->triggers[ti].table, t->name)) { free(db->triggers[ti].table); db->triggers[ti].table = xstrdup(s->alias); }
+            for (int ii = 0; ii < db->nindexes; ii++) if (db->indexes[ii].table && !strcasecmp(db->indexes[ii].table, t->name)) { free(db->indexes[ii].table); db->indexes[ii].table = xstrdup(s->alias); }
             free(t->name); t->name = xstrdup(s->alias);
         } else if (s->alter_action == 3) {
             int ci = s->alter_col ? sq_table_col(t, s->alter_col) : -1;
@@ -5652,6 +6001,7 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
         if (!s->table) { sq_throw_sql(vm, "syntax error"); return 0; }
         SqTable *t = sq_find_table(db, s->table);
         if (!t) return sq_dml_table_missing(vm, db, s->table);
+        if (!sq_validate_table_triggers(vm, db, t, 1)) return 0;
         int *target = NULL; int nt = 0;
         if (s->nic > 0) {
             target = (int *)xmalloc(sizeof(int) * (size_t)s->nic);
@@ -5720,17 +6070,45 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
                 char m[220]; snprintf(m, sizeof(m), "NOT NULL constraint failed: %s.%s", t->name, t->cols[ci].name);
                 sq_throw_sql(vm, m); for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); free(target); { if (has_insel) sq_result_free(&insel); return 0; }
             }
+            if (db->ntriggers > 0) {
+                SqRow nctx; memset(&nctx, 0, sizeof(nctx)); nctx.vals = vals;
+                db->trig_ignore = 0;
+                if (!sq_fire_triggers(vm, db, t, 1, 0, NULL, &nctx, NULL, 0)) {
+                    for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); free(target); { if (has_insel) sq_result_free(&insel); return 0; }
+                }
+                if (db->trig_ignore) {
+                    db->trig_ignore = 0;
+                    for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); continue;
+                }
+            }
             int which = -1; int conflict = -1;
             if (s->has_upsert && s->nupsert_cols > 0) {
-                for (int r = 0; r < t->nrow && conflict < 0; r++) {
+                int rconf = sq_row_conflict(t, -1, vals, &which);
+                if (rconf >= 0) {
                     int allmatch = 1;
                     for (int ui = 0; ui < s->nupsert_cols; ui++) {
                         int tc = sq_table_col(t, s->upsert_cols[ui]);
                         if (tc < 0) { allmatch = 0; break; }
-                        int isn = 0; int cmp = sqval_cmp(&vals[tc], &t->rows[r]->vals[tc], &isn);
+                        int isn = 0; int cmp = sqval_cmp(&vals[tc], &t->rows[rconf]->vals[tc], &isn);
                         if (isn || cmp != 0) { allmatch = 0; break; }
                     }
-                    if (allmatch) { conflict = r; which = sq_table_col(t, s->upsert_cols[0]); }
+                    if (allmatch) conflict = rconf;
+                    else {
+                        char m[220]; snprintf(m, sizeof(m), "UNIQUE constraint failed: %s.%s", t->name, which >= 0 ? t->cols[which].name : "rowid");
+                        sq_throw_sql(vm, m);
+                        for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); free(target); { if (has_insel) sq_result_free(&insel); return 0; }
+                    }
+                } else {
+                    for (int r = 0; r < t->nrow && conflict < 0; r++) {
+                        int allmatch = 1;
+                        for (int ui = 0; ui < s->nupsert_cols; ui++) {
+                            int tc = sq_table_col(t, s->upsert_cols[ui]);
+                            if (tc < 0) { allmatch = 0; break; }
+                            int isn = 0; int cmp = sqval_cmp(&vals[tc], &t->rows[r]->vals[tc], &isn);
+                            if (isn || cmp != 0) { allmatch = 0; break; }
+                        }
+                        if (allmatch) { conflict = r; which = sq_table_col(t, s->upsert_cols[0]); }
+                    }
                 }
             } else conflict = sq_row_conflict(t, -1, vals, &which);
             if (conflict < 0 && db->nindexes > 0) {
@@ -5754,6 +6132,29 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
                         conflict = -1;
                     } else if (s->or_ignore || (s->has_upsert && s->upsert_nothing)) {
                         conflict = -1;
+                    } else if (s->has_upsert) {
+                        int matched_ix = -1;
+                        for (int ii = 0; ii < db->nindexes; ii++) {
+                            SqIndex *ix = &db->indexes[ii];
+                            if (!ix->unique || ix->partial || strcasecmp(ix->table, t->name)) continue;
+                            if (ix->ncols != s->nupsert_cols) continue;
+                            int same = 1;
+                            for (int c = 0; c < ix->ncols && same; c++) {
+                                int found = 0;
+                                for (int ui = 0; ui < s->nupsert_cols; ui++) if (!strcasecmp(ix->cols[c], s->upsert_cols[ui])) { found = 1; break; }
+                                if (!found) same = 0;
+                            }
+                            if (same) { matched_ix = ii; break; }
+                        }
+                        if (matched_ix >= 0) {
+                            SqIndex *ix = &db->indexes[matched_ix];
+                            for (int r = 0; r < t->nrow; r++) if (t->rows[r] && sq_index_dup_row(t, ix, &cr, t->rows[r])) { conflict = r; break; }
+                            if (conflict >= 0) which = sq_table_col(t, ix->cols[0]);
+                        }
+                        if (conflict < 0) {
+                            sq_throw_sql(vm, um ? um : "UNIQUE constraint failed");
+                            free(um); for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); free(target); { if (has_insel) sq_result_free(&insel); return 0; }
+                        }
                     } else {
                         sq_throw_sql(vm, um ? um : "UNIQUE constraint failed");
                         free(um); for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); free(target); { if (has_insel) sq_result_free(&insel); return 0; }
@@ -5769,18 +6170,76 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
                     int do_upd = 1;
                     if (s->where) { SqVal w; if (!sq_eval(&ctx, s->where, &w)) { ctx.excl_vals = NULL; ctx.row = NULL; ctx.table = NULL; for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); free(target); { if (has_insel) sq_result_free(&insel); return 0; } } do_upd = sqval_truth(&w); sqval_free(&w); }
                     if (do_upd) {
-                        for (int ui = 0; ui < s->nupsert_set; ui++) {
+                        int nups = s->nupsert_set;
+                        int *ucols = (int *)xmalloc(sizeof(int) * (size_t)(nups ? nups : 1));
+                        SqVal *unvs = (SqVal *)xmalloc(sizeof(SqVal) * (size_t)(nups ? nups : 1));
+                        memset(unvs, 0, sizeof(SqVal) * (size_t)(nups ? nups : 1));
+                        int eval_ok = 1;
+                        for (int ui = 0; ui < nups && eval_ok; ui++) {
                             int col = sq_table_col(t, s->upsert_set_cols[ui]);
-                            if (col < 0) { char m[220]; snprintf(m, sizeof(m), "no such column: %s", s->upsert_set_cols[ui]); ctx.excl_vals = NULL; ctx.row = NULL; ctx.table = NULL; for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); free(target); sq_throw_sql(vm, m); { if (has_insel) sq_result_free(&insel); return 0; } }
-                            SqVal nv; if (!sq_eval(&ctx, s->upsert_set_exprs[ui], &nv)) { ctx.excl_vals = NULL; ctx.row = NULL; ctx.table = NULL; for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); free(target); { if (has_insel) sq_result_free(&insel); return 0; } }
-                            sqval_free(&orow->vals[col]); orow->vals[col] = nv; sq_affinity(t->cols[col].type, &orow->vals[col]);
+                            if (col < 0) { char m[220]; snprintf(m, sizeof(m), "no such column: %s", s->upsert_set_cols[ui]); sq_throw_sql(vm, m); eval_ok = 0; break; }
+                            ucols[ui] = col;
+                            if (!sq_eval(&ctx, s->upsert_set_exprs[ui], &unvs[ui])) { eval_ok = 0; break; }
                         }
                         ctx.excl_vals = NULL; ctx.row = NULL; ctx.table = NULL;
+                        if (!eval_ok) {
+                            for (int ui = 0; ui < nups; ui++) sqval_free(&unvs[ui]);
+                            free(unvs); free(ucols);
+                            for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); free(target); { if (has_insel) sq_result_free(&insel); return 0; }
+                        }
+                        SqRow *oldcopy = NULL, *unew = NULL;
+                        if (db->ntriggers > 0 || db->nindexes > 0) {
+                            oldcopy = sq_row_new(t->ncol); unew = sq_row_new(t->ncol);
+                            for (int k = 0; k < t->ncol; k++) { sqval_copy(&oldcopy->vals[k], &orow->vals[k]); sqval_copy(&unew->vals[k], &orow->vals[k]); }
+                            for (int ui = 0; ui < nups; ui++) { int col = ucols[ui]; sqval_free(&unew->vals[col]); sqval_copy(&unew->vals[col], &unvs[ui]); sq_affinity(t->cols[col].type, &unew->vals[col]); }
+                            if (db->ntriggers > 0) {
+                                db->trig_ignore = 0;
+                                if (!sq_fire_triggers(vm, db, t, 2, 0, oldcopy, unew, ucols, nups)) {
+                                    sq_row_free(oldcopy, t->ncol); sq_row_free(unew, t->ncol);
+                                    for (int ui = 0; ui < nups; ui++) sqval_free(&unvs[ui]); free(unvs); free(ucols);
+                                    for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); free(target); { if (has_insel) sq_result_free(&insel); return 0; }
+                                }
+                                if (db->trig_ignore) {
+                                    db->trig_ignore = 0;
+                                    sq_row_free(oldcopy, t->ncol); sq_row_free(unew, t->ncol);
+                                    for (int ui = 0; ui < nups; ui++) sqval_free(&unvs[ui]); free(unvs); free(ucols);
+                                    for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); continue;
+                                }
+                            }
+                            if (db->nindexes > 0) {
+                                int oi = -1; int curconf = -1;
+                                for (int k = 0; k < t->nrow; k++) if (t->rows[k] == orow) { curconf = k; break; }
+                                oi = curconf;
+                                char *um = sq_unique_index_error(t, db, unew, oi);
+                                if (um) {
+                                    sq_throw_sql(vm, um); free(um);
+                                    sq_row_free(oldcopy, t->ncol); sq_row_free(unew, t->ncol);
+                                    for (int ui = 0; ui < nups; ui++) sqval_free(&unvs[ui]); free(unvs); free(ucols);
+                                    for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); free(target); { if (has_insel) sq_result_free(&insel); return 0; }
+                                }
+                            }
+                        }
+                        for (int ui = 0; ui < nups; ui++) { int col = ucols[ui]; sqval_free(&orow->vals[col]); sqval_copy(&orow->vals[col], &unvs[ui]); sq_affinity(t->cols[col].type, &orow->vals[col]); }
+                        for (int ui = 0; ui < nups; ui++) sqval_free(&unvs[ui]);
+                        free(unvs);
                         changes++; lastid = rowid;
                         if (s->returning) {
                             SqEval rctx = ctx; rctx.table = t; rctx.alias = s->alias; rctx.row = orow; rctx.grows = NULL; rctx.ngrows = 0; rctx.nsources = 0; rctx.excl_vals = NULL; rctx.prefer_target = 1;
-                            if (!sq_ret_row(&rctx, t, s, res)) { if (has_insel) sq_result_free(&insel); free(target); return 0; }
+                            if (!sq_ret_row(&rctx, t, s, res)) {
+                                if (oldcopy) { sq_row_free(oldcopy, t->ncol); sq_row_free(unew, t->ncol); }
+                                free(ucols); if (has_insel) sq_result_free(&insel); free(target); return 0;
+                            }
                         }
+                        if (oldcopy) {
+                            db->trig_ignore = 0;
+                            if (!sq_fire_triggers(vm, db, t, 2, 1, oldcopy, unew, ucols, nups)) {
+                                sq_row_free(oldcopy, t->ncol); sq_row_free(unew, t->ncol); free(ucols);
+                                for (int ci = 0; ci < t->ncol; ci++) sqval_free(&vals[ci]); free(vals); free(target); { if (has_insel) sq_result_free(&insel); return 0; }
+                            }
+                            if (db->trig_ignore) db->trig_ignore = 0;
+                            sq_row_free(oldcopy, t->ncol); sq_row_free(unew, t->ncol);
+                        }
+                        free(ucols);
                         for (int ci = 0; ci < t->ncol; ci++) sqval_free(&vals[ci]); free(vals);
                         continue;
                     }
@@ -5801,6 +6260,16 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
                 SqEval rctx = ctx; rctx.table = t; rctx.alias = s->alias; rctx.row = row; rctx.grows = NULL; rctx.ngrows = 0; rctx.nsources = 0; rctx.excl_vals = NULL; rctx.prefer_target = 1;
                 if (!sq_ret_row(&rctx, t, s, res)) { if (has_insel) sq_result_free(&insel); free(target); return 0; }
             }
+            if (db->ntriggers > 0) {
+                SqRow nctx; memset(&nctx, 0, sizeof(nctx)); nctx.vals = row->vals;
+                db->trig_ignore = 0;
+                if (!sq_fire_triggers(vm, db, t, 1, 1, NULL, &nctx, NULL, 0)) {
+                    int rpos = -1; for (int k = 0; k < t->nrow; k++) if (t->rows[k] == row) { rpos = k; break; }
+                    if (rpos >= 0) { for (int k = rpos; k + 1 < t->nrow; k++) t->rows[k] = t->rows[k + 1]; t->nrow--; sq_row_free(row, t->ncol); }
+                    changes--; free(target); if (has_insel) sq_result_free(&insel); return 0;
+                }
+                if (db->trig_ignore) db->trig_ignore = 0;
+            }
         }
         sq_result_free(&insel);
         free(target);
@@ -5813,6 +6282,7 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
         if (!s->table) { sq_throw_sql(vm, "syntax error"); return 0; }
         SqTable *t = sq_find_table(db, s->table);
         if (!t) return sq_dml_table_missing(vm, db, s->table);
+        if (!sq_validate_table_triggers(vm, db, t, 2)) return 0;
         int *tcols = (int *)xmalloc(sizeof(int) * (size_t)(s->nset ? s->nset : 1));
         for (int i = 0; i < s->nset; i++) {
             int ci = sq_table_col(t, s->set_cols[i]);
@@ -5837,6 +6307,21 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
                 if (s->where) { SqVal w; if (!sq_eval(&ctx, s->where, &w)) { free(tcols); return 0; } int tr = sqval_truth(&w); sqval_free(&w); if (!tr) continue; }
                 SqVal *nv = (SqVal *)xmalloc(sizeof(SqVal) * (size_t)(s->nset ? s->nset : 1));
                 for (int i = 0; i < s->nset; i++) { if (!sq_eval(&ctx, s->set_exprs[i], &nv[i])) { for (int k = 0; k < i; k++) sqval_free(&nv[k]); free(nv); free(tcols); return 0; } }
+                SqRow *uold = NULL, *unew = NULL;
+                if (db->ntriggers > 0) {
+                    uold = sq_row_new(t->ncol); unew = sq_row_new(t->ncol);
+                    for (int k = 0; k < t->ncol; k++) { sqval_copy(&uold->vals[k], &row->vals[k]); sqval_copy(&unew->vals[k], &row->vals[k]); }
+                    for (int i = 0; i < s->nset; i++) { int ci = tcols[i]; sqval_free(&unew->vals[ci]); sqval_copy(&unew->vals[ci], &nv[i]); sq_affinity(t->cols[ci].type, &unew->vals[ci]); }
+                    db->trig_ignore = 0;
+                    if (!sq_fire_triggers(vm, db, t, 2, 0, uold, unew, tcols, s->nset)) {
+                        sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol);
+                        for (int i = 0; i < s->nset; i++) sqval_free(&nv[i]); free(nv); free(tcols); return 0;
+                    }
+                    if (db->trig_ignore) {
+                        db->trig_ignore = 0; sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol);
+                        for (int i = 0; i < s->nset; i++) sqval_free(&nv[i]); free(nv); continue;
+                    }
+                }
                 if (db->nindexes > 0) {
                     SqRow cand; memset(&cand, 0, sizeof(cand));
                     cand.vals = (SqVal *)xmalloc(sizeof(SqVal) * (size_t)(t->ncol ? t->ncol : 1));
@@ -5846,13 +6331,22 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
                     if (um) {
                         sq_throw_sql(vm, um); free(um);
                         for (int k = 0; k < t->ncol; k++) sqval_free(&cand.vals[k]); free(cand.vals);
+                        if (uold) { sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol); }
                         for (int i = 0; i < s->nset; i++) sqval_free(&nv[i]); free(nv); free(tcols); return 0;
                     }
                     for (int k = 0; k < t->ncol; k++) sqval_free(&cand.vals[k]); free(cand.vals);
                 }
                 for (int i = 0; i < s->nset; i++) { int ci = tcols[i]; sqval_free(&row->vals[ci]); row->vals[ci] = nv[i]; sq_affinity(t->cols[ci].type, &row->vals[ci]); }
                 free(nv); changes++;
-                if (s->returning) { SqEval rctx = ctx; rctx.prefer_target = 1; if (!sq_ret_row(&rctx, t, s, res)) { free(tcols); return 0; } }
+                if (s->returning) { SqEval rctx = ctx; rctx.prefer_target = 1; if (!sq_ret_row(&rctx, t, s, res)) { if (uold) { sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol); } free(tcols); return 0; } }
+                if (uold) {
+                    db->trig_ignore = 0;
+                    if (!sq_fire_triggers(vm, db, t, 2, 1, uold, unew, tcols, s->nset)) {
+                        sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol); free(tcols); return 0;
+                    }
+                    if (db->trig_ignore) db->trig_ignore = 0;
+                    sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol);
+                }
                 continue;
             }
             SqRow **comb = (SqRow **)xmalloc(sizeof(SqRow *));
@@ -5892,12 +6386,36 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
                     int nv_ok = 1;
                     for (int i = 0; i < s->nset && nv_ok; i++) { if (!sq_eval(&c2, s->set_exprs[i], &nv[i])) { for (int k = 0; k < i; k++) sqval_free(&nv[k]); eval_ok = 0; nv_ok = 0; break; } }
                     if (nv_ok) {
-                        for (int i = 0; i < s->nset; i++) { int ci2 = tcols[i]; sqval_free(&row->vals[ci2]); row->vals[ci2] = nv[i]; sq_affinity(t->cols[ci2].type, &row->vals[ci2]); }
-                        free(nv); changes++; updated = 1;
-                        if (s->returning) {
-                            for (int k = 0; k < t->ncol; k++) { sqval_free(&combined->vals[k]); sqval_copy(&combined->vals[k], &row->vals[k]); }
-                            SqEval rctx = c2; rctx.prefer_target = 1;
-                            if (!sq_ret_row(&rctx, t, s, res)) eval_ok = 0;
+                        SqRow *uold = NULL, *unew = NULL;
+                        int trig_abort = 0;
+                        if (db->ntriggers > 0) {
+                            uold = sq_row_new(t->ncol); unew = sq_row_new(t->ncol);
+                            for (int k = 0; k < t->ncol; k++) { sqval_copy(&uold->vals[k], &row->vals[k]); sqval_copy(&unew->vals[k], &row->vals[k]); }
+                            for (int i = 0; i < s->nset; i++) { int ci2 = tcols[i]; sqval_free(&unew->vals[ci2]); sqval_copy(&unew->vals[ci2], &nv[i]); sq_affinity(t->cols[ci2].type, &unew->vals[ci2]); }
+                            db->trig_ignore = 0;
+                            if (!sq_fire_triggers(vm, db, t, 2, 0, uold, unew, tcols, s->nset)) { trig_abort = 1; eval_ok = 0; }
+                            else if (db->trig_ignore) {
+                                db->trig_ignore = 0; sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol); uold = NULL; unew = NULL;
+                                free(nv); nv = NULL; updated = 1;
+                            }
+                        }
+                        if (!trig_abort && nv) {
+                            for (int i = 0; i < s->nset; i++) { int ci2 = tcols[i]; sqval_free(&row->vals[ci2]); row->vals[ci2] = nv[i]; sq_affinity(t->cols[ci2].type, &row->vals[ci2]); }
+                            free(nv); nv = NULL; changes++; updated = 1;
+                            if (s->returning) {
+                                for (int k = 0; k < t->ncol; k++) { sqval_free(&combined->vals[k]); sqval_copy(&combined->vals[k], &row->vals[k]); }
+                                SqEval rctx = c2; rctx.prefer_target = 1;
+                                if (!sq_ret_row(&rctx, t, s, res)) eval_ok = 0;
+                            }
+                            if (uold) {
+                                db->trig_ignore = 0;
+                                if (!sq_fire_triggers(vm, db, t, 2, 1, uold, unew, tcols, s->nset)) eval_ok = 0;
+                                else if (db->trig_ignore) db->trig_ignore = 0;
+                                sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol);
+                            }
+                        } else if (trig_abort) {
+                            if (uold) { sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol); }
+                            if (nv) free(nv);
                         }
                     }
                 }
@@ -5918,6 +6436,7 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
         if (!s->table) { sq_throw_sql(vm, "syntax error"); return 0; }
         SqTable *t = sq_find_table(db, s->table);
         if (!t) return sq_dml_table_missing(vm, db, s->table);
+        if (!sq_validate_table_triggers(vm, db, t, 3)) return 0;
         ctx.table = t; ctx.alias = s->alias;
         if (s->returning) sq_ret_init(t, s, res);
         long long changes = 0; int out = 0;
@@ -5926,14 +6445,29 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
             int match = 1;
             if (s->where) { SqVal w; if (!sq_eval(&ctx, s->where, &w)) return 0; match = sqval_truth(&w); sqval_free(&w); }
             if (match) {
+                SqRow *dold = NULL;
+                if (db->ntriggers > 0) {
+                    dold = sq_row_new(t->ncol);
+                    for (int k = 0; k < t->ncol; k++) sqval_copy(&dold->vals[k], &row->vals[k]);
+                    db->trig_ignore = 0;
+                    if (!sq_fire_triggers(vm, db, t, 3, 0, dold, NULL, NULL, 0)) { sq_row_free(dold, t->ncol); return 0; }
+                    if (db->trig_ignore) { db->trig_ignore = 0; sq_row_free(dold, t->ncol); t->rows[out++] = row; continue; }
+                }
                 if (s->returning) {
                     SqEval rctx = ctx; rctx.prefer_target = 1;
                     if (!sq_ret_row(&rctx, t, s, res)) {
+                    sq_row_free(dold, t->ncol);
                     sq_row_free(row, t->ncol);
                     for (int k = ri + 1; k < t->nrow; k++) t->rows[out++] = t->rows[k];
                     t->nrow = out;
                     return 0;
                     }
+                }
+                if (db->ntriggers > 0) {
+                    db->trig_ignore = 0;
+                    if (!sq_fire_triggers(vm, db, t, 3, 1, dold, NULL, NULL, 0)) { sq_row_free(dold, t->ncol); return 0; }
+                    if (db->trig_ignore) db->trig_ignore = 0;
+                    sq_row_free(dold, t->ncol);
                 }
                 sq_row_free(row, t->ncol); changes++;
             }
