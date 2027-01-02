@@ -565,7 +565,15 @@ static int sq_wr_row_cmp(SqTable *t, const SqRow *a, const SqRow *b) {
     return a->rowid < b->rowid ? -1 : (a->rowid > b->rowid ? 1 : 0);
 }
 static void sq_wr_insert_sorted(SqTable *t, SqRow *r) {
-    if (!t->wr) { sq_table_append(t, r); return; }
+    if (!t->wr) {
+        long long rr = sq_row_rowid(t, r);
+        if (t->nrow == 0 || !t->rows[t->nrow - 1] || sq_row_rowid(t, t->rows[t->nrow - 1]) <= rr) { sq_table_append(t, r); return; }
+        int pos = t->nrow;
+        while (pos > 0 && t->rows[pos - 1] && sq_row_rowid(t, t->rows[pos - 1]) > rr) pos--;
+        if (t->nrow + 1 > t->cap) { t->cap = t->cap ? t->cap * 2 : 16; t->rows = (SqRow **)xrealloc(t->rows, sizeof(SqRow *) * (size_t)t->cap); }
+        for (int i = t->nrow; i > pos; i--) t->rows[i] = t->rows[i - 1];
+        t->rows[pos] = r; t->nrow++; return;
+    }
     int pos = 0;
     while (pos < t->nrow && t->rows[pos] && sq_wr_row_cmp(t, t->rows[pos], r) <= 0) pos++;
     if (t->nrow + 1 > t->cap) { t->cap = t->cap ? t->cap * 2 : 16; t->rows = (SqRow **)xrealloc(t->rows, sizeof(SqRow *) * (size_t)t->cap); }
@@ -581,10 +589,10 @@ static void sq_wr_sort(SqTable *t) {
     }
 }
 static void sq_fts_sort_rows(SqTable *t) {
-    if (!t || !t->fts || t->nrow < 2) return;
+    if (!t || t->wr || t->nrow < 2) return;
     for (int i = 1; i < t->nrow; i++) {
-        SqRow *key = t->rows[i]; long long kr = sq_row_rowid(t, key); int j = i - 1;
-        while (j >= 0 && sq_row_rowid(t, t->rows[j]) > kr) { t->rows[j + 1] = t->rows[j]; j--; }
+        SqRow *key = t->rows[i]; if (!key) continue; long long kr = sq_row_rowid(t, key); int j = i - 1;
+        while (j >= 0 && t->rows[j] && sq_row_rowid(t, t->rows[j]) > kr) { t->rows[j + 1] = t->rows[j]; j--; }
         t->rows[j + 1] = key;
     }
 }
@@ -1104,6 +1112,9 @@ static void sq_master_build_one(SqDb *db, int want_temp, const char *mname, cons
             SqTable *at = (SqTable *)ents[e].ptr;
             int nai = sq_table_autoindex_count(at);
             for (int ai = 1; ai <= nai; ai++) {
+                int ispk = 0;
+                sq_table_autoindex_info(at, ai, NULL, NULL, &ispk);
+                if (at->wr && ispk) continue;
                 char ixname[256];
                 snprintf(ixname, sizeof(ixname), "sqlite_autoindex_%s_%d", at->name, ai);
                 SqRow *ar = sq_row_new(5);
@@ -3211,6 +3222,12 @@ static SqStmt *sq_parse_stmt(SqParser *p) {
     }
     if (sq_accept_kw(p, "UPDATE")) {
         s = sq_stmt_new(ST_UPDATE);
+        if (sq_accept_kw(p, "OR")) {
+            if (sq_accept_kw(p, "IGNORE")) s->or_ignore = 1;
+            else if (sq_accept_kw(p, "REPLACE")) s->or_replace = 1;
+            else if (sq_accept_kw(p, "ROLLBACK") || sq_accept_kw(p, "ABORT") || sq_accept_kw(p, "FAIL")) { }
+            else { sq_perr(p, "near syntax error: expected IGNORE, REPLACE, ROLLBACK, ABORT or FAIL"); sq_stmt_free(s); return NULL; }
+        }
         s->table = sq_take_id(p); if (!s->table) { sq_stmt_free(s); return NULL; }
         int had_as_u = sq_accept_kw(p, "AS");
         if ((had_as_u || (sq_cur(p)->kind == SQ_TK_ID && !sq_is_clause_kw(sq_cur(p)) && !sq_is_kw(sq_cur(p), "SET"))) && sq_cur(p)->kind == SQ_TK_ID) s->alias = sq_take_id(p);
@@ -4962,6 +4979,8 @@ static void sq_printf_run(Buf *out, const char *fmt, SqVal *args, int na) {
         if (*p != '%') { buf_putc(out, *p++); continue; }
         p++;
         if (*p == '%') { buf_putc(out, '%'); p++; continue; }
+        int alt2 = 0;
+        if (*p == '!') { alt2 = 1; p++; }
         char flags[8]; int nf = 0;
         while (*p && strchr("-+ 0#'", *p) && nf < 6) flags[nf++] = *p++;
         flags[nf] = 0;
@@ -4991,9 +5010,13 @@ static void sq_printf_run(Buf *out, const char *fmt, SqVal *args, int na) {
             if (s[0]) buf_putc(out, s[0]);
             free(s); continue;
         }
+        int isfloatc = (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G');
         char cf[64]; int cl = 0; cf[cl++] = '%';
-        for (int i = 0; i < nf; i++) cf[cl++] = flags[i];
-        if (width >= 0) { cl += snprintf(cf + cl, sizeof(cf) - (size_t)cl, "%d", width); }
+        for (int i = 0; i < nf; i++) {
+            if (alt2 && isfloatc && (flags[i] == '-' || flags[i] == '0')) continue;
+            cf[cl++] = flags[i];
+        }
+        if (width >= 0 && !alt2) { cl += snprintf(cf + cl, sizeof(cf) - (size_t)cl, "%d", width); }
         if (prec >= 0) { cl += snprintf(cf + cl, sizeof(cf) - (size_t)cl, ".%d", prec); }
         int isintc = (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' || conv == 'x' || conv == 'X');
         if (isintc) { cf[cl++] = 'l'; cf[cl++] = 'l'; }
@@ -5009,11 +5032,43 @@ static void sq_printf_run(Buf *out, const char *fmt, SqVal *args, int na) {
             if (av && av->t == SQ_REAL) x = (unsigned long long)(long long)av->r;
             snprintf(tmp, sizeof(tmp), cf, x);
             buf_append(out, tmp);
-        } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
+        } else if (isfloatc) {
             double d = av ? sqval_num(av) : 0.0;
             if (av && av->t == SQ_TEXT) { char *tmp2 = sqval_text_dup(av); d = strtod(tmp2, NULL); free(tmp2); }
             snprintf(tmp, sizeof(tmp), cf, d);
-            buf_append(out, tmp);
+            if (alt2) {
+                char num[600]; int nl = 0;
+                char *mant = tmp; int neg = 0; if (*mant == '+' || *mant == '-' || *mant == ' ') num[nl++] = *mant++;
+                char *ep = strchr(mant, 'e'); if (!ep) ep = strchr(mant, 'E');
+                int mlen = ep ? (int)(ep - mant) : (int)strlen(mant);
+                char mbuf[520]; if (mlen > 500) mlen = 500; memcpy(mbuf, mant, (size_t)mlen); mbuf[mlen] = 0;
+                char *dot = strchr(mbuf, '.');
+                if (dot) {
+                    int e2 = (int)strlen(mbuf) - 1;
+                    while (e2 > (int)(dot - mbuf) + 1 && mbuf[e2] == '0') mbuf[e2--] = 0;
+                    if (e2 == (int)(dot - mbuf)) { mbuf[e2 + 1] = 0; /* keep one digit after dot */ }
+                } else {
+                    size_t ml = strlen(mbuf); mbuf[ml] = '.'; mbuf[ml + 1] = '0'; mbuf[ml + 2] = 0;
+                }
+                for (int q = 0; mbuf[q]; q++) num[nl++] = mbuf[q];
+                if (ep) for (char *q = ep; *q; q++) num[nl++] = *q;
+                num[nl] = 0;
+                int w = width > nl ? width : nl;
+                int left = strchr(flags, '-') != NULL;
+                int zero = strchr(flags, '0') != NULL;
+                int pad = w - nl;
+                if (left) {
+                    buf_append_n(out, num, (size_t)nl);
+                    for (int q = 0; q < pad; q++) buf_putc(out, ' ');
+                } else if (zero) {
+                    int sp = 0; if (num[0] == '+' || num[0] == '-' || num[0] == ' ') { buf_putc(out, num[0]); sp = 1; }
+                    for (int q = 0; q < pad; q++) buf_putc(out, '0');
+                    buf_append(out, num + sp);
+                } else {
+                    for (int q = 0; q < pad; q++) buf_putc(out, ' ');
+                    buf_append_n(out, num, (size_t)nl);
+                }
+            } else buf_append(out, tmp);
         } else if (conv == 's') {
             char *s = av ? sqval_text_dup(av) : xstrdup("");
             if (av && av->t == SQ_NULL) { free(s); s = xstrdup(""); }
@@ -10752,8 +10807,8 @@ static int sq_exec_pragma(VM *vm, SqDb *db, SqStmt *s, SqResult *res) {
             } else {
                 SqTable *at = NULL; int anum = 0;
                 if (sq_find_autoindex(db, arg, &at, &anum)) {
-                    int acols[64], anc = 0;
-                    if (sq_table_autoindex_info(at, anum, acols, &anc, NULL) >= 0) {
+                    int acols[64], anc = 0, ais_pk = 0;
+                    if (sq_table_autoindex_info(at, anum, acols, &anc, &ais_pk) >= 0) {
                         for (int k = 0; k < anc; k++) {
                             int ci = acols[k];
                             SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal) * 3);
@@ -10791,21 +10846,45 @@ static int sq_exec_pragma(VM *vm, SqDb *db, SqStmt *s, SqResult *res) {
             } else {
                 SqTable *at = NULL; int anum = 0;
                 if (sq_find_autoindex(db, arg, &at, &anum)) {
-                    int acols[64], anc = 0;
-                    if (sq_table_autoindex_info(at, anum, acols, &anc, NULL) >= 0) {
+                    int acols[64], anc = 0, ais_pk = 0;
+                    if (sq_table_autoindex_info(at, anum, acols, &anc, &ais_pk) >= 0) {
+                        int xseq = 0;
                         for (int k = 0; k < anc; k++) {
                             int ci = acols[k];
                             SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal) * 6);
-                            sqval_int(&vals[0], k); sqval_int(&vals[1], ci);
+                            sqval_int(&vals[0], xseq++); sqval_int(&vals[1], ci);
                             sqval_text(&vals[2], (ci >= 0 && ci < at->ncol && at->cols[ci].name) ? at->cols[ci].name : "", -1);
                             sqval_int(&vals[3], 0);
                             sqval_text(&vals[4], (ci >= 0 && ci < at->ncol && at->cols[ci].coll) ? at->cols[ci].coll : "BINARY", -1); sqval_int(&vals[5], 1);
                             sq_res_push_row(res, vals);
                         }
-                        SqVal *aux = (SqVal *)xmalloc(sizeof(SqVal) * 6);
-                        sqval_int(&aux[0], anc); sqval_int(&aux[1], -1); sqval_null(&aux[2]);
-                        sqval_int(&aux[3], 0); sqval_text(&aux[4], "BINARY", -1); sqval_int(&aux[5], 0);
-                        sq_res_push_row(res, aux);
+                        if (at->wr) {
+                            int pkcols[64], npk = 0;
+                            if (!ais_pk) {
+                                int nai2 = sq_table_autoindex_count(at);
+                                for (int ai2 = 1; ai2 <= nai2; ai2++) {
+                                    int p2 = 0;
+                                    if (sq_table_autoindex_info(at, ai2, pkcols, &npk, &p2) >= 0 && p2) break;
+                                    npk = 0;
+                                }
+                            }
+                            for (int ci = 0; ci < at->ncol; ci++) {
+                                int seen = 0; for (int k = 0; k < anc; k++) if (acols[k] == ci) seen = 1;
+                                if (ais_pk) { } else { int inpk = 0; for (int k = 0; k < npk; k++) if (pkcols[k] == ci) inpk = 1; if (!inpk) continue; }
+                                if (seen) continue;
+                                SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal) * 6);
+                                sqval_int(&vals[0], xseq++); sqval_int(&vals[1], ci);
+                                sqval_text(&vals[2], at->cols[ci].name ? at->cols[ci].name : "", -1);
+                                sqval_int(&vals[3], 0);
+                                sqval_text(&vals[4], at->cols[ci].coll ? at->cols[ci].coll : "BINARY", -1); sqval_int(&vals[5], 0);
+                                sq_res_push_row(res, vals);
+                            }
+                        } else {
+                            SqVal *aux = (SqVal *)xmalloc(sizeof(SqVal) * 6);
+                            sqval_int(&aux[0], xseq); sqval_int(&aux[1], -1); sqval_null(&aux[2]);
+                            sqval_int(&aux[3], 0); sqval_text(&aux[4], "BINARY", -1); sqval_int(&aux[5], 0);
+                            sq_res_push_row(res, aux);
+                        }
                     }
                 }
             }
@@ -12721,6 +12800,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
         if (t->vocab) { char vm2[240]; snprintf(vm2, sizeof(vm2), "table %s may not be modified", t->name); sq_throw_sql(vm, vm2); return 0; }
         if (t->fts && t->fts_contentless && !t->fts_contentless_delete) { char vm2[240]; snprintf(vm2, sizeof(vm2), "cannot UPDATE contentless fts5 table: %s", t->name); sq_throw_sql(vm, vm2); return 0; }
         if (!sq_validate_table_triggers(vm, db, t, 2)) return 0;
+        sq_fts_sort_rows(t);
         int *tcols = (int *)xmalloc(sizeof(int) * (size_t)(s->nset ? s->nset : 1));
         for (int i = 0; i < s->nset; i++) {
             int ci = sq_table_col(t, s->set_cols[i]);
@@ -12785,6 +12865,12 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
                     char *um = sq_unique_index_error(t, db, &cand, ri);
                     if (!um) um = sq_conflict_error(t, cand.vals, ri);
                     if (um) {
+                        if (s->or_ignore) {
+                            free(um);
+                            for (int k = 0; k < t->ncol; k++) sqval_free(&cand.vals[k]); free(cand.vals);
+                            if (uold) { sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol); }
+                            for (int i = 0; i < s->nset; i++) sqval_free(&nv[i]); free(nv); continue;
+                        }
                         sq_throw_sql(vm, um); free(um);
                         for (int k = 0; k < t->ncol; k++) sqval_free(&cand.vals[k]); free(cand.vals);
                         if (uold) { sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol); }
@@ -12798,6 +12884,11 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
                     int dup = 0;
                     for (int rj = 0; rj < t->nrow; rj++) if (rj != ri && t->rows[rj] && sq_row_rowid(t, t->rows[rj]) == rid_new) { dup = 1; break; }
                     if (dup) {
+                        if (s->or_ignore) {
+                            for (int i = 0; i < s->nset; i++) sqval_free(&nv[i]); free(nv);
+                            if (uold) { sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol); }
+                            continue;
+                        }
                         char m[220]; snprintf(m, sizeof(m), "UNIQUE constraint failed: %s.rowid", t->name); sq_throw_sql(vm, m);
                         for (int i = 0; i < s->nset; i++) sqval_free(&nv[i]); free(nv);
                         if (uold) { sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol); }
@@ -12812,20 +12903,22 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
                     if (t->strict && !sq_strict_check_row(vm, t, sc)) vok = 0;
                     if (vok) for (int k = 0; k < t->ncol; k++) if (t->cols[k].notnull && sc[k].t == SQ_NULL) {
                         char m[220]; snprintf(m, sizeof(m), "NOT NULL constraint failed: %s.%s", t->name, t->cols[k].name);
-                        sq_throw_sql(vm, m); vok = 0; break;
+                        if (!s->or_ignore) sq_throw_sql(vm, m); vok = 0; break;
                     }
                     if (vok && t->nchecks > 0) {
                         const char *cl = NULL; int cr = sq_check_table_row(vm, db, t, sc, &cl);
-                        if (cr == 0) { char m[400]; snprintf(m, sizeof(m), "CHECK constraint failed: %s", cl ? cl : ""); sq_throw_sql(vm, m); vok = 0; }
+                        if (cr == 0) { char m[400]; snprintf(m, sizeof(m), "CHECK constraint failed: %s", cl ? cl : ""); if (!s->or_ignore) sq_throw_sql(vm, m); vok = 0; }
                         else if (cr < 0) vok = 0;
                     }
                     if (vok && t->nfks > 0 && db->foreign_keys) { if (!sq_fk_check_row(vm, db, t, sc)) vok = 0; }
                     if (vok && db->foreign_keys) { if (!sq_fk_parent_update(vm, db, t, row, row->vals, sc)) vok = 0; }
+                    if (!vok && s->or_ignore) { if (vm_stopped(vm)) { vm->throwing = 0; vm->failed = 0; vm->thrown = v_undef(); } }
                     for (int k = 0; k < t->ncol; k++) sqval_free(&sc[k]);
                     free(sc);
                     if (!vok) {
                         for (int i = 0; i < s->nset; i++) sqval_free(&nv[i]); free(nv);
                         if (uold) { sq_row_free(uold, t->ncol); sq_row_free(unew, t->ncol); }
+                        if (s->or_ignore) continue;
                         free(tcols); return 0;
                     }
                 }
@@ -12995,6 +13088,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
         if (t->vocab) { char vm2[240]; snprintf(vm2, sizeof(vm2), "table %s may not be modified", t->name); sq_throw_sql(vm, vm2); return 0; }
         if (t->fts && t->fts_contentless && !t->fts_contentless_delete) { char vm2[240]; snprintf(vm2, sizeof(vm2), "cannot DELETE from contentless fts5 table: %s", t->name); sq_throw_sql(vm, vm2); return 0; }
         if (!sq_validate_table_triggers(vm, db, t, 3)) return 0;
+        sq_fts_sort_rows(t);
         ctx.table = t; ctx.alias = s->alias;
         if (s->returning) sq_ret_init(t, s, res);
         long long changes = 0; int out = 0;
