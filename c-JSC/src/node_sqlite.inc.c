@@ -584,8 +584,9 @@ static void sq_schema_version_bump(SqDb *db, const char *objname, int temp) {
     db->schema_version++;
 }
 
-static SqDb *g_sqdb[64];
+static SqDb **g_sqdb = NULL;
 static int g_sqdb_count = 0;
+static int g_sqdb_cap = 0;
 static Obj *g_sqdb_proto = NULL;
 static Obj *g_sqstmt_proto = NULL;
 static Obj *g_sqiter_proto = NULL;
@@ -15962,8 +15963,10 @@ static SqDb *sq_db_get_this(Value v) {
     return g_sqdb[id - 1];
 }
 static int sq_add_db(SqDb *db) {
-    const int cap = 256;
-    if (g_sqdb_count >= cap) return 0;
+    if (g_sqdb_count + 1 > g_sqdb_cap) {
+        g_sqdb_cap = g_sqdb_cap ? g_sqdb_cap * 2 : 32;
+        g_sqdb = (SqDb **)xrealloc(g_sqdb, sizeof(SqDb *) * (size_t)g_sqdb_cap);
+    }
     g_sqdb[g_sqdb_count++] = db; return g_sqdb_count;
 }
 static int sq_check_open(VM *vm, Value thisv, SqDb **out) {
@@ -16849,27 +16852,6 @@ static int sq_apply_find_pk(SqTable *t, const SqVal *key) {
     }
     return -1;
 }
-static int sq_apply_insert(SqTable *t, const SqVal *vals) {
-    int wc = -1;
-    if (sq_row_conflict(t, -1, (SqVal *)vals, &wc) >= 0) return 0;
-    SqRow *r = sq_row_new(t->ncol);
-    for (int i = 0; i < t->ncol; i++) sqval_copy(&r->vals[i], &vals[i]);
-    if (t->wr) {
-        sq_wr_insert_sorted(t, r);
-    } else {
-        long long rid = 0;
-        int ac = sq_rowid_alias_col(t);
-        if (ac >= 0 && r->vals[ac].t == SQ_INT) rid = r->vals[ac].i;
-        else {
-            rid = 1;
-            for (int i = 0; i < t->nrow; i++) if (t->rows[i] && t->rows[i]->rowid >= rid) rid = t->rows[i]->rowid + 1;
-        }
-        r->rowid = rid;
-        sq_table_append(t, r);
-        if (rid > t->seq) t->seq = rid;
-    }
-    return 1;
-}
 static int sq_apply_row_matches_old(SqTable *t, const SqRow *row, const SqVal *oldv) {
     if (!oldv) return 1;
     for (int i = 0; i < t->ncol; i++) {
@@ -16878,37 +16860,172 @@ static int sq_apply_row_matches_old(SqTable *t, const SqRow *row, const SqVal *o
     }
     return 1;
 }
-static int sq_apply_delete(SqTable *t, const SqVal *oldv) {
-    int idx = sq_apply_find_pk(t, oldv);
-    if (idx < 0) return 0;
-    if (!sq_apply_row_matches_old(t, t->rows[idx], oldv)) return 0;
-    sq_row_unlink(t, idx);
+static void sq_apply_put_row(SqTable *t, const SqVal *vals, long long rid_pref) {
+    SqRow *r = sq_row_new(t->ncol);
+    for (int i = 0; i < t->ncol; i++) sqval_copy(&r->vals[i], &vals[i]);
+    if (t->wr) { sq_wr_insert_sorted(t, r); return; }
+    long long rid = 0;
+    int ac = sq_rowid_alias_col(t);
+    if (ac >= 0 && r->vals[ac].t == SQ_INT) rid = r->vals[ac].i;
+    else if (rid_pref > 0) rid = rid_pref;
+    else {
+        rid = 1;
+        for (int i = 0; i < t->nrow; i++) if (t->rows[i] && t->rows[i]->rowid >= rid) rid = t->rows[i]->rowid + 1;
+    }
+    r->rowid = rid;
+    sq_table_append(t, r);
+    if (rid > t->seq) t->seq = rid;
+}
+/* Return 0 when row is valid, 3 for a primary-key conflict, 4 for any other constraint conflict. */
+static int sq_apply_new_check(VM *vm, SqDb *db, SqTable *t, SqVal *vals, int skip_idx, int *crow_out) {
+    *crow_out = -1;
+    int wc = -1, wq = -1;
+    int cr = sq_row_conflict_ex(t, skip_idx, vals, &wc, &wq);
+    if (cr >= 0) {
+        *crow_out = cr;
+        int ispk = (wq >= 0 && wq < t->ncons && t->cons[wq].is_pk) ||
+                   (wq < 0 && wc >= 0 && wc < t->ncol && t->cols[wc].pk);
+        return ispk ? 3 : 4;
+    }
+    for (int i = 0; i < t->ncol; i++) if (t->cols[i].notnull && vals[i].t == SQ_NULL) return 4;
+    if (t->nchecks > 0) {
+        const char *label = NULL;
+        int ck = sq_check_table_row(vm, db, t, vals, &label);
+        if (ck == 0) return 4;
+        if (ck < 0) {
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); }
+            return 4;
+        }
+    }
+    return 0;
+}
+static int sq_cs_ask(VM *vm, Value onconf, int has_onconf, int ctype, int *res_out, int *threw_out, int *misuse_out) {
+    if (!has_onconf) { *res_out = 2; return 1; }
+    Value arg = v_num((double)ctype);
+    Value rv = call_value(vm, onconf, v_undef(), 1, &arg);
+    if (vm_stopped(vm)) { *threw_out = 1; return 0; }
+    if (rv.t != V_NUM || isnan(rv.u.n) || (rv.u.n != 0.0 && rv.u.n != 1.0 && rv.u.n != 2.0)) {
+        *misuse_out = 1;
+        return 0;
+    }
+    *res_out = (int)rv.u.n;
     return 1;
 }
-static int sq_apply_update(SqTable *t, const SqVal *oldchk, const SqVal *keyv, const SqVal *newv) {
-    int idx = sq_apply_find_pk(t, keyv);
-    if (idx < 0) return 0;
-    SqRow *r = t->rows[idx];
-    if (!sq_apply_row_matches_old(t, r, oldchk)) return 0;
-    for (int i = 0; i < t->ncol; i++) {
-        if (newv[i].t < 0) continue;
-        sqval_free(&r->vals[i]);
-        sqval_copy(&r->vals[i], &newv[i]);
+static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, int patch,
+                              SqVal *oldv, SqVal *newv, int ncol,
+                              Value onconf, int has_onconf,
+                              int *res_out, int *threw_out, int *misuse_out) {
+    if (op == 0x12) {
+        int crow = -1;
+        int ctype = sq_apply_new_check(vm, db, t, newv, -1, &crow);
+        if (!ctype) { sq_apply_put_row(t, newv, 0); return 1; }
+        int res = 0;
+        if (!sq_cs_ask(vm, onconf, has_onconf, ctype, &res, threw_out, misuse_out)) return *threw_out ? 0 : 1;
+        if (res == 2) { *res_out = 0; return 0; }
+        if (res == 0) return 1;
+        if (ctype != 3) { *misuse_out = 1; return 1; }
+        if (crow >= 0 && crow < t->nrow) sq_row_unlink(t, crow);
+        sq_apply_put_row(t, newv, 0);
+        return 1;
     }
+    if (op == 0x09) {
+        int idx = sq_apply_find_pk(t, oldv);
+        int ctype = idx < 0 ? 2 : (!sq_apply_row_matches_old(t, t->rows[idx], oldv) ? 1 : 0);
+        if (!ctype) { sq_row_unlink(t, idx); return 1; }
+        int res = 0;
+        if (!sq_cs_ask(vm, onconf, has_onconf, ctype, &res, threw_out, misuse_out)) return *threw_out ? 0 : 1;
+        if (res == 2) { *res_out = 0; return 0; }
+        if (res == 0) return 1;
+        *misuse_out = 1;
+        return 1;
+    }
+    /* 0x17 UPDATE */
+    int idx = sq_apply_find_pk(t, oldv ? oldv : newv);
+    SqVal *cand = NULL;
+    if (idx >= 0) {
+        cand = (SqVal *)sq_calloc((size_t)ncol, sizeof(SqVal));
+        for (int i = 0; i < ncol; i++) {
+            cand[i].t = -1;
+            sqval_copy(&cand[i], &t->rows[idx]->vals[i]);
+        }
+        for (int i = 0; i < ncol; i++) {
+            if (newv[i].t < 0) continue;
+            sqval_free(&cand[i]);
+            sqval_copy(&cand[i], &newv[i]);
+        }
+    }
+    int ctype = 0, crow = -1, pk_changed = 0;
+    if (idx < 0) ctype = 2;
+    else if (!sq_apply_row_matches_old(t, t->rows[idx], oldv)) ctype = 1;
+    else {
+        for (int i = 0; i < ncol; i++) {
+            if (sq_table_pk_ord(t, i) <= 0) continue;
+            if (!sq_apply_val_eq(&cand[i], &t->rows[idx]->vals[i])) { pk_changed = 1; break; }
+        }
+        ctype = sq_apply_new_check(vm, db, t, cand, idx, &crow);
+    }
+    if (!ctype) {
+        long long oid = t->rows[idx]->rowid;
+        sq_row_unlink(t, idx);
+        sq_apply_put_row(t, cand, oid);
+        sqcs_vfree_arr(cand, ncol);
+        return 1;
+    }
+    int res = 0;
+    if (!sq_cs_ask(vm, onconf, has_onconf, ctype, &res, threw_out, misuse_out)) { sqcs_vfree_arr(cand, ncol); return *threw_out ? 0 : 1; }
+    if (res == 2) { sqcs_vfree_arr(cand, ncol); *res_out = 0; return 0; }
+    if (res == 0) {
+        if (ctype == 3 && pk_changed && idx >= 0) sq_row_unlink(t, idx);
+        sqcs_vfree_arr(cand, ncol);
+        return 1;
+    }
+    /* REPLACE */
+    if (ctype == 3 && idx >= 0) {
+        int crow2 = -1;
+        int c2 = sq_apply_new_check(vm, db, t, cand, idx, &crow2);
+        if (c2 == 0) {
+            if (crow2 >= 0 && crow2 < t->nrow && crow2 != idx) {
+                sq_row_unlink(t, crow2);
+                if (crow2 < idx) idx--;
+            }
+            long long oid = t->rows[idx]->rowid;
+            sq_row_unlink(t, idx);
+            sq_apply_put_row(t, cand, oid);
+            sqcs_vfree_arr(cand, ncol);
+            return 1;
+        }
+        sqcs_vfree_arr(cand, ncol);
+        *misuse_out = 1;
+        return 1;
+    }
+    if (ctype == 1 && idx >= 0) {
+        int crow2 = -1;
+        int c2 = sq_apply_new_check(vm, db, t, cand, idx, &crow2);
+        if (c2 != 0) { sqcs_vfree_arr(cand, ncol); *misuse_out = 1; return 1; }
+        long long oid = t->rows[idx]->rowid;
+        sq_row_unlink(t, idx);
+        sq_apply_put_row(t, cand, oid);
+        sqcs_vfree_arr(cand, ncol);
+        return 1;
+    }
+    sqcs_vfree_arr(cand, ncol);
+    *misuse_out = 1;
     return 1;
 }
 static void sq_cs_restore(SqDb *db, SqTable **backup, int nbackup) {
     sq_tables_free(db->tables, db->ntables);
     db->tables = backup; db->ntables = nbackup; db->cap = nbackup;
 }
-static int sq_cs_apply(SqDb *db, const unsigned char *data, size_t n, int *res_out, int *malformed_out) {
-    *res_out = 1; *malformed_out = 0;
+static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
+                       Value filter, int has_filter, Value onconf, int has_onconf,
+                       int *res_out, int *malformed_out, int *threw_out, int *misuse_out) {
+    *res_out = 1; *malformed_out = 0; *threw_out = 0; *misuse_out = 0;
     if (!db || !data || n == 0) return *res_out;
     SqTable **backup = sq_tables_clone(db->tables, db->ntables);
     int nbackup = db->ntables;
     size_t pos = 0;
-    int conflict = 0, malformed = 0;
-    while (pos < n && !conflict && !malformed) {
+    int malformed = 0, stop = 0;
+    while (pos < n && !malformed && !stop) {
         unsigned char hdr = data[pos++];
         int patch;
         if (hdr == 'T') patch = 0;
@@ -16926,41 +17043,47 @@ static int sq_cs_apply(SqDb *db, const unsigned char *data, size_t n, int *res_o
         size_t nlen = pos - nm0; pos++;
         char *tname = (char *)xmalloc(nlen + 1);
         memcpy(tname, data + nm0, nlen); tname[nlen] = 0;
-        SqTable *t = sq_find_table(db, tname);
+        int active = 1;
+        if (has_filter) {
+            Value arg = v_str(tname);
+            Value fr = call_value(vm, filter, v_undef(), 1, &arg);
+            if (vm_stopped(vm)) { free(tname); free(flags); *threw_out = 1; stop = 1; break; }
+            active = value_to_bool(fr);
+        }
+        SqTable *t = active ? sq_find_table(db, tname) : NULL;
         if (t && t->ncol != ncol) t = NULL;
-        int npk = 0;
-        for (int i = 0; i < ncol; i++) if (flags[i]) npk++;
-        while (pos < n && data[pos] != 'T' && data[pos] != 'P' && !conflict && !malformed) {
+        while (pos < n && data[pos] != 'T' && data[pos] != 'P' && !malformed && !stop) {
             unsigned char op = data[pos++];
             if (op != 0x09 && op != 0x12 && op != 0x17) { malformed = 1; break; }
             uint64_t lead = 0;
             if (!sqcs_get_varint(data, n, &pos, &lead)) { malformed = 1; break; }
             (void)lead;
+            SqVal *oldv = NULL, *newv = NULL;
             if (op == 0x09) {
-                SqVal *oldv = (SqVal *)sq_calloc((size_t)ncol, sizeof(SqVal));
+                oldv = (SqVal *)sq_calloc((size_t)ncol, sizeof(SqVal));
                 for (int i = 0; i < ncol; i++) oldv[i].t = -1;
                 if (patch) {
-                    int k = 0;
                     for (int i = 0; i < ncol; i++) {
                         if (!flags[i]) continue;
                         if (!sqcs_get_val(data, n, &pos, &oldv[i])) { malformed = 1; break; }
-                        k++;
                     }
-                    if (k != npk) malformed = 1;
                 } else {
                     for (int i = 0; i < ncol; i++) if (!sqcs_get_val(data, n, &pos, &oldv[i])) { malformed = 1; break; }
                 }
-                if (!malformed && t && !sq_apply_delete(t, oldv)) conflict = 1;
+                if (!malformed && t) {
+                    if (!sq_cs_apply_record(vm, db, t, op, patch, oldv, NULL, ncol, onconf, has_onconf, res_out, threw_out, misuse_out)) stop = 1;
+                }
                 sqcs_vfree_arr(oldv, ncol);
             } else if (op == 0x12) {
-                SqVal *newv = (SqVal *)sq_calloc((size_t)ncol, sizeof(SqVal));
+                newv = (SqVal *)sq_calloc((size_t)ncol, sizeof(SqVal));
                 for (int i = 0; i < ncol; i++) newv[i].t = -1;
                 for (int i = 0; i < ncol; i++) if (!sqcs_get_val(data, n, &pos, &newv[i])) { malformed = 1; break; }
-                if (!malformed && t && !sq_apply_insert(t, newv)) conflict = 1;
+                if (!malformed && t) {
+                    if (!sq_cs_apply_record(vm, db, t, op, patch, NULL, newv, ncol, onconf, has_onconf, res_out, threw_out, misuse_out)) stop = 1;
+                }
                 sqcs_vfree_arr(newv, ncol);
             } else {
-                SqVal *oldv = NULL;
-                SqVal *newv = (SqVal *)sq_calloc((size_t)ncol, sizeof(SqVal));
+                newv = (SqVal *)sq_calloc((size_t)ncol, sizeof(SqVal));
                 for (int i = 0; i < ncol; i++) newv[i].t = -1;
                 if (!patch) {
                     oldv = (SqVal *)sq_calloc((size_t)ncol, sizeof(SqVal));
@@ -16971,23 +17094,19 @@ static int sq_cs_apply(SqDb *db, const unsigned char *data, size_t n, int *res_o
                     for (int i = 0; i < ncol; i++) if (!sqcs_get_val(data, n, &pos, &newv[i])) { malformed = 1; break; }
                 }
                 if (!malformed && t) {
-                    if (!sq_apply_update(t, patch ? NULL : oldv, patch ? newv : oldv, newv)) conflict = 1;
+                    if (!sq_cs_apply_record(vm, db, t, op, patch, oldv, newv, ncol, onconf, has_onconf, res_out, threw_out, misuse_out)) stop = 1;
                 }
-                sqcs_vfree_arr(oldv, ncol);
+                if (oldv) sqcs_vfree_arr(oldv, ncol);
                 sqcs_vfree_arr(newv, ncol);
             }
         }
         free(tname); free(flags);
     }
-    if (malformed) {
+    if (malformed || stop || *misuse_out) {
         sq_cs_restore(db, backup, nbackup);
-        *malformed_out = 1; *res_out = 0;
+        if (malformed) { *malformed_out = 1; *res_out = 0; }
+        if (stop && !malformed) *res_out = 0;
         return 0;
-    }
-    if (conflict) {
-        sq_cs_restore(db, backup, nbackup);
-        *res_out = 0;
-        return 1;
     }
     sq_tables_free(backup, nbackup);
     if (db->path && db->path[0] && strcmp(db->path, ":memory:") != 0) sq_db_save(db);
@@ -17208,10 +17327,30 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
                 sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"changeset\" argument must be a Uint8Array.");
                 return v_undef();
             }
+            Value filter = v_undef(), onconf = v_undef();
+            int has_filter = 0, has_onconf = 0;
             if (argc >= 2 && argv[1].t != V_UNDEF) {
                 if (argv[1].t != V_OBJ || !argv[1].u.o) {
                     sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"options\" argument must be an object.");
                     return v_undef();
+                }
+                Value fv = get_property(vm, argv[1], "filter");
+                if (vm_stopped(vm)) return v_undef();
+                if (fv.t != V_UNDEF) {
+                    if (!value_is_callable_value(fv)) {
+                        sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"options.filter\" argument must be a function.");
+                        return v_undef();
+                    }
+                    filter = fv; has_filter = 1;
+                }
+                Value ov = get_property(vm, argv[1], "onConflict");
+                if (vm_stopped(vm)) return v_undef();
+                if (ov.t != V_UNDEF) {
+                    if (!value_is_callable_value(ov)) {
+                        sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"options.onConflict\" argument must be a function.");
+                        return v_undef();
+                    }
+                    onconf = ov; has_onconf = 1;
                 }
             }
             Obj *ta = argv[0].u.o;
@@ -17223,10 +17362,15 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
                 if (!ta_view_get_num(ta, i, &dv)) { bad = 1; break; }
                 data[i] = (unsigned char)((long long)dv & 0xff);
             }
-            int result = 0, malformed = 0;
-            if (!bad) sq_cs_apply(db, data, (size_t)len, &result, &malformed);
+            int result = 0, malformed = 0, threw = 0, misuse = 0;
+            if (!bad) sq_cs_apply(vm, db, data, (size_t)len, filter, has_filter, onconf, has_onconf, &result, &malformed, &threw, &misuse);
             else malformed = 1;
             free(data);
+            if (threw) return v_undef();
+            if (misuse) {
+                sq_throw_code(vm, "Error", "ERR_SQLITE_ERROR", "bad parameter or other API misuse");
+                return v_undef();
+            }
             if (malformed) {
                 sq_throw_code(vm, "Error", "ERR_SQLITE_ERROR", "database disk image is malformed");
                 return v_undef();
