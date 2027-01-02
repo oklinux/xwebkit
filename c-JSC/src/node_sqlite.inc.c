@@ -2,6 +2,8 @@
  * Provides DatabaseSync / StatementSync with an in-memory SQL engine and a
  * small on-disk persistence format for file-backed databases. */
 #include <strings.h>
+struct SqStmt;
+static void sq_stmt_free(struct SqStmt *s);
 static void *sq_calloc(size_t n, size_t sz) { void *p = xmalloc(n ? n * sz : 1); memset(p, 0, n ? n * sz : 1); return p; }
 
 enum { SQ_NULL = 0, SQ_INT = 1, SQ_REAL = 2, SQ_TEXT = 3, SQ_BLOB = 4 };
@@ -152,6 +154,20 @@ typedef struct SqFunc {
     Value result;
     struct SqFunc *next;
 } SqFunc;
+typedef struct SqIndex {
+    char *name;
+    char *table;
+    int unique;
+    int partial;
+    char **cols;
+    int ncols;
+} SqIndex;
+typedef struct SqView {
+    char *name;
+    struct SqStmt *query;
+    char **cols;
+    int ncols;
+} SqView;
 typedef struct {
     char *path;
     int open;
@@ -165,7 +181,16 @@ typedef struct {
     long long total_changes;
     SqFunc *funcs;
     int bind_refs;
+    SqView *views;
+    int nviews, viewcap;
+    SqIndex *indexes;
+    int nindexes, indexcap;
+    int user_version, application_id, foreign_keys, schema_version;
+    char *view_stack[32];
+    int nview_stack;
 } SqDb;
+static void sq_db_clear_views(SqDb *db);
+static void sq_db_clear_indexes(SqDb *db);
 
 static SqDb *g_sqdb[64];
 static int g_sqdb_count = 0;
@@ -379,6 +404,8 @@ static void sq_db_free(SqDb *db) {
     sq_tables_free(db->tables, db->ntables);
     sq_tables_free(db->snap, db->nsnap);
     sq_func_free(db->funcs);
+    sq_db_clear_views(db);
+    sq_db_clear_indexes(db);
     free(db);
 }
 
@@ -610,7 +637,8 @@ static void sq_expr_free(SqExpr *e) {
 }
 enum {
     ST_SELECT = 1, ST_INSERT, ST_UPDATE, ST_DELETE, ST_CREATE_TABLE,
-    ST_DROP_TABLE, ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_NOOP, ST_ALTER_TABLE
+    ST_DROP_TABLE, ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_NOOP, ST_ALTER_TABLE,
+    ST_CREATE_VIEW, ST_DROP_VIEW, ST_PRAGMA, ST_CREATE_INDEX, ST_DROP_INDEX
 };
 typedef struct {
     SqExpr *e;
@@ -695,6 +723,14 @@ typedef struct SqStmt {
     int ncols;
     int auto_col;
     int if_not_exists, if_exists;
+    int idx_unique, idx_partial;
+    /* create view */
+    struct SqStmt *view_query;
+    char **vcols;
+    int nvcols;
+    /* pragma */
+    char *pragma_arg;
+    int pragma_has_arg, pragma_has_val;
 } SqStmt;
 
 typedef struct {
@@ -1045,7 +1081,55 @@ static void sq_stmt_free(SqStmt *s) {
     free(s->upsert_set_cols); free(s->upsert_set_exprs);
     for (int i = 0; i < s->ncols; i++) { free(s->cnames[i]); free(s->ctypes[i]); if (s->cdef_exprs) sq_expr_free(s->cdef_exprs[i]); }
     free(s->cnames); free(s->ctypes); free(s->cpk); free(s->cnotnull); free(s->cunique); free(s->cautoin); free(s->cdef_idx); free(s->cdef_exprs);
+    if (s->view_query) sq_stmt_free(s->view_query);
+    for (int i = 0; i < s->nvcols; i++) free(s->vcols[i]);
+    free(s->vcols);
+    free(s->pragma_arg);
     free(s);
+}
+static void sq_db_clear_views(SqDb *db) {
+    if (!db) return;
+    for (int i = 0; i < db->nviews; i++) {
+        free(db->views[i].name);
+        for (int c = 0; c < db->views[i].ncols; c++) free(db->views[i].cols[c]);
+        free(db->views[i].cols);
+        if (db->views[i].query) sq_stmt_free(db->views[i].query);
+    }
+    free(db->views); db->views = NULL; db->nviews = 0; db->viewcap = 0;
+}
+static void sq_db_clear_indexes(SqDb *db) {
+    if (!db) return;
+    for (int i = 0; i < db->nindexes; i++) {
+        free(db->indexes[i].name); free(db->indexes[i].table);
+        for (int c = 0; c < db->indexes[i].ncols; c++) free(db->indexes[i].cols[c]);
+        free(db->indexes[i].cols);
+    }
+    free(db->indexes); db->indexes = NULL; db->nindexes = 0; db->indexcap = 0;
+}
+static SqIndex *sq_find_index(SqDb *db, const char *name) {
+    if (!db || !name) return NULL;
+    for (int i = 0; i < db->nindexes; i++) if (db->indexes[i].name && !strcasecmp(db->indexes[i].name, name)) return &db->indexes[i];
+    return NULL;
+}
+static void sq_remove_indexes_for_table(SqDb *db, const char *table) {
+    if (!db || !table) return;
+    int out = 0;
+    for (int i = 0; i < db->nindexes; i++) {
+        if (!strcasecmp(db->indexes[i].table, table)) {
+            free(db->indexes[i].name); free(db->indexes[i].table);
+            for (int c = 0; c < db->indexes[i].ncols; c++) free(db->indexes[i].cols[c]);
+            free(db->indexes[i].cols);
+        } else {
+            if (out != i) db->indexes[out] = db->indexes[i];
+            out++;
+        }
+    }
+    db->nindexes = out;
+}
+static SqView *sq_find_view(SqDb *db, const char *name) {
+    if (!db || !name) return NULL;
+    for (int i = 0; i < db->nviews; i++) if (db->views[i].name && !strcasecmp(db->views[i].name, name)) return &db->views[i];
+    return NULL;
 }
 static void sq_parse_select(SqParser *p, SqStmt *s) {
     s->kind = ST_SELECT;
@@ -1196,6 +1280,24 @@ static void sq_parse_returning(SqParser *p, SqStmt *s) {
         if (sq_accept_ch(p, ",")) continue;
         break;
     }
+}
+static int sq_parse_pragma_arg(SqParser *p, char **out) {
+    SqTok *t = sq_cur(p);
+    int neg = 0, sign = 0;
+    if (sq_is_ch(t, "-") || sq_is_ch(t, "+")) { neg = t->s && t->s[0] == '-'; sign = 1; sq_next(p); t = sq_cur(p); }
+    if (t->kind == SQ_TK_STR || t->kind == SQ_TK_ID) {
+        if (sign) return 0;
+        *out = xstrdup(t->s ? t->s : ""); sq_next(p); return 1;
+    }
+    if (t->kind == SQ_TK_INT) {
+        char b[64]; snprintf(b, sizeof(b), "%s%lld", neg ? "-" : "", t->i);
+        *out = xstrdup(b); sq_next(p); return 1;
+    }
+    if (t->kind == SQ_TK_REAL) {
+        char b[64]; snprintf(b, sizeof(b), "%s%.17g", neg ? "-" : "", t->r);
+        *out = xstrdup(b); sq_next(p); return 1;
+    }
+    return 0;
 }
 static SqStmt *sq_parse_stmt(SqParser *p) {
     SqStmt *s = NULL;
@@ -1385,7 +1487,7 @@ static SqStmt *sq_parse_stmt(SqParser *p) {
     }
     if (sq_accept_kw(p, "CREATE")) {
         if (sq_accept_kw(p, "TEMP") || sq_accept_kw(p, "TEMPORARY")) { }
-        if (sq_accept_kw(p, "UNIQUE")) { }
+        int create_unique = sq_accept_kw(p, "UNIQUE");
         if (sq_accept_kw(p, "TABLE")) {
             s = sq_stmt_new(ST_CREATE_TABLE);
             if (sq_accept_kw(p, "IF")) { sq_expect_kw(p, "NOT"); sq_expect_kw(p, "EXISTS"); s->if_not_exists = 1; }
@@ -1448,7 +1550,58 @@ static SqStmt *sq_parse_stmt(SqParser *p) {
             }
             return s;
         }
-        if (sq_accept_kw(p, "INDEX") || sq_accept_kw(p, "VIEW") || sq_accept_kw(p, "TRIGGER")) { s = sq_stmt_new(ST_NOOP); sq_skip_until_terminator(p); return s; }
+        if (sq_accept_kw(p, "VIEW")) {
+            s = sq_stmt_new(ST_CREATE_VIEW);
+            if (sq_accept_kw(p, "IF")) { sq_expect_kw(p, "NOT"); sq_expect_kw(p, "EXISTS"); s->if_not_exists = 1; }
+            s->table = sq_take_id(p); if (!s->table) { sq_stmt_free(s); return NULL; }
+            if (sq_accept_ch(p, ".")) { char *t2 = sq_take_id(p); free(s->table); s->table = t2; if (!s->table) { sq_stmt_free(s); return NULL; } }
+            if (sq_accept_ch(p, "(")) {
+                for (;;) {
+                    char *cn = sq_take_id(p); if (!cn) break;
+                    s->vcols = (char **)xrealloc(s->vcols, sizeof(char *) * (size_t)(s->nvcols + 1));
+                    s->vcols[s->nvcols++] = cn;
+                    if (sq_accept_ch(p, ",")) continue;
+                    if (!sq_expect_ch(p, ")")) { sq_stmt_free(s); return NULL; }
+                    break;
+                }
+            }
+            if (!sq_expect_kw(p, "AS")) { sq_stmt_free(s); return NULL; }
+            int qstart = p->pos;
+            if (!sq_is_kw(sq_cur(p), "SELECT") && !sq_is_kw(sq_cur(p), "VALUES") && !sq_is_kw(sq_cur(p), "WITH")) { sq_perr(p, "near \"\": syntax error (expected SELECT)"); sq_stmt_free(s); return NULL; }
+            s->view_query = sq_parse_stmt(p);
+            if (!s->view_query || p->err || s->view_query->kind != ST_SELECT) {
+                if (!p->err) sq_perr(p, "near syntax error: views may only be created on SELECT");
+                sq_stmt_free(s); return NULL;
+            }
+            for (int ti = qstart; ti < p->pos && ti < p->tl.n; ti++) {
+                if (p->tl.t[ti].kind == SQ_TK_PARAM) { sq_perr(p, "parameters are not allowed in views"); sq_stmt_free(s); return NULL; }
+            }
+            return s;
+        }
+        if (sq_accept_kw(p, "INDEX")) {
+            s = sq_stmt_new(ST_CREATE_INDEX);
+            s->idx_unique = create_unique;
+            if (sq_accept_kw(p, "IF")) { sq_expect_kw(p, "NOT"); sq_expect_kw(p, "EXISTS"); s->if_not_exists = 1; }
+            s->table = sq_take_id(p); if (!s->table) { sq_stmt_free(s); return NULL; }
+            if (sq_accept_ch(p, ".")) { char *t2 = sq_take_id(p); free(s->table); s->table = t2; if (!s->table) { sq_stmt_free(s); return NULL; } }
+            if (!sq_expect_kw(p, "ON")) { sq_stmt_free(s); return NULL; }
+            s->alias = sq_take_id(p); if (!s->alias) { sq_stmt_free(s); return NULL; }
+            if (sq_accept_ch(p, ".")) { char *t2 = sq_take_id(p); free(s->alias); s->alias = t2; if (!s->alias) { sq_stmt_free(s); return NULL; } }
+            if (!sq_expect_ch(p, "(")) { sq_stmt_free(s); return NULL; }
+            for (;;) {
+                char *cn = sq_take_id(p); if (!cn) break;
+                if (sq_accept_kw(p, "COLLATE")) { char *x = sq_take_id(p); free(x); }
+                if (!sq_accept_kw(p, "ASC")) sq_accept_kw(p, "DESC");
+                s->vcols = (char **)xrealloc(s->vcols, sizeof(char *) * (size_t)(s->nvcols + 1));
+                s->vcols[s->nvcols++] = cn;
+                if (sq_accept_ch(p, ",")) continue;
+                if (!sq_expect_ch(p, ")")) { sq_stmt_free(s); return NULL; }
+                break;
+            }
+            if (sq_accept_kw(p, "WHERE")) { s->idx_partial = 1; sq_expr_free(sq_parse_expr(p)); }
+            return s;
+        }
+        if (sq_accept_kw(p, "TRIGGER")) { s = sq_stmt_new(ST_NOOP); sq_skip_until_terminator(p); return s; }
         s = sq_stmt_new(ST_NOOP); sq_skip_until_terminator(p); return s;
     }
     if (sq_accept_kw(p, "DROP")) {
@@ -1458,13 +1611,44 @@ static SqStmt *sq_parse_stmt(SqParser *p) {
             s->table = sq_take_id(p);
             return s;
         }
+        if (sq_accept_kw(p, "INDEX")) {
+            s = sq_stmt_new(ST_DROP_INDEX);
+            if (sq_accept_kw(p, "IF")) { sq_expect_kw(p, "EXISTS"); s->if_exists = 1; }
+            s->table = sq_take_id(p);
+            if (sq_accept_ch(p, ".")) { char *t2 = sq_take_id(p); free(s->table); s->table = t2; }
+            return s;
+        }
+        if (sq_accept_kw(p, "VIEW")) {
+            s = sq_stmt_new(ST_DROP_VIEW);
+            if (sq_accept_kw(p, "IF")) { sq_expect_kw(p, "EXISTS"); s->if_exists = 1; }
+            s->table = sq_take_id(p);
+            if (sq_accept_ch(p, ".")) { char *t2 = sq_take_id(p); free(s->table); s->table = t2; }
+            return s;
+        }
         sq_skip_until_terminator(p);
         return sq_stmt_new(ST_NOOP);
     }
     if (sq_accept_kw(p, "BEGIN")) { sq_accept_kw(p, "DEFERRED"); sq_accept_kw(p, "IMMEDIATE"); sq_accept_kw(p, "EXCLUSIVE"); sq_accept_kw(p, "TRANSACTION"); return sq_stmt_new(ST_BEGIN); }
     if (sq_accept_kw(p, "COMMIT") || sq_accept_kw(p, "END")) { sq_accept_kw(p, "TRANSACTION"); return sq_stmt_new(ST_COMMIT); }
     if (sq_accept_kw(p, "ROLLBACK")) { sq_accept_kw(p, "TRANSACTION"); sq_skip_until_terminator(p); return sq_stmt_new(ST_ROLLBACK); }
-    if (sq_is_kw(sq_cur(p), "PRAGMA") || sq_is_kw(sq_cur(p), "VACUUM") || sq_is_kw(sq_cur(p), "ANALYZE") || sq_is_kw(sq_cur(p), "REINDEX") || sq_is_kw(sq_cur(p), "SAVEPOINT") || sq_is_kw(sq_cur(p), "RELEASE")) {
+    if (sq_accept_kw(p, "PRAGMA")) {
+        s = sq_stmt_new(ST_PRAGMA);
+        s->table = sq_take_id(p);
+        if (!s->table) { sq_perr(p, "near syntax error: expected pragma name"); sq_stmt_free(s); return NULL; }
+        if (sq_accept_ch(p, ".")) { char *t2 = sq_take_id(p); free(s->table); s->table = t2; if (!s->table) { sq_stmt_free(s); return NULL; } }
+        if (sq_accept_ch(p, "(")) {
+            char *arg = NULL;
+            if (sq_parse_pragma_arg(p, &arg)) { s->pragma_arg = arg; s->pragma_has_arg = 1; }
+            else { sq_perr(p, "near syntax error: expected pragma argument"); sq_stmt_free(s); return NULL; }
+            if (!sq_expect_ch(p, ")")) { sq_stmt_free(s); return NULL; }
+        } else if (sq_accept_ch(p, "=")) {
+            char *arg = NULL;
+            if (sq_parse_pragma_arg(p, &arg)) { s->pragma_arg = arg; s->pragma_has_arg = 1; s->pragma_has_val = 1; }
+            else { sq_perr(p, "near syntax error: expected pragma value"); sq_stmt_free(s); return NULL; }
+        }
+        return s;
+    }
+    if (sq_is_kw(sq_cur(p), "VACUUM") || sq_is_kw(sq_cur(p), "ANALYZE") || sq_is_kw(sq_cur(p), "REINDEX") || sq_is_kw(sq_cur(p), "SAVEPOINT") || sq_is_kw(sq_cur(p), "RELEASE")) {
         sq_skip_until_terminator(p); return sq_stmt_new(ST_NOOP);
     }
     char m[160]; snprintf(m, sizeof(m), "near \"%s\": syntax error", sq_cur(p)->s ? sq_cur(p)->s : "");
@@ -4747,6 +4931,299 @@ static int sq_recursive_term_has_agg(SqDb *db, SqStmt *s) {
     for (int i = 0; i < s->norder; i++) if (sq_expr_has_agg(db, s->order[i].e)) return 1;
     return 0;
 }
+
+/* ---------- views and PRAGMA helpers ---------- */
+static int g_sq_view_seq = 0;
+static int sq_view_exec_result(VM *vm, SqDb *db, SqView *v, SqResult *out) {
+    for (int i = 0; i < db->nview_stack; i++) {
+        if (db->view_stack[i] && !strcasecmp(db->view_stack[i], v->name)) {
+            char m[240]; snprintf(m, sizeof(m), "view %s is circularly defined", v->name);
+            sq_throw_sql(vm, m); return 0;
+        }
+    }
+    if (db->nview_stack >= 32) { sq_throw_sql(vm, "view nesting too deep"); return 0; }
+    db->view_stack[db->nview_stack++] = v->name;
+    SqBind vb; memset(&vb, 0, sizeof(vb)); vb.allow_bare = 1;
+    int ok = sq_exec_stmt(vm, db, v->query, &vb, out, NULL, NULL);
+    db->nview_stack--;
+    return ok;
+}
+static int sq_view_materialize(VM *vm, SqDb *db, SqView *v, char out[96], int *seq) {
+    SqResult r; memset(&r, 0, sizeof(r));
+    if (!sq_view_exec_result(vm, db, v, &r)) { sq_result_free(&r); return 0; }
+    if (v->ncols > 0 && v->ncols != r.ncol) {
+        char m[240]; snprintf(m, sizeof(m), "expected %d columns for %s but got %d", v->ncols, v->name, r.ncol);
+        sq_throw_sql(vm, m); sq_result_free(&r); return 0;
+    }
+    snprintf(out, 96, "__view_%d_%p", ++(*seq), (void *)v);
+    SqTable *t = sq_add_table(db, out);
+    t->ncol = r.ncol;
+    t->cols = (SqCol *)sq_calloc((size_t)(t->ncol ? t->ncol : 1), sizeof(SqCol));
+    for (int c = 0; c < t->ncol; c++) {
+        const char *nm;
+        if (v->ncols > 0 && c < v->ncols && v->cols && v->cols[c]) nm = v->cols[c];
+        else if (r.names && r.names[c] && r.names[c][0]) nm = r.names[c];
+        else nm = "column";
+        t->cols[c].name = xstrdup(nm);
+        const char *ty = (r.types && r.types[c]) ? r.types[c] : "";
+        t->cols[c].type = xstrdup(ty);
+        t->cols[c].pk = 0; t->cols[c].notnull = 0; t->cols[c].unique = 0;
+        t->cols[c].has_default = 0; sqval_null(&t->cols[c].def);
+    }
+    for (int rr = 0; rr < r.nrow; rr++) {
+        SqRow *row = sq_row_new(t->ncol);
+        for (int c = 0; c < t->ncol; c++) { if (r.rows && r.rows[rr]) { sqval_free(&row->vals[c]); sqval_copy(&row->vals[c], &r.rows[rr][c]); } }
+        sq_table_append(t, row);
+    }
+    sq_result_free(&r);
+    return 1;
+}
+static void sq_res_init_cols(SqResult *res, const char *const *names, int n) {
+    memset(res, 0, sizeof(*res));
+    res->ncol = n;
+    res->names = (char **)sq_calloc((size_t)(n ? n : 1), sizeof(char *));
+    res->tables = (char **)sq_calloc((size_t)(n ? n : 1), sizeof(char *));
+    res->types = (char **)sq_calloc((size_t)(n ? n : 1), sizeof(char *));
+    res->columns = (char **)sq_calloc((size_t)(n ? n : 1), sizeof(char *));
+    for (int i = 0; i < n; i++) res->names[i] = sq_dup_str(names[i]);
+}
+static void sq_res_push_row(SqResult *res, SqVal *vals) {
+    res->rows = (SqVal **)xrealloc(res->rows, sizeof(SqVal *) * (size_t)(res->nrow + 1));
+    res->rows[res->nrow++] = vals;
+}
+static char *sq_default_literal_text(const SqVal *v) {
+    if (!v) return xstrdup("NULL");
+    if (v->t == SQ_NULL) return xstrdup("NULL");
+    if (v->t == SQ_INT) { char b[64]; snprintf(b, sizeof(b), "%lld", v->i); return xstrdup(b); }
+    if (v->t == SQ_REAL) { char b[64]; snprintf(b, sizeof(b), "%.17g", v->r); return xstrdup(b); }
+    if (v->t == SQ_TEXT) {
+        Buf b; buf_init(&b); buf_putc(&b, '\'');
+        for (int i = 0; i < v->len; i++) { buf_putc(&b, v->s[i]); if (v->s[i] == '\'') buf_putc(&b, '\''); }
+        buf_putc(&b, '\''); char *r = (char *)buf_take(&b); return r ? r : xstrdup("''");
+    }
+    if (v->t == SQ_BLOB) {
+        Buf b; buf_init(&b); buf_append(&b, "X'"); static const char hx[] = "0123456789ABCDEF";
+        for (int i = 0; i < v->len; i++) { unsigned c = v->b[i]; buf_putc(&b, hx[c >> 4]); buf_putc(&b, hx[c & 15]); }
+        buf_putc(&b, '\''); char *r = (char *)buf_take(&b); return r ? r : xstrdup("X''");
+    }
+    return xstrdup("NULL");
+}
+static int sq_pragma_truth_arg(const char *arg) {
+    if (!arg) return 0;
+    if (!strcasecmp(arg, "on") || !strcasecmp(arg, "true") || !strcasecmp(arg, "yes")) return 1;
+    if (!strcasecmp(arg, "off") || !strcasecmp(arg, "false") || !strcasecmp(arg, "no")) return 0;
+    return atoll(arg) != 0;
+}
+static int sq_index_dup_row(SqTable *t, SqIndex *ix, SqRow *a, SqRow *b) {
+    for (int k = 0; k < ix->ncols; k++) {
+        int ci = sq_table_col(t, ix->cols[k]);
+        if (ci < 0) return 0;
+        SqVal *va = &a->vals[ci], *vb = &b->vals[ci];
+        if (va->t == SQ_NULL || vb->t == SQ_NULL) return 0;
+        int isn = 0; if (sqval_cmp(va, vb, &isn) != 0) return 0;
+    }
+    return 1;
+}
+static int sq_check_unique_indexes(VM *vm, SqDb *db, SqTable *t, SqRow *cand, int skip_row, int *which_col) {
+    for (int ii = 0; ii < db->nindexes; ii++) {
+        SqIndex *ix = &db->indexes[ii];
+        if (!ix->unique || ix->partial || strcasecmp(ix->table, t->name)) continue;
+        for (int ri = 0; ri < t->nrow; ri++) {
+            if (ri == skip_row || !t->rows[ri]) continue;
+            if (sq_index_dup_row(t, ix, cand, t->rows[ri])) {
+                if (which_col) *which_col = sq_table_col(t, ix->cols[0]);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+static char *sq_unique_index_error(SqTable *t, SqDb *db, SqRow *cand, int skip_row) {
+    for (int ii = 0; ii < db->nindexes; ii++) {
+        SqIndex *ix = &db->indexes[ii];
+        if (!ix->unique || ix->partial || strcasecmp(ix->table, t->name)) continue;
+        for (int ri = 0; ri < t->nrow; ri++) {
+            if (ri == skip_row || !t->rows[ri]) continue;
+            if (sq_index_dup_row(t, ix, cand, t->rows[ri])) {
+                Buf b; buf_init(&b); buf_append(&b, "UNIQUE constraint failed: ");
+                for (int k = 0; k < ix->ncols; k++) { if (k) buf_append(&b, ", "); buf_append(&b, t->name); buf_putc(&b, '.'); buf_append(&b, ix->cols[k]); }
+                return buf_take(&b);
+            }
+        }
+    }
+    return NULL;
+}
+static int sq_exec_pragma(VM *vm, SqDb *db, SqStmt *s, SqResult *res) {
+    const char *name = s->table ? s->table : "";
+    const char *arg = s->pragma_has_arg ? s->pragma_arg : NULL;
+    db->last_changes = 0;
+    sq_res_init_cols(res, NULL, 0);
+    if (!strcasecmp(name, "table_info") || !strcasecmp(name, "table_xinfo")) {
+        int xinfo = !strcasecmp(name, "table_xinfo");
+        const char *cn[6] = {"cid","name","type","notnull","dflt_value","pk"};
+        const char *cxi[7] = {"cid","name","type","notnull","dflt_value","pk","hidden"};
+        sq_result_free(res); sq_res_init_cols(res, xinfo ? cxi : cn, xinfo ? 7 : 6);
+        if (!arg) return 1;
+        SqTable *t = sq_find_table(db, arg);
+        char vtmp[96]; int vmade = 0;
+        if (!t) {
+            SqView *v = sq_find_view(db, arg);
+            if (v) {
+                if (!sq_view_materialize(vm, db, v, vtmp, &g_sq_view_seq)) return 0;
+                t = sq_find_table(db, vtmp); vmade = 1;
+            }
+        }
+        if (t) {
+            int nc = t->ncol;
+            for (int i = 0; i < nc; i++) {
+                int nf = xinfo ? 7 : 6;
+                SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal) * (size_t)nf);
+                sqval_int(&vals[0], i);
+                sqval_text(&vals[1], t->cols[i].name ? t->cols[i].name : "", -1);
+                sqval_text(&vals[2], t->cols[i].type ? t->cols[i].type : "", -1);
+                sqval_int(&vals[3], t->cols[i].notnull ? 1 : 0);
+                if (t->cols[i].has_default) { char *dt = sq_default_literal_text(&t->cols[i].def); sqval_text(&vals[4], dt, -1); free(dt); }
+                else sqval_null(&vals[4]);
+                sqval_int(&vals[5], t->cols[i].pk ? 1 : 0);
+                if (xinfo) sqval_int(&vals[6], 0);
+                sq_res_push_row(res, vals);
+            }
+        }
+        if (vmade) sq_db_remove_table(db, vtmp);
+        return 1;
+    }
+    if (!strcasecmp(name, "table_list")) {
+        const char *cn[6] = {"schema","name","type","ncol","wr","strict"};
+        sq_result_free(res); sq_res_init_cols(res, cn, 6);
+        for (int i = 0; i < db->ntables; i++) {
+            SqTable *t = db->tables[i];
+            SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal) * 6);
+            sqval_text(&vals[0], "main", -1); sqval_text(&vals[1], t->name, -1); sqval_text(&vals[2], "table", -1);
+            sqval_int(&vals[3], t->ncol); sqval_int(&vals[4], 0); sqval_int(&vals[5], 0);
+            sq_res_push_row(res, vals);
+        }
+        for (int i = 0; i < db->nviews; i++) {
+            SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal) * 6);
+            sqval_text(&vals[0], "main", -1); sqval_text(&vals[1], db->views[i].name, -1); sqval_text(&vals[2], "view", -1);
+            sqval_int(&vals[3], db->views[i].ncols); sqval_int(&vals[4], 0); sqval_int(&vals[5], 0);
+            sq_res_push_row(res, vals);
+        }
+        {
+            SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal) * 6);
+            sqval_text(&vals[0], "main", -1); sqval_text(&vals[1], "sqlite_schema", -1); sqval_text(&vals[2], "table", -1);
+            sqval_int(&vals[3], 5); sqval_int(&vals[4], 0); sqval_int(&vals[5], 0); sq_res_push_row(res, vals);
+            vals = (SqVal *)xmalloc(sizeof(SqVal) * 6);
+            sqval_text(&vals[0], "temp", -1); sqval_text(&vals[1], "sqlite_temp_schema", -1); sqval_text(&vals[2], "table", -1);
+            sqval_int(&vals[3], 5); sqval_int(&vals[4], 0); sqval_int(&vals[5], 0); sq_res_push_row(res, vals);
+        }
+        return 1;
+    }
+    if (!strcasecmp(name, "index_list")) {
+        const char *cn[5] = {"seq","name","unique","origin","partial"};
+        sq_result_free(res); sq_res_init_cols(res, cn, 5);
+        if (arg) {
+            int seq = 0;
+            for (int ii = db->nindexes - 1; ii >= 0; ii--) {
+                SqIndex *ix = &db->indexes[ii];
+                if (strcasecmp(ix->table, arg)) continue;
+                SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal) * 5);
+                sqval_int(&vals[0], seq++); sqval_text(&vals[1], ix->name, -1); sqval_int(&vals[2], ix->unique ? 1 : 0);
+                sqval_text(&vals[3], "c", -1); sqval_int(&vals[4], ix->partial ? 1 : 0);
+                sq_res_push_row(res, vals);
+            }
+        }
+        return 1;
+    }
+    if (!strcasecmp(name, "index_info")) {
+        const char *cn[3] = {"seqno","cid","name"};
+        sq_result_free(res); sq_res_init_cols(res, cn, 3);
+        if (arg) {
+            SqIndex *ix = sq_find_index(db, arg);
+            SqTable *t = ix ? sq_find_table(db, ix->table) : NULL;
+            if (ix && t) {
+                for (int k = 0; k < ix->ncols; k++) {
+                    SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal) * 3);
+                    sqval_int(&vals[0], k); sqval_int(&vals[1], sq_table_col(t, ix->cols[k]));
+                    sqval_text(&vals[2], ix->cols[k], -1); sq_res_push_row(res, vals);
+                }
+            }
+        }
+        return 1;
+    }
+    if (!strcasecmp(name, "foreign_key_list")) {
+        const char *cn[8] = {"id","seq","table","from","to","on_update","on_delete","match"};
+        sq_result_free(res); sq_res_init_cols(res, cn, 8); return 1;
+    }
+    if (!strcasecmp(name, "database_list")) {
+        const char *cn[3] = {"seq","name","file"};
+        sq_result_free(res); sq_res_init_cols(res, cn, 3);
+        SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal) * 3);
+        sqval_int(&vals[0], 0); sqval_text(&vals[1], "main", -1);
+        if (!db->path || !db->path[0] || !strcmp(db->path, ":memory:")) sqval_text(&vals[2], "", 0); else sqval_text(&vals[2], db->path, -1);
+        sq_res_push_row(res, vals); return 1;
+    }
+    if (!strcasecmp(name, "foreign_keys")) {
+        if (arg) { db->foreign_keys = sq_pragma_truth_arg(arg); return 1; }
+        const char *cn[1] = {"foreign_keys"}; sq_result_free(res); sq_res_init_cols(res, cn, 1);
+        SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal)); sqval_int(&vals[0], db->foreign_keys ? 1 : 0); sq_res_push_row(res, vals); return 1;
+    }
+    if (!strcasecmp(name, "journal_mode")) {
+        int ismem = !db->path || !db->path[0] || !strcmp(db->path, ":memory:");
+        if (arg && !ismem) {
+            char low[64]; snprintf(low, sizeof(low), "%s", arg); for (char *q = low; *q; q++) if (*q >= 'A' && *q <= 'Z') *q = (char)(*q - 'A' + 'a');
+            if (strcmp(low, "delete") && strcmp(low, "truncate") && strcmp(low, "persist") && strcmp(low, "memory") && strcmp(low, "wal") && strcmp(low, "off")) {
+                sq_throw_sql(vm, "unknown journal mode"); return 0;
+            }
+        }
+        const char *cn[1] = {"journal_mode"}; sq_result_free(res); sq_res_init_cols(res, cn, 1);
+        SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal));
+        sqval_text(&vals[0], ismem ? "memory" : "delete", -1); sq_res_push_row(res, vals); return 1;
+    }
+    if (!strcasecmp(name, "user_version") || !strcasecmp(name, "application_id")) {
+        int is_uv = !strcasecmp(name, "user_version");
+        if (arg) { if (is_uv) db->user_version = (int)atoll(arg); else db->application_id = (int)atoll(arg); return 1; }
+        const char *cn[1] = {is_uv ? "user_version" : "application_id"};
+        sq_result_free(res); sq_res_init_cols(res, cn, 1);
+        SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal)); sqval_int(&vals[0], is_uv ? db->user_version : db->application_id); sq_res_push_row(res, vals); return 1;
+    }
+    if (!strcasecmp(name, "schema_version")) {
+        if (arg) { db->schema_version = (int)atoll(arg); return 1; }
+        const char *cn[1] = {"schema_version"}; sq_result_free(res); sq_res_init_cols(res, cn, 1);
+        SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal)); sqval_int(&vals[0], db->schema_version); sq_res_push_row(res, vals); return 1;
+    }
+    if (!strcasecmp(name, "encoding")) {
+        const char *cn[1] = {"encoding"}; sq_result_free(res); sq_res_init_cols(res, cn, 1);
+        SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal)); sqval_text(&vals[0], "UTF-8", -1); sq_res_push_row(res, vals); return 1;
+    }
+    if (!strcasecmp(name, "page_size")) {
+        const char *cn[1] = {"page_size"}; sq_result_free(res); sq_res_init_cols(res, cn, 1);
+        SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal)); sqval_int(&vals[0], 4096); sq_res_push_row(res, vals); return 1;
+    }
+    if (!strcasecmp(name, "integrity_check") || !strcasecmp(name, "quick_check")) {
+        const char *cn[1] = {!strcasecmp(name, "integrity_check") ? "integrity_check" : "quick_check"};
+        sq_result_free(res); sq_res_init_cols(res, cn, 1);
+        SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal)); sqval_text(&vals[0], "ok", -1); sq_res_push_row(res, vals); return 1;
+    }
+    if (!strcasecmp(name, "collation_list")) {
+        const char *cn[2] = {"seq","name"}; sq_result_free(res); sq_res_init_cols(res, cn, 2);
+        const char *cols[3] = {"RTRIM","NOCASE","BINARY"};
+        for (int i = 0; i < 3; i++) { SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal) * 2); sqval_int(&vals[0], i); sqval_text(&vals[1], cols[i], -1); sq_res_push_row(res, vals); }
+        return 1;
+    }
+    sq_result_free(res);
+    return 1;
+}
+
+static int sq_dml_table_missing(VM *vm, SqDb *db, const char *name) {
+    if (sq_find_view(db, name)) {
+        char m[240]; snprintf(m, sizeof(m), "cannot modify %s because it is a view", name);
+        sq_throw_sql(vm, m);
+    } else {
+        char m[240]; snprintf(m, sizeof(m), "no such table: %s", name);
+        sq_throw_sql(vm, m);
+    }
+    return 0;
+}
 static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res, long long *changes_out, long long *lastid_out) {
     if (res) memset(res, 0, sizeof(*res));
     if (changes_out) *changes_out = 0; if (lastid_out) *lastid_out = 0;
@@ -4940,6 +5417,111 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
     SqEval ctx; memset(&ctx, 0, sizeof(ctx)); ctx.vm = vm; ctx.db = db; ctx.bind = bind;
     if (s->kind == ST_SELECT && s->tvf_name) return sq_exec_tvf(vm, db, s, bind, res, changes_out, lastid_out);
     if (s->kind == ST_NOOP) { db->last_changes = 0; return 1; }
+    if (s->kind == ST_PRAGMA) return sq_exec_pragma(vm, db, s, res);
+    if (s->kind == ST_CREATE_INDEX) {
+        if (!s->table || !s->alias) { sq_throw_sql(vm, "syntax error"); return 0; }
+        SqIndex *ex = sq_find_index(db, s->table);
+        if (ex) {
+            if (s->if_not_exists) { db->last_changes = 0; return 1; }
+            char m[220]; snprintf(m, sizeof(m), "index %s already exists", s->table); sq_throw_sql(vm, m); return 0;
+        }
+        SqTable *t = sq_find_table(db, s->alias);
+        if (!t) { char m[220]; snprintf(m, sizeof(m), "no such table: main.%s", s->alias); sq_throw_sql(vm, m); return 0; }
+        for (int k = 0; k < s->nvcols; k++) {
+            if (sq_table_col(t, s->vcols[k]) < 0) {
+                char m[220]; snprintf(m, sizeof(m), "no such column: %s", s->vcols[k]); sq_throw_sql(vm, m); return 0;
+            }
+        }
+        if (s->idx_unique && s->nvcols > 0) {
+            SqIndex tmpix; memset(&tmpix, 0, sizeof(tmpix));
+            tmpix.table = t->name; tmpix.unique = 1; tmpix.cols = s->vcols; tmpix.ncols = s->nvcols;
+            for (int r = 0; r < t->nrow; r++) {
+                for (int q = r + 1; q < t->nrow; q++) {
+                    if (sq_index_dup_row(t, &tmpix, t->rows[r], t->rows[q])) {
+                        Buf b; buf_init(&b); buf_append(&b, "UNIQUE constraint failed: ");
+                        for (int k = 0; k < s->nvcols; k++) { if (k) buf_append(&b, ", "); buf_append(&b, t->name); buf_putc(&b, '.'); buf_append(&b, s->vcols[k]); }
+                        char *msg = buf_take(&b); sq_throw_sql(vm, msg ? msg : "UNIQUE constraint failed"); free(msg); return 0;
+                    }
+                }
+            }
+        }
+        if (db->nindexes + 1 > db->indexcap) {
+            db->indexcap = db->indexcap ? db->indexcap * 2 : 8;
+            db->indexes = (SqIndex *)xrealloc(db->indexes, sizeof(SqIndex) * (size_t)db->indexcap);
+        }
+        SqIndex *ix = &db->indexes[db->nindexes++];
+        memset(ix, 0, sizeof(*ix));
+        ix->name = xstrdup(s->table); ix->table = xstrdup(s->alias);
+        ix->unique = s->idx_unique; ix->partial = s->idx_partial; ix->ncols = s->nvcols;
+        if (ix->ncols > 0) {
+            ix->cols = (char **)xmalloc(sizeof(char *) * (size_t)ix->ncols);
+            for (int k = 0; k < ix->ncols; k++) ix->cols[k] = xstrdup(s->vcols[k]);
+        }
+        db->schema_version++; db->last_changes = 0;
+        return 1;
+    }
+    if (s->kind == ST_DROP_INDEX) {
+        if (!s->table) { sq_throw_sql(vm, "syntax error"); return 0; }
+        int ii = -1;
+        for (int i = 0; i < db->nindexes; i++) if (db->indexes[i].name && !strcasecmp(db->indexes[i].name, s->table)) { ii = i; break; }
+        if (ii < 0) {
+            if (s->if_exists) { db->last_changes = 0; return 1; }
+            char m[220]; snprintf(m, sizeof(m), "no such index: %s", s->table); sq_throw_sql(vm, m); return 0;
+        }
+        free(db->indexes[ii].name); free(db->indexes[ii].table);
+        for (int c = 0; c < db->indexes[ii].ncols; c++) free(db->indexes[ii].cols[c]);
+        free(db->indexes[ii].cols);
+        for (int i = ii; i + 1 < db->nindexes; i++) db->indexes[i] = db->indexes[i + 1];
+        db->nindexes--; db->schema_version++; db->last_changes = 0;
+        return 1;
+    }
+    if (s->kind == ST_CREATE_VIEW) {
+        if (!s->table || !s->view_query) { sq_throw_sql(vm, "syntax error"); return 0; }
+        if (sq_find_table(db, s->table)) {
+            char m[220]; snprintf(m, sizeof(m), "table %s already exists", s->table); sq_throw_sql(vm, m); return 0;
+        }
+        SqView *exist = sq_find_view(db, s->table);
+        if (exist) {
+            if (s->if_not_exists) { db->last_changes = 0; return 1; }
+            char m[220]; snprintf(m, sizeof(m), "view %s already exists", s->table); sq_throw_sql(vm, m); return 0;
+        }
+        if (db->nviews + 1 > db->viewcap) {
+            db->viewcap = db->viewcap ? db->viewcap * 2 : 8;
+            db->views = (SqView *)xrealloc(db->views, sizeof(SqView) * (size_t)db->viewcap);
+        }
+        SqView *v = &db->views[db->nviews++];
+        memset(v, 0, sizeof(*v));
+        v->name = xstrdup(s->table); v->query = s->view_query; s->view_query = NULL;
+        v->ncols = s->nvcols;
+        if (v->ncols > 0) {
+            v->cols = (char **)xmalloc(sizeof(char *) * (size_t)v->ncols);
+            for (int i = 0; i < v->ncols; i++) v->cols[i] = xstrdup(s->vcols[i]);
+        }
+        db->schema_version++;
+        db->last_changes = 0;
+        return 1;
+    }
+    if (s->kind == ST_DROP_VIEW) {
+        if (!s->table) { sq_throw_sql(vm, "syntax error"); return 0; }
+        if (sq_find_table(db, s->table)) {
+            char m[220]; snprintf(m, sizeof(m), "use DROP TABLE to delete table %s", s->table); sq_throw_sql(vm, m); return 0;
+        }
+        int vi = -1;
+        for (int i = 0; i < db->nviews; i++) if (db->views[i].name && !strcasecmp(db->views[i].name, s->table)) { vi = i; break; }
+        if (vi < 0) {
+            if (s->if_exists) { db->last_changes = 0; return 1; }
+            char m[220]; snprintf(m, sizeof(m), "no such view: %s", s->table); sq_throw_sql(vm, m); return 0;
+        }
+        free(db->views[vi].name);
+        for (int c = 0; c < db->views[vi].ncols; c++) free(db->views[vi].cols[c]);
+        free(db->views[vi].cols);
+        if (db->views[vi].query) sq_stmt_free(db->views[vi].query);
+        for (int i = vi; i + 1 < db->nviews; i++) db->views[i] = db->views[i + 1];
+        db->nviews--;
+        db->schema_version++;
+        db->last_changes = 0;
+        return 1;
+    }
     if (s->kind == ST_BEGIN) {
         if (db->tx) { sq_throw_sql(vm, "cannot start a transaction within a transaction"); return 0; }
         db->snap = sq_tables_clone(db->tables, db->ntables); db->nsnap = db->ntables; db->tx = 1;
@@ -4984,10 +5566,15 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
     if (s->kind == ST_DROP_TABLE) {
         if (!s->table) { sq_throw_sql(vm, "syntax error"); return 0; }
         if (!sq_find_table(db, s->table)) {
+            if (sq_find_view(db, s->table)) {
+                char m[220]; snprintf(m, sizeof(m), "use DROP VIEW to delete view %s", s->table); sq_throw_sql(vm, m); return 0;
+            }
             if (s->if_exists) { db->last_changes = 0; return 1; }
             char m[220]; snprintf(m, sizeof(m), "no such table: %s", s->table); sq_throw_sql(vm, m); return 0;
         }
+        sq_remove_indexes_for_table(db, s->table);
         sq_db_remove_table(db, s->table);
+        db->schema_version++;
         db->last_changes = 0;
         if (!db->tx) sq_db_save(db);
         return 1;
@@ -5064,7 +5651,7 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
     if (s->kind == ST_INSERT) {
         if (!s->table) { sq_throw_sql(vm, "syntax error"); return 0; }
         SqTable *t = sq_find_table(db, s->table);
-        if (!t) { char m[220]; snprintf(m, sizeof(m), "no such table: %s", s->table); sq_throw_sql(vm, m); return 0; }
+        if (!t) return sq_dml_table_missing(vm, db, s->table);
         int *target = NULL; int nt = 0;
         if (s->nic > 0) {
             target = (int *)xmalloc(sizeof(int) * (size_t)s->nic);
@@ -5146,6 +5733,34 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
                     if (allmatch) { conflict = r; which = sq_table_col(t, s->upsert_cols[0]); }
                 }
             } else conflict = sq_row_conflict(t, -1, vals, &which);
+            if (conflict < 0 && db->nindexes > 0) {
+                SqRow cr; memset(&cr, 0, sizeof(cr)); cr.vals = vals;
+                if (!sq_check_unique_indexes(vm, db, t, &cr, -1, &which)) {
+                    char *um = sq_unique_index_error(t, db, &cr, -1);
+                    conflict = -2; /* handled below using unique error */
+                    if (!s->or_ignore && !s->or_replace && !s->has_upsert) {
+                        sq_throw_sql(vm, um ? um : "UNIQUE constraint failed");
+                        free(um); for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); free(target); { if (has_insel) sq_result_free(&insel); return 0; }
+                    }
+                    if (s->or_replace) {
+                        /* replace conflicting row(s) for unique index */
+                        for (int ii = 0; ii < db->nindexes; ii++) {
+                            SqIndex *ix = &db->indexes[ii];
+                            if (!ix->unique || ix->partial || strcasecmp(ix->table, t->name)) continue;
+                            for (int r = 0; r < t->nrow; ) {
+                                if (t->rows[r] && sq_index_dup_row(t, ix, &cr, t->rows[r])) { sq_row_unlink(t, r); } else r++;
+                            }
+                        }
+                        conflict = -1;
+                    } else if (s->or_ignore || (s->has_upsert && s->upsert_nothing)) {
+                        conflict = -1;
+                    } else {
+                        sq_throw_sql(vm, um ? um : "UNIQUE constraint failed");
+                        free(um); for (int k = 0; k < t->ncol; k++) sqval_free(&vals[k]); free(vals); free(target); { if (has_insel) sq_result_free(&insel); return 0; }
+                    }
+                    free(um);
+                }
+            }
             if (conflict >= 0) {
                 if (s->has_upsert) {
                     if (s->upsert_nothing) { for (int ci = 0; ci < t->ncol; ci++) sqval_free(&vals[ci]); free(vals); continue; }
@@ -5197,7 +5812,7 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
     if (s->kind == ST_UPDATE) {
         if (!s->table) { sq_throw_sql(vm, "syntax error"); return 0; }
         SqTable *t = sq_find_table(db, s->table);
-        if (!t) { char m[220]; snprintf(m, sizeof(m), "no such table: %s", s->table); sq_throw_sql(vm, m); return 0; }
+        if (!t) return sq_dml_table_missing(vm, db, s->table);
         int *tcols = (int *)xmalloc(sizeof(int) * (size_t)(s->nset ? s->nset : 1));
         for (int i = 0; i < s->nset; i++) {
             int ci = sq_table_col(t, s->set_cols[i]);
@@ -5222,6 +5837,19 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
                 if (s->where) { SqVal w; if (!sq_eval(&ctx, s->where, &w)) { free(tcols); return 0; } int tr = sqval_truth(&w); sqval_free(&w); if (!tr) continue; }
                 SqVal *nv = (SqVal *)xmalloc(sizeof(SqVal) * (size_t)(s->nset ? s->nset : 1));
                 for (int i = 0; i < s->nset; i++) { if (!sq_eval(&ctx, s->set_exprs[i], &nv[i])) { for (int k = 0; k < i; k++) sqval_free(&nv[k]); free(nv); free(tcols); return 0; } }
+                if (db->nindexes > 0) {
+                    SqRow cand; memset(&cand, 0, sizeof(cand));
+                    cand.vals = (SqVal *)xmalloc(sizeof(SqVal) * (size_t)(t->ncol ? t->ncol : 1));
+                    for (int k = 0; k < t->ncol; k++) { memset(&cand.vals[k], 0, sizeof(SqVal)); sqval_copy(&cand.vals[k], &row->vals[k]); }
+                    for (int i = 0; i < s->nset; i++) { int ci = tcols[i]; sqval_free(&cand.vals[ci]); sqval_copy(&cand.vals[ci], &nv[i]); sq_affinity(t->cols[ci].type, &cand.vals[ci]); }
+                    char *um = sq_unique_index_error(t, db, &cand, ri);
+                    if (um) {
+                        sq_throw_sql(vm, um); free(um);
+                        for (int k = 0; k < t->ncol; k++) sqval_free(&cand.vals[k]); free(cand.vals);
+                        for (int i = 0; i < s->nset; i++) sqval_free(&nv[i]); free(nv); free(tcols); return 0;
+                    }
+                    for (int k = 0; k < t->ncol; k++) sqval_free(&cand.vals[k]); free(cand.vals);
+                }
                 for (int i = 0; i < s->nset; i++) { int ci = tcols[i]; sqval_free(&row->vals[ci]); row->vals[ci] = nv[i]; sq_affinity(t->cols[ci].type, &row->vals[ci]); }
                 free(nv); changes++;
                 if (s->returning) { SqEval rctx = ctx; rctx.prefer_target = 1; if (!sq_ret_row(&rctx, t, s, res)) { free(tcols); return 0; } }
@@ -5289,7 +5917,7 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
     if (s->kind == ST_DELETE) {
         if (!s->table) { sq_throw_sql(vm, "syntax error"); return 0; }
         SqTable *t = sq_find_table(db, s->table);
-        if (!t) { char m[220]; snprintf(m, sizeof(m), "no such table: %s", s->table); sq_throw_sql(vm, m); return 0; }
+        if (!t) return sq_dml_table_missing(vm, db, s->table);
         ctx.table = t; ctx.alias = s->alias;
         if (s->returning) sq_ret_init(t, s, res);
         long long changes = 0; int out = 0;
@@ -5318,7 +5946,62 @@ static int sq_exec_stmt(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res
         return sq_bind_finish(vm, bind);
     }
     if (s->kind == ST_SELECT) {
-        if (!sq_exec_select(vm, db, s, bind, res)) return 0;
+        SqStmt tmp = *s;
+        SqJoin *jcopy = NULL;
+        char *temps[24]; int ntemps = 0;
+        char *alloc_table = NULL;
+        char **alloc_join_tables = NULL;
+        int fail = 0;
+        if (s->table) {
+            SqTable *mt = sq_find_table(db, s->table);
+            if (!mt) {
+                SqView *v = sq_find_view(db, s->table);
+                if (v) {
+                    char tn[96];
+                    if (ntemps >= 24 || !sq_view_materialize(vm, db, v, tn, &g_sq_view_seq)) fail = 1;
+                    else {
+                        temps[ntemps++] = xstrdup(tn);
+                        alloc_table = xstrdup(tn);
+                        tmp.table = alloc_table;
+                        if (!s->alias) tmp.alias = s->table;
+                    }
+                }
+            }
+        }
+        if (!fail && s->njoins > 0) {
+            jcopy = (SqJoin *)xmalloc(sizeof(SqJoin) * (size_t)s->njoins);
+            memcpy(jcopy, s->joins, sizeof(SqJoin) * (size_t)s->njoins);
+            tmp.joins = jcopy;
+            alloc_join_tables = (char **)sq_calloc((size_t)s->njoins, sizeof(char *));
+            for (int ji = 0; ji < s->njoins && !fail; ji++) {
+                SqTable *jt = sq_find_table(db, jcopy[ji].table);
+                if (!jt) {
+                    SqView *v = sq_find_view(db, jcopy[ji].table);
+                    if (v) {
+                        char tn[96];
+                        int seq = g_sq_view_seq;
+                        if (ntemps >= 24 || !sq_view_materialize(vm, db, v, tn, &seq)) fail = 1;
+                        else {
+                            g_sq_view_seq = seq;
+                            temps[ntemps++] = xstrdup(tn);
+                            alloc_join_tables[ji] = xstrdup(tn);
+                            if (!jcopy[ji].alias) jcopy[ji].alias = jcopy[ji].table;
+                            jcopy[ji].table = alloc_join_tables[ji];
+                        }
+                    }
+                }
+            }
+        }
+        if (fail) {
+            free(alloc_table); if (jcopy) { for (int ji = 0; ji < s->njoins; ji++) free(alloc_join_tables[ji]); free(alloc_join_tables); free(jcopy); }
+            for (int ti = 0; ti < ntemps; ti++) { sq_db_remove_table(db, temps[ti]); free(temps[ti]); }
+            return 0;
+        }
+        int rc = sq_exec_select(vm, db, &tmp, bind, res);
+        free(alloc_table);
+        if (jcopy) { for (int ji = 0; ji < s->njoins; ji++) free(alloc_join_tables[ji]); free(alloc_join_tables); free(jcopy); }
+        for (int ti = 0; ti < ntemps; ti++) { sq_db_remove_table(db, temps[ti]); free(temps[ti]); }
+        if (!rc) return 0;
         if (!sq_bind_finish(vm, bind)) return 0;
         return 1;
     }
@@ -5559,7 +6242,7 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
             else if (ov.t != V_UNDEF) do_open = value_to_bool(ov);
         }
         SqDb *db = (SqDb *)xmalloc(sizeof(SqDb)); memset(db, 0, sizeof(*db));
-        db->path = path; db->open = 0; db->tx = 0;
+        db->path = path; db->open = 0; db->tx = 0; db->foreign_keys = 1;
         if (do_open) {
             if (path[0] && strcmp(path, ":memory:")) {
                 if (!sq_db_load(db)) { sq_db_free(db); sq_throw_sql(vm, "file is not a database"); return v_undef(); }
@@ -5604,6 +6287,8 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
             sq_tables_free(db->tables, db->ntables); db->tables = NULL; db->ntables = 0; db->cap = 0;
             sq_tables_free(db->snap, db->nsnap); db->snap = NULL; db->nsnap = 0;
             sq_func_free(db->funcs); db->funcs = NULL;
+            sq_db_clear_views(db);
+            sq_db_clear_indexes(db);
             db->open = 0; return v_undef();
         }
         if (mode == 15103) { /* prepare */
