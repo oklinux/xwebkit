@@ -5549,7 +5549,7 @@
 
 ## w340: node:sqlite UPDATE FROM 派生子查询与 JOIN、LIMIT 负值语义、数字下划线字面量、OR IGNORE 跳过 RETURNING 修正
 
-- `src/node_sqlite.inc.c` 14469→14616（+147）：
+- `src/node_sqlite.inc.c` 14469→14634（+165）：
   - `UPDATE ... FROM` 支持派生子查询源：解析 `FROM (SELECT/VALUES/WITH ...) [AS] alias`，`SqStmt` 新增与 `from_tables`/`from_aliases` 平行的 `from_queries`，语句释放同步清理；执行时先用 `sq_exec_stmt` 求值子查询结果并以 `sq_cte_define_table` 物化为临时 `SqTable`（保留 `VALUES` 的 `column1`… 列名），并入现有 `foff`/源偏移组合与 `RETURNING`/约束/触发器全链路，在所有退出路径释放临时表（成功与错误路径共 16 处清理）。
   - `UPDATE ... FROM` 支持 `JOIN`/`INNER JOIN`/`CROSS JOIN` 源及 `ON` 条件：新增 `from_joins` 平行表达式数组，支持派生表或普通表连续 JOIN、多 JOIN、逗号与 JOIN 混用；执行组合行时先求值各 JOIN `ON` 再应用 `WHERE`；内连接等价于笛卡尔组合叠加 ON 谓词。
   - `UPDATE ... FROM` 源列预处理校验：新增 `sq_update_check_expr_cols()` 递归检查 SET 表达式、`WHERE`、JOIN `ON` 与 `RETURNING` 中列引用（跳过子查询内部作用域并保留运行期校验），对目标表列/别名、普通表源与派生子查询列（含 rowid 伪列）解析，未知限定列或未限定列提前报 `no such column: [q.]col`，零匹配行时也能检出（修复 `SET c=u.c` / `y.nope` 静默通过）。
