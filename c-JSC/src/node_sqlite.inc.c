@@ -197,6 +197,16 @@ typedef struct {
     int on_update, on_delete;
     int deferrable, initially_deferred;
 } SqFK;
+/* FTS5 tokenizer configuration (unicode61 / ascii / trigram / porter). */
+#define SQ_FTS_CAT_COUNT 30
+#define SQ_FTS_CAT_DEFAULT (((1u << 11) - 1u) | (1u << 28))
+typedef struct {
+    int porter, trigram, trigram_cs, trigram_rd;
+    int ascii, rd, has_cats;
+    unsigned cat_mask;
+    unsigned tchars[32], seps[32];
+    int ntchars, nseps;
+} SqFtsCfg;
 typedef struct {
     char *name;
     int ncol;
@@ -220,6 +230,12 @@ typedef struct {
     int fts_trigram;
     int fts_trigram_cs;
     int fts_trigram_rd;
+    int fts_ascii;
+    int fts_rd;
+    int fts_has_cats;
+    unsigned fts_cat_mask;
+    unsigned fts_tchars[32], fts_seps[32];
+    int n_fts_tchars, n_fts_seps;
     unsigned long long fts_unidx;
     int vocab;
     char *vocab_target;
@@ -379,7 +395,7 @@ static SqTable *sq_table_clone(const SqTable *t) {
     memset(n, 0, sizeof(*n));
     n->name = xstrdup(t->name); n->ncol = t->ncol; n->seq = t->seq;
     n->sql = t->sql ? xstrdup(t->sql) : NULL; n->order = t->order; n->temp = t->temp;
-    n->wr = t->wr; n->strict = t->strict; n->fts = t->fts; n->fts_porter = t->fts_porter; n->fts_trigram = t->fts_trigram; n->fts_trigram_cs = t->fts_trigram_cs; n->fts_trigram_rd = t->fts_trigram_rd; n->fts_unidx = t->fts_unidx;
+    n->wr = t->wr; n->strict = t->strict; n->fts = t->fts; n->fts_porter = t->fts_porter; n->fts_trigram = t->fts_trigram; n->fts_trigram_cs = t->fts_trigram_cs; n->fts_trigram_rd = t->fts_trigram_rd; n->fts_ascii = t->fts_ascii; n->fts_rd = t->fts_rd; n->fts_has_cats = t->fts_has_cats; n->fts_cat_mask = t->fts_cat_mask; memcpy(n->fts_tchars, t->fts_tchars, sizeof(n->fts_tchars)); memcpy(n->fts_seps, t->fts_seps, sizeof(n->fts_seps)); n->n_fts_tchars = t->n_fts_tchars; n->n_fts_seps = t->n_fts_seps; n->fts_unidx = t->fts_unidx;
     n->vocab = t->vocab; n->vocab_target = t->vocab_target ? xstrdup(t->vocab_target) : NULL; n->vocab_mode = t->vocab_mode ? xstrdup(t->vocab_mode) : NULL;
     n->cols = (SqCol *)xmalloc(sizeof(SqCol) * (size_t)(n->ncol ? n->ncol : 1));
     memset(n->cols, 0, sizeof(SqCol) * (size_t)(n->ncol ? n->ncol : 1));
@@ -1757,6 +1773,12 @@ typedef struct SqStmt {
     int fts_trigram;
     int fts_trigram_cs;
     int fts_trigram_rd;
+    int fts_ascii;
+    int fts_rd;
+    int fts_has_cats;
+    unsigned fts_cat_mask;
+    unsigned fts_tchars[32], fts_seps[32];
+    int n_fts_tchars, n_fts_seps;
     int create_vocab;
     char *vocab_target;
     char *vocab_mode;
@@ -1792,6 +1814,152 @@ typedef struct {
 static SqTok *sq_cur(SqParser *p) { return p->pos < p->tl.n ? &p->tl.t[p->pos] : &p->tl.t[p->tl.n - 1]; }
 static SqTok *sq_peek(SqParser *p, int off) { int i = p->pos + off; return i < p->tl.n ? &p->tl.t[i] : &p->tl.t[p->tl.n - 1]; }
 static void sq_perr(SqParser *p, const char *msg) { if (!p->err) { p->err = 1; snprintf(p->errmsg, sizeof(p->errmsg), "%s", msg); } }
+static const char *sq_fts_cat_names[SQ_FTS_CAT_COUNT] = {
+    "Lu","Ll","Lt","Lm","Lo","Mn","Mc","Me","Nd","Nl","No",
+    "Pc","Pd","Ps","Pe","Pi","Pf","Po","Sm","Sc","Sk","So",
+    "Zs","Zl","Zp","Cc","Cf","Cs","Co","Cn"
+};
+static int sq_fts_cat_pattern(const char *nm, unsigned *bits) {
+    int n = (int)strlen(nm);
+    if (n == 2 && nm[1] == '*') {
+        switch (nm[0]) {
+        case 'L': *bits = (1u << 5) - 1u; return 1;
+        case 'M': *bits = ((1u << 3) - 1u) << 5; return 1;
+        case 'N': *bits = ((1u << 3) - 1u) << 8; return 1;
+        case 'P': *bits = ((1u << 7) - 1u) << 11; return 1;
+        case 'S': *bits = ((1u << 4) - 1u) << 18; return 1;
+        case 'Z': *bits = ((1u << 3) - 1u) << 22; return 1;
+        case 'C': *bits = ((1u << 5) - 1u) << 25; return 1;
+        }
+        return 0;
+    }
+    if (n == 2 && nm[0] == 'L' && nm[1] == 'C') { *bits = 7u; return 1; }
+    if (n == 2) {
+        for (int i = 0; i < SQ_FTS_CAT_COUNT; i++) {
+            if (nm[0] == sq_fts_cat_names[i][0] && nm[1] == sq_fts_cat_names[i][1]) { *bits = 1u << i; return 1; }
+        }
+    }
+    return 0;
+}
+static int sq_fts_cfg_next(const char **pp, char *out, int outsz) {
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (!*p) return 0;
+    int n = 0;
+    if (*p == '\'') {
+        p++;
+        while (*p) {
+            if (*p == '\'') {
+                if (p[1] == '\'') { if (n + 1 < outsz) out[n++] = '\''; p += 2; continue; }
+                p++; break;
+            }
+            if (n + 1 < outsz) out[n++] = *p;
+            p++;
+        }
+    } else {
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+            if (n + 1 < outsz) out[n++] = *p;
+            p++;
+        }
+    }
+    out[n] = 0; *pp = p; return 1;
+}
+static int sq_fts_cfg_parse(const char *cfg, SqFtsCfg *c, char *emsg, int esz) {
+    memset(c, 0, sizeof(*c));
+    c->rd = 1; c->cat_mask = SQ_FTS_CAT_DEFAULT;
+    const char *p = cfg ? cfg : "";
+    char tok[256];
+    int seen = 0;
+    while (sq_fts_cfg_next(&p, tok, (int)sizeof(tok))) {
+        if (!strcasecmp(tok, "porter")) { c->porter = 1; continue; }
+        if (!seen) {
+            seen = 1;
+            if (!strcasecmp(tok, "unicode61")) { c->ascii = 0; continue; }
+            if (!strcasecmp(tok, "ascii")) { c->ascii = 1; continue; }
+            if (!strcasecmp(tok, "trigram")) { c->trigram = 1; continue; }
+            snprintf(emsg, (size_t)esz, "no such tokenizer: %s", tok);
+            return 0;
+        }
+        if (!strcasecmp(tok, "unicode61") && !c->ascii && !c->trigram) continue;
+        if (!strcasecmp(tok, "ascii") && c->ascii && !c->trigram) continue;
+        if (strchr(tok, '=') != NULL) { snprintf(emsg, (size_t)esz, "parse error in tokenize directive"); return 0; }
+        if (c->trigram) {
+            if (!strcasecmp(tok, "case_sensitive") || !strcasecmp(tok, "remove_diacritics")) {
+                int iscs = !strcasecmp(tok, "case_sensitive");
+                char val[64];
+                if (!sq_fts_cfg_next(&p, val, (int)sizeof(val))) { snprintf(emsg, (size_t)esz, "parse error in tokenize directive"); return 0; }
+                char *ep = NULL; long iv = strtol(val, &ep, 10);
+                if (val[0] == 0 || (ep && *ep) || iv < 0 || iv > (iscs ? 1 : 2)) {
+                    snprintf(emsg, (size_t)esz, "error in tokenizer constructor"); return 0;
+                }
+                if (iscs) c->trigram_cs = (int)iv; else c->trigram_rd = (int)iv;
+                continue;
+            }
+            snprintf(emsg, (size_t)esz, "error in tokenizer constructor");
+            return 0;
+        }
+        if (!strcasecmp(tok, "remove_diacritics")) {
+            if (c->ascii) { snprintf(emsg, (size_t)esz, "error in tokenizer constructor"); return 0; }
+            char val[64];
+            if (!sq_fts_cfg_next(&p, val, (int)sizeof(val))) { snprintf(emsg, (size_t)esz, "parse error in tokenize directive"); return 0; }
+            char *ep = NULL; long iv = strtol(val, &ep, 10);
+            if (val[0] == 0 || (ep && *ep) || iv < 0 || iv > 2) { snprintf(emsg, (size_t)esz, "error in tokenizer constructor"); return 0; }
+            c->rd = (int)iv; continue;
+        }
+        if (!strcasecmp(tok, "tokenchars")) {
+            char val[256];
+            if (!sq_fts_cfg_next(&p, val, (int)sizeof(val))) { snprintf(emsg, (size_t)esz, "parse error in tokenize directive"); return 0; }
+            size_t vi = 0, vl = strlen(val);
+            while (vi < vl) {
+                unsigned cp = 0; size_t used = 1;
+                if (!string_decode_wtf8((const unsigned char *)val + vi, vl - vi, &cp, &used)) { cp = (unsigned char)val[vi]; used = 1; }
+                if (c->ascii && cp >= 0x80u) { snprintf(emsg, (size_t)esz, "error in tokenizer constructor"); return 0; }
+                if (cp) {
+                    for (int i = 0; i < c->nseps; i++) if (c->seps[i] == cp) { for (int j = i + 1; j < c->nseps; j++) c->seps[j - 1] = c->seps[j]; c->nseps--; break; }
+                    int dup = 0; for (int i = 0; i < c->ntchars; i++) if (c->tchars[i] == cp) dup = 1;
+                    if (!dup && c->ntchars < 32) c->tchars[c->ntchars++] = cp;
+                }
+                vi += used;
+            }
+            continue;
+        }
+        if (!strcasecmp(tok, "separators")) {
+            char val[256];
+            if (!sq_fts_cfg_next(&p, val, (int)sizeof(val))) { snprintf(emsg, (size_t)esz, "parse error in tokenize directive"); return 0; }
+            size_t vi = 0, vl = strlen(val);
+            while (vi < vl) {
+                unsigned cp = 0; size_t used = 1;
+                if (!string_decode_wtf8((const unsigned char *)val + vi, vl - vi, &cp, &used)) { cp = (unsigned char)val[vi]; used = 1; }
+                if (c->ascii && cp >= 0x80u) { snprintf(emsg, (size_t)esz, "error in tokenizer constructor"); return 0; }
+                for (int i = 0; i < c->ntchars; i++) if (c->tchars[i] == cp) { for (int j = i + 1; j < c->ntchars; j++) c->tchars[j - 1] = c->tchars[j]; c->ntchars--; break; }
+                int dup = 0; for (int i = 0; i < c->nseps; i++) if (c->seps[i] == cp) dup = 1;
+                if (!dup && c->nseps < 32) c->seps[c->nseps++] = cp;
+                vi += used;
+            }
+            continue;
+        }
+        if (!strcasecmp(tok, "categories")) {
+            if (c->ascii) { snprintf(emsg, (size_t)esz, "error in tokenizer constructor"); return 0; }
+            char val[256];
+            if (!sq_fts_cfg_next(&p, val, (int)sizeof(val))) { snprintf(emsg, (size_t)esz, "parse error in tokenize directive"); return 0; }
+            unsigned mask = 0; char *q = val;
+            while (*q) {
+                while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+                if (!*q) break;
+                char nm[16]; int ni = 0;
+                while (*q && *q != ' ' && *q != '\t' && *q != '\r' && *q != '\n') { if (ni < 15) nm[ni++] = *q; q++; }
+                nm[ni] = 0; unsigned b = 0;
+                if (!sq_fts_cat_pattern(nm, &b)) { snprintf(emsg, (size_t)esz, "error in tokenizer constructor"); return 0; }
+                mask |= b;
+            }
+            c->has_cats = 1; c->cat_mask = mask; continue;
+        }
+        snprintf(emsg, (size_t)esz, "error in tokenizer constructor");
+        return 0;
+    }
+    if (!seen) { snprintf(emsg, (size_t)esz, "error in tokenizer constructor"); return 0; }
+    return 1;
+}
 static SqTok *sq_next(SqParser *p) { SqTok *t = sq_cur(p); if (p->pos < p->tl.n - 1) p->pos++; return t; }
 static int sq_is_kw(SqTok *t, const char *kw) { return t && t->kind == SQ_TK_ID && t->s && !strcasecmp(t->s, kw); }
 static int sq_accept_kw(SqParser *p, const char *kw) { if (sq_is_kw(sq_cur(p), kw)) { sq_next(p); return 1; } return 0; }
@@ -2347,7 +2515,7 @@ static int sq_parse_fk_tail(SqParser *p, SqFKDef *f) {
     return 1;
 }
 static SqStmt *sq_stmt_new(int kind) {
-    SqStmt *s = (SqStmt *)xmalloc(sizeof(SqStmt)); memset(s, 0, sizeof(*s)); s->kind = kind; s->auto_col = -1; return s;
+    SqStmt *s = (SqStmt *)xmalloc(sizeof(SqStmt)); memset(s, 0, sizeof(*s)); s->kind = kind; s->auto_col = -1; s->fts_rd = 1; s->fts_cat_mask = SQ_FTS_CAT_DEFAULT; return s;
 }
 static SqConsDef *sq_stmt_add_cons(SqStmt *s, int is_pk) {
     if (s->npcons + 1 > s->pconscap) {
@@ -3117,14 +3285,16 @@ static SqStmt *sq_parse_stmt(SqParser *p) {
                         if (s->create_fts && sq_cur(p)->kind == SQ_TK_ID && sq_cur(p)->s && !strcasecmp(sq_cur(p)->s, "tokenize") && sq_is_ch(sq_peek(p,1), "=")) {
                             sq_next(p); sq_next(p);
                             if ((sq_cur(p)->kind == SQ_TK_STR || sq_cur(p)->kind == SQ_TK_ID) && sq_cur(p)->s) {
-                                if (strcasestr(sq_cur(p)->s, "porter")) s->fts_porter = 1;
-                                if (strcasestr(sq_cur(p)->s, "trigram")) {
-                                    s->fts_trigram = 1;
-                                    const char *tv = sq_cur(p)->s;
-                                    const char *q = strcasestr(tv, "case_sensitive");
-                                    if (q) { q += strlen("case_sensitive"); while (*q == ' ' || *q == '=' || *q == '\t') q++; s->fts_trigram_cs = isdigit((unsigned char)*q) ? atoi(q) : 1; }
-                                    q = strcasestr(tv, "remove_diacritics");
-                                    if (q) { q += strlen("remove_diacritics"); while (*q == ' ' || *q == '=' || *q == '\t') q++; s->fts_trigram_rd = isdigit((unsigned char)*q) ? atoi(q) : 1; }
+                                SqFtsCfg cfg; char em[160] = "";
+                                if (!sq_fts_cfg_parse(sq_cur(p)->s, &cfg, em, (int)sizeof(em))) {
+                                    sq_perr(p, em[0] ? em : "error in tokenizer constructor");
+                                } else {
+                                    s->fts_porter = cfg.porter; s->fts_trigram = cfg.trigram;
+                                    s->fts_trigram_cs = cfg.trigram_cs; s->fts_trigram_rd = cfg.trigram_rd;
+                                    s->fts_ascii = cfg.ascii; s->fts_rd = cfg.rd; s->fts_has_cats = cfg.has_cats; s->fts_cat_mask = cfg.cat_mask;
+                                    memcpy(s->fts_tchars, cfg.tchars, sizeof(s->fts_tchars));
+                                    memcpy(s->fts_seps, cfg.seps, sizeof(s->fts_seps));
+                                    s->n_fts_tchars = cfg.ntchars; s->n_fts_seps = cfg.nseps;
                                 }
                                 sq_next(p);
                             }
@@ -5311,11 +5481,26 @@ static int g_sq_fts_porter = 0;
 static int g_sq_fts_trigram = 0;
 static int g_sq_fts_trigram_cs = 0;
 static int g_sq_fts_trigram_rd = 0;
+static int g_sq_fts_ascii = 0;
+static int g_sq_fts_rd = 1;
+static int g_sq_fts_has_cats = 0;
+static unsigned g_sq_fts_cat_mask = SQ_FTS_CAT_DEFAULT;
+static unsigned g_sq_fts_tchars[32], g_sq_fts_seps[32];
+static int g_sq_fts_ntchars = 0, g_sq_fts_nseps = 0;
 static void sq_fts_set_tokenizer(const SqTable *t) {
     g_sq_fts_porter = (t && t->fts_porter) ? 1 : 0;
     g_sq_fts_trigram = (t && t->fts_trigram) ? 1 : 0;
     g_sq_fts_trigram_cs = t ? t->fts_trigram_cs : 0;
     g_sq_fts_trigram_rd = t ? t->fts_trigram_rd : 0;
+    g_sq_fts_ascii = (t && t->fts_ascii) ? 1 : 0;
+    g_sq_fts_rd = t ? t->fts_rd : 1;
+    g_sq_fts_has_cats = (t && t->fts_has_cats) ? 1 : 0;
+    g_sq_fts_cat_mask = t ? t->fts_cat_mask : SQ_FTS_CAT_DEFAULT;
+    g_sq_fts_ntchars = (t && t->n_fts_tchars > 0) ? t->n_fts_tchars : 0;
+    g_sq_fts_nseps = (t && t->n_fts_seps > 0) ? t->n_fts_seps : 0;
+    memset(g_sq_fts_tchars, 0, sizeof(g_sq_fts_tchars)); memset(g_sq_fts_seps, 0, sizeof(g_sq_fts_seps));
+    if (g_sq_fts_ntchars > 0) memcpy(g_sq_fts_tchars, t->fts_tchars, sizeof(unsigned) * (size_t)g_sq_fts_ntchars);
+    if (g_sq_fts_nseps > 0) memcpy(g_sq_fts_seps, t->fts_seps, sizeof(unsigned) * (size_t)g_sq_fts_nseps);
 }
 static void sq_fts_reset_query(void) { g_sq_fts_q[0] = 0; g_sq_fts_tab = NULL; g_sq_fts_row = NULL; }
 static int sq_fts_split(const char *str, char out[][64], int maxw);
@@ -6846,10 +7031,23 @@ static int sq_fts_cp_isword(unsigned cp) {
     for (int i = 0; i < 9; i++) if (sq_fts_cp_has_prop(cp, cats[i])) return 1;
     return 0;
 }
+static int sq_fts_cp_cat_enabled(unsigned cp) {
+    for (int i = 0; i < SQ_FTS_CAT_COUNT; i++) {
+        if ((g_sq_fts_cat_mask & (1u << i)) && sq_fts_cp_has_prop(cp, sq_fts_cat_names[i])) return 1;
+    }
+    return 0;
+}
+static int sq_fts_cp_isword_cfg(unsigned cp) {
+    for (int i = 0; i < g_sq_fts_nseps; i++) if (g_sq_fts_seps[i] == cp) return 0;
+    for (int i = 0; i < g_sq_fts_ntchars; i++) if (g_sq_fts_tchars[i] == cp) return 1;
+    if (g_sq_fts_ascii) return cp >= 0x80u ? 1 : (isalnum((int)cp) != 0);
+    if (g_sq_fts_has_cats) return sq_fts_cp_cat_enabled(cp);
+    return sq_fts_cp_isword(cp);
+}
 static unsigned sq_fts_fold_cp(unsigned cp) {
     cp = rx_simple_fold(cp);
-    if (cp < 0x80u) return cp;
-    /* unicode61 remove_diacritics=1: strip combining accents from Latin letters. */
+    if (cp < 0x80u || g_sq_fts_rd <= 0) return cp;
+    /* unicode61 remove_diacritics: strip combining accents from Latin letters. */
     if (!((cp >= 0xC0u && cp <= 0x2FFu) || (cp >= 0x1E00u && cp <= 0x1EFFu))) return cp;
     for (int depth = 0; depth < 4; depth++) {
         const NormDecompEntry *e = norm_decomp_lookup(norm_canon_tbl, sizeof(norm_canon_tbl)/sizeof(norm_canon_tbl[0]), cp);
@@ -7058,8 +7256,50 @@ static int sq_fts_trigram_tokenize(const char *str, char out[][64], int *starts,
     free(cps); free(bos); free(beo);
     return n;
 }
+static int sq_fts_ascii_tokenize(const char *str, char out[][64], int *starts, int *ends, int maxw) {
+    int n = 0;
+    const char *p = str ? str : "";
+    size_t len = strlen(p);
+    int in_tok = 0, tl = 0, tstart = 0, tend = 0;
+    char tok[256];
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)p[i];
+        int is_sep = 0, is_tc = 0;
+        for (int k = 0; k < g_sq_fts_nseps; k++) if (g_sq_fts_seps[k] == c) is_sep = 1;
+        for (int k = 0; k < g_sq_fts_ntchars; k++) if (g_sq_fts_tchars[k] == c) is_tc = 1;
+        int word = (c >= 0x80u || isalnum((int)c)) != 0;
+        if (is_sep) word = 0; else if (is_tc) word = 1;
+        if (word) {
+            if (!in_tok) { in_tok = 1; tl = 0; tstart = (int)i; }
+            if (tl < 63) tok[tl++] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+            tend = (int)(i + 1);
+        } else if (in_tok) {
+            tok[tl] = 0;
+            if (tl > 0 && n < maxw) {
+                if (g_sq_fts_porter) tl = sq_porter_stem(tok);
+                memcpy(out[n], tok, (size_t)tl + 1);
+                if (starts) starts[n] = tstart;
+                if (ends) ends[n] = tend;
+                n++;
+            }
+            in_tok = 0; tl = 0;
+        }
+    }
+    if (in_tok) {
+        tok[tl] = 0;
+        if (tl > 0 && n < maxw) {
+            if (g_sq_fts_porter) tl = sq_porter_stem(tok);
+            memcpy(out[n], tok, (size_t)tl + 1);
+            if (starts) starts[n] = tstart;
+            if (ends) ends[n] = tend;
+            n++;
+        }
+    }
+    return n;
+}
 static int sq_fts_tokenize(const char *str, char out[][64], int *starts, int *ends, int maxw) {
     if (g_sq_fts_trigram) return sq_fts_trigram_tokenize(str, out, starts, ends, maxw);
+    if (g_sq_fts_ascii) return sq_fts_ascii_tokenize(str, out, starts, ends, maxw);
     int n = 0;
     const char *p = str ? str : "";
     size_t len = strlen(p), i = 0;
@@ -7069,13 +7309,18 @@ static int sq_fts_tokenize(const char *str, char out[][64], int *starts, int *en
         unsigned cp = 0; size_t used = 1;
         int ok = string_decode_wtf8((const unsigned char *)p + i, len - i, &cp, &used);
         if (!ok) { used = 1; cp = 0xFFFDu; }
-        if (ok && sq_fts_cp_isword(cp)) {
+        int is_sep = 0;
+        if (ok) for (int k = 0; k < g_sq_fts_nseps; k++) if (g_sq_fts_seps[k] == cp) { is_sep = 1; break; }
+        int is_mark = ok && cp >= 0x80u && (sq_fts_cp_has_prop(cp, "Mn") || sq_fts_cp_has_prop(cp, "Mc") || sq_fts_cp_has_prop(cp, "Me"));
+        if (ok && is_mark && in_tok && !is_sep) {
+            /* combining marks attach to the preceding token: kept verbatim with
+             * remove_diacritics=0, dropped (but spanned) with remove_diacritics>=1. */
+            if (g_sq_fts_rd == 0) sq_fts_append_cp(tok, &tl, 63, cp);
+            tend = (int)(i + used);
+        } else if (ok && sq_fts_cp_isword_cfg(cp) && !(is_mark && g_sq_fts_rd > 0)) {
             unsigned f = sq_fts_fold_cp(cp);
             if (!in_tok) { in_tok = 1; tl = 0; tstart = (int)i; }
             sq_fts_append_cp(tok, &tl, 63, f);
-            tend = (int)(i + used);
-        } else if (ok && in_tok && (sq_fts_cp_has_prop(cp, "Mn") || sq_fts_cp_has_prop(cp, "Mc") || sq_fts_cp_has_prop(cp, "Me"))) {
-            /* combining marks attach to the preceding token and are dropped */
             tend = (int)(i + used);
         } else {
             if (in_tok) {
@@ -8256,6 +8501,9 @@ static void sq_table_restore_fts(SqTable *t) {
     if (ast && !p.err && ast->create_fts && ast->cunidx) {
         t->fts_porter = ast->fts_porter;
         t->fts_trigram = ast->fts_trigram; t->fts_trigram_cs = ast->fts_trigram_cs; t->fts_trigram_rd = ast->fts_trigram_rd;
+        t->fts_ascii = ast->fts_ascii; t->fts_rd = ast->fts_rd; t->fts_has_cats = ast->fts_has_cats; t->fts_cat_mask = ast->fts_cat_mask;
+        memcpy(t->fts_tchars, ast->fts_tchars, sizeof(t->fts_tchars)); memcpy(t->fts_seps, ast->fts_seps, sizeof(t->fts_seps));
+        t->n_fts_tchars = ast->n_fts_tchars; t->n_fts_seps = ast->n_fts_seps;
         for (int i = 0; i < ast->ncols && i < 63; i++) if (ast->cunidx[i]) t->fts_unidx |= (1ULL << i);
     }
     if (!ast && p0) { }
@@ -11384,7 +11632,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
         SqTable *t = sq_add_table(db, s->table);
         t->sql = s->src_sql ? sq_norm_ddl_sql(s->src_sql) : NULL; t->order = ++db->schema_seq; t->temp = s->create_temp; if (t->temp) db->temp_used = 1;
         t->wr = s->create_without_rowid; t->strict = s->create_strict;
-        if (s->create_fts) { t->fts = 1; t->fts_porter = s->fts_porter; t->fts_trigram = s->fts_trigram; t->fts_trigram_cs = s->fts_trigram_cs; t->fts_trigram_rd = s->fts_trigram_rd; for (int fi = 0; fi < s->ncols && fi < 63; fi++) if (s->cunidx && s->cunidx[fi]) t->fts_unidx |= (1ULL << fi); }
+        if (s->create_fts) { t->fts = 1; t->fts_porter = s->fts_porter; t->fts_trigram = s->fts_trigram; t->fts_trigram_cs = s->fts_trigram_cs; t->fts_trigram_rd = s->fts_trigram_rd; t->fts_ascii = s->fts_ascii; t->fts_rd = s->fts_rd; t->fts_has_cats = s->fts_has_cats; t->fts_cat_mask = s->fts_cat_mask; memcpy(t->fts_tchars, s->fts_tchars, sizeof(t->fts_tchars)); memcpy(t->fts_seps, s->fts_seps, sizeof(t->fts_seps)); t->n_fts_tchars = s->n_fts_tchars; t->n_fts_seps = s->n_fts_seps; for (int fi = 0; fi < s->ncols && fi < 63; fi++) if (s->cunidx && s->cunidx[fi]) t->fts_unidx |= (1ULL << fi); }
         t->ncol = s->ncols;
         t->cols = (SqCol *)sq_calloc((size_t)(t->ncol ? t->ncol : 1), sizeof(SqCol));
         for (int i = 0; i < t->ncol; i++) {
