@@ -5259,3 +5259,14 @@
   - 输出列名：`sq_expr_label` 重建函数调用（含参数与 DISTINCT）、字符串/数值/BLOB/NULL 字面量、CAST、一元负号、常见二元运算符标签，`COLLATE` 表达式标签为 `inner COLLATE name`（不再只返回函数基名/裸文本）。
 - 验证：O2 构建 `/tmp/w311_build6.log` RC=0、0 error；新增 `/tmp/w311_coll.cjs`（列/表达式 COLLATE、WHERE/ORDER/GROUP/CASE/IN/BETWEEN/UNIQUE/ALTER/未知排序规则）与 Node v22.24 零 diff；`/tmp/w311_idx.cjs`（UNIQUE 索引 COLLATE、`PRAGMA index_xinfo`、文件重开保留列排序规则与冲突）除 Node ExperimentalWarning 行外零 diff；`/tmp/w311_win.cjs` 仅剩分组代表值选择差异（Node 取组内 "A"，c-JSC 取首行 "a"，聚合值/窗口/排序全一致）；新增 `/tmp/w311_more.cjs`（JOIN ON、HAVING、IN 子查询、UPDATE/DELETE WHERE、GROUP BY 1 COLLATE）与 Node 零 diff；回归 w310_nulls、w310_arity、w310_group（w310 的 COLLATE 遗留项已清零）、w309_date、w308_compound、w308_pragma_tx、w305_persist0、w306_auto2、w307_autoinc、w307_probe 与 Node 零 diff；ASAN 构建 `/tmp/w311_asan_build.log` RC=0，运行 w311_coll/w311_idx/w311_win/w305_persist0/w310_nulls 均 rc=0、0 ASAN 报告；三份基线 sha256 未变，未改 JS 接口清单。
 - 遗留：`GROUP BY` 非聚合列在多行组中的代表值选取与 SQLite 物理执行顺序差异（既有）；子查询/CTE 派生列的排序规则未传播；窗口函数无外层 ORDER BY 时输出行序沿用输入顺序（既有）；w310 及更早遗留不变。
+
+## w312: node:sqlite 隐式 rowid/_rowid_/oid 伪列与持久化
+
+- `src/node_sqlite.inc.c` 9357→9516（+159）：
+  - `SqRow` 增加 `rowid` 字段记录非 INTEGER PRIMARY KEY 表的真实 rowid；新增 `sq_is_rowid_name`、`sq_rowid_alias_col`、`sq_row_rowid`。`CREATE TABLE t(id INTEGER PRIMARY KEY)` 等行键别名表 rowid 动态取自单列 INTEGER PK（SELECT 输出列名对齐 SQLite，`rowid`/`_rowid_`/`oid` 标签为真实 PK 列名）。
+  - 伪列解析：单表 SELECT 输出列表、WHERE/ORDER BY/GROUP BY/DISTINCT/聚合/子查询/相关子查询、UPDATE SET/WHERE、DELETE WHERE、RETURNING 均支持 rowid/_rowid_/oid；显式同名列优先（`CREATE TABLE r(rowid TEXT)` 不被伪列遮蔽）。JOIN 查询按源表别名解析 `a.rowid`/`b.rowid`，未限定 `rowid` 在多源均可匹配时报 `ambiguous column name: rowid`，LEFT JOIN 未匹配侧返回 NULL；UPDATE ... FROM 的 WHERE/SET 也支持源表 rowid。RETURNING 无需额外路径，插入/更新/删除返回 rowid 与 Node 一致。
+  - INSERT 支持列清单指定 rowid/_rowid_/oid（如 `INSERT INTO t(rowid,a) VALUES(8,'w')`，NULL 触发自动分配，负 rowid 保留；INTEGER PRIMARY KEY 表的 rowid 列映射到 PK 列）；显式 rowid 后更新 `t->seq` 保证后续自动 rowid 不冲突；普通 rowid 表自动分配改为扫描现有最大 rowid +1（空表为 1），删除最高 rowid 后可复用，对齐 SQLite 非 AUTOINCREMENT 行为。
+  - UPDATE 支持 `SET rowid=...`/`oid=...`/`_rowid_=...`，非别名表改 rowid 时检查其余行 `UNIQUE constraint failed: <table>.rowid`，触发器 NEW 行与唯一性候选计算跳过伪列槽；INTEGER PRIMARY KEY 表的 rowid SET 映射到 PK 列。
+  - 持久化：保存文件尾部在 `CJSCColl1` 后追加可选 `CJSCRowid1` 段（按非 temp 表逐行写 i64 rowid）；加载时旧文件缺该段按行号回退，新文件恢复真实 rowid，删除/显式插入后的 rowid 关闭重开保持一致。
+- 验证：O2 构建 `/tmp/w312_build8.log` RC=0、0 error；新增 `/tmp/w312_rowid.cjs`、`/tmp/w312_rowid2.cjs`（文件重开）、`/tmp/w312_rowid3.cjs`（UPDATE SET rowid/oid/_rowid_/别名表）、`/tmp/w312_rowid4.cjs`（删除最高 rowid 复用、NULL rowid、负 rowid、自增 PK）、`/tmp/w312_rowid_join.cjs`（JOIN/LEFT JOIN/歧义/WHERE）、`/tmp/w312_rowid_uf.cjs`（UPDATE FROM rowid）、`/tmp/w312_rowid_more.cjs`（RETURNING、相关子查询、IN 子查询、聚合、GROUP/DISTINCT/ORDER/*）均与 Node v22.24 零 diff；回归 w311_coll、w311_more、w305_persist0 零 diff；三份基线 sha256 未变。
+- 遗留：触发器内 NEW.rowid/OLD.rowid 尚未接入（触发器克隆行未同步 rowid）；`WITHOUT ROWID` 表、rowid 上的 `INTEGER PRIMARY KEY DESC` 等特殊别名规则、UPSERT 冲突定位以 rowid 为目标等未实现；w311 及更早遗留不变。
