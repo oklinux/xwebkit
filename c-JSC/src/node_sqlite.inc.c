@@ -5320,6 +5320,36 @@ static int sq_eval_func_builtin(SqEval *ctx, SqExpr *e, SqVal *out) {
     }
     { int dtr = sq_eval_datetime_builtin(ctx, e, fn, out); if (dtr >= 0) return dtr; }
     { int mth = sq_eval_math_builtin(ctx, e, fn, out); if (mth >= 0) return mth; }
+    if (!strcasecmp(fn, "unistr_quote")) {
+        if (na != 1) { char mm[96]; snprintf(mm, sizeof(mm), "wrong number of arguments to function unistr_quote()"); return sq_eval_error(vm, mm); }
+        SqVal v; if (!sq_eval(ctx, e->args[0], &v)) return 0;
+        if (v.t == SQ_NULL) { sqval_free(&v); sqval_text(out, "NULL", 4); return 1; }
+        if (v.t != SQ_TEXT) {
+            Buf qb; buf_init(&qb);
+            if (v.t == SQ_INT) { char nb[32]; snprintf(nb, sizeof(nb), "%lld", (long long)v.i); buf_append(&qb, nb); }
+            else if (v.t == SQ_REAL) { char nb[64]; snprintf(nb, sizeof(nb), "%.15g", v.r); buf_append(&qb, nb); }
+            else { buf_append(&qb, "NULL"); }
+            sqval_free(&v);
+            sqval_text(out, qb.data ? qb.data : "", (int)qb.len); free(qb.data); return 1;
+        }
+        const char *ts = v.s ? v.s : ""; int tlen = v.len;
+        int need_u = 0;
+        for (int i = 0; i < tlen; i++) { unsigned char ch = (unsigned char)ts[i]; if (ch < 0x20 || ch == 0x7f) { need_u = 1; break; } }
+        Buf qb; buf_init(&qb);
+        if (need_u) buf_append(&qb, "unistr('");
+        else buf_putc(&qb, '\'');
+        for (int i = 0; i < tlen; i++) {
+            unsigned char ch = (unsigned char)ts[i];
+            if (ch == '\'') buf_append(&qb, "''");
+            else if (ch == '\\') { if (need_u) buf_append(&qb, "\\\\"); else buf_putc(&qb, '\\'); }
+            else if (need_u && (ch < 0x20 || ch == 0x7f)) { char ub[16]; snprintf(ub, sizeof(ub), "\\u%04x", (unsigned)ch); buf_append(&qb, ub); }
+            else buf_putc(&qb, (char)ch);
+        }
+        if (need_u) buf_append(&qb, "')");
+        else buf_putc(&qb, '\'');
+        sqval_free(&v);
+        sqval_text(out, qb.data ? qb.data : "", (int)qb.len); free(qb.data); return 1;
+    }
     if (!strcasecmp(fn, "unistr")) {
         if (na != 1) { char mm[96]; snprintf(mm, sizeof(mm), "wrong number of arguments to function unistr()"); return sq_eval_error(vm, mm); }
         SqVal v; if (!sq_eval(ctx, e->args[0], &v)) return 0;
@@ -6751,36 +6781,101 @@ static int sq_fts_row_tokens(const SqVal *v, char out[][64], int maxw) {
     if (!v || v->t != SQ_TEXT) return 0;
     return sq_fts_split(v->s ? v->s : "", out, maxw);
 }
-typedef struct { char word[64]; int prefix; char col[64]; } SqFtsQTerm;
-static int sq_fts_qterms(char out[][3][64], int maxn) {
+typedef struct { char toks[8][64]; int ntok; int prefix; char col[64]; char colset[256]; } SqFtsPhrase;
+static int sq_fts_colset_has(const char *set, const char *name) {
+    if (!set || !set[0]) return 1;
+    char pat[96]; snprintf(pat, sizeof(pat), "|%s|", name ? name : "");
+    return strstr(set, pat) != NULL || strcasestr(set, pat) != NULL;
+}
+static int sq_fts_phrase_tok_match(const char *tok, const char *pat, int prefix) {
+    return prefix ? strncmp(tok, pat, strlen(pat)) == 0 : strcmp(tok, pat) == 0;
+}
+static int sq_fts_split_phrase_raw(const char *raw, int prefix, const char *col, SqFtsPhrase *out) {
+    memset(out, 0, sizeof(*out));
+    char tmp[1024]; int k = 0;
+    for (const char *p = raw ? raw : ""; *p && k < 1023; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32);
+        tmp[k++] = (char)ch;
+    }
+    tmp[k] = 0;
+    char tw[512][64];
+    int n = sq_fts_split(tmp, tw, 512);
+    if (n <= 0) return 0;
+    if (n > 8) n = 8;
+    out->ntok = n;
+    out->prefix = prefix;
+    if (col) snprintf(out->col, sizeof(out->col), "%s", col);
+    for (int i = 0; i < n; i++) snprintf(out->toks[i], 64, "%s", tw[i]);
+    return 1;
+}
+static int sq_fts_is_kw(const char *t) {
+    return !strcasecmp(t, "and") || !strcasecmp(t, "or") || !strcasecmp(t, "not") || !strcasecmp(t, "near");
+}
+/* Scan a complete MATCH query into phrase descriptors for BM25 scoring. */
+static int sq_fts_query_phrases(SqFtsPhrase *out, int maxn) {
     const char *p = g_sq_fts_q;
-    int n = 0;
-    char pending_col[64]; pending_col[0] = 0;
+    int n = 0, depth = 0;
+    char pending_col[256]; pending_col[0] = 0;
+    char scope[16][256]; memset(scope, 0, sizeof(scope));
     while (*p && n < maxn) {
-        while (*p && (isspace((unsigned char)*p) || *p == '(' || *p == ')' || *p == ',')) p++;
+        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
         if (!*p) break;
-        if (*p == '"') {
-            p++; int nw = 0;
-            while (*p && *p != '"' && n < maxn) {
-                while (*p && !sq_fts_isword((unsigned char)*p) && *p != '"') p++;
-                if (!*p || *p == '"') break;
-                int k = 0;
-                while (*p && sq_fts_isword((unsigned char)*p)) {
-                    unsigned char c = (unsigned char)*p++;
-                    if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
-                    if (k < 63) out[n][0][k++] = (char)c;
-                }
-                out[n][0][k] = 0;
-                if (k > 0) { snprintf(out[n][1], 64, "%s", pending_col); out[n][2][0] = 0; n++; nw++; }
+        if (*p == '(') {
+            if (depth < 15) {
+                snprintf(scope[depth + 1], sizeof(scope[0]), "%s", pending_col[0] ? pending_col : scope[depth]);
             }
-            if (*p == '"') p++;
-            if (*p == '*') p++;
+            depth++;
             pending_col[0] = 0;
-            (void)nw;
+            p++;
             continue;
         }
-        if (*p == '-' || *p == '^') { p++; continue; }
-        if (*p == '*' || *p == ':') { p++; continue; }
+        if (*p == ')') {
+            if (depth > 0) depth--;
+            pending_col[0] = 0;
+            p++;
+            continue;
+        }
+        const char *effcol = pending_col[0] ? pending_col : scope[depth < 16 ? depth : 0];
+        if (*p == '"') {
+            p++; char raw[1024]; int k = 0;
+            while (*p) {
+                if (*p == '"') { if (p[1] == '"') { if (k < 1022) raw[k++] = '"'; p += 2; continue; } p++; break; }
+                if (k < 1022) raw[k++] = *p;
+                p++;
+            }
+            raw[k] = 0;
+            int prefix = 0; if (*p == '*') { prefix = 1; p++; }
+            if (sq_fts_split_phrase_raw(raw, prefix, effcol && effcol[0] != '|' ? effcol : NULL, &out[n])) {
+                if (effcol && effcol[0] == '|') snprintf(out[n].colset, sizeof(out[n].colset), "%s", effcol);
+                n++;
+            }
+            pending_col[0] = 0;
+            continue;
+        }
+        if (*p == '{') {
+            p++;
+            char pset[256]; pset[0] = 0;
+            while (*p && *p != '}') {
+                while (*p && !sq_fts_isword((unsigned char)*p)) p++;
+                if (!*p || *p == '}') break;
+                const char *cs = p;
+                while (*p && sq_fts_isword((unsigned char)*p)) p++;
+                int cl = (int)(p - cs); if (cl > 60) cl = 60;
+                size_t cur = strlen(pset);
+                if (cur + (size_t)cl + 2 < sizeof(pset)) { pset[cur] = '|'; memcpy(pset + cur + 1, cs, (size_t)cl); pset[cur + 1 + cl] = '|'; pset[cur + 2 + cl] = 0; }
+            }
+            if (*p == '}') p++;
+            if (*p == ':') p++;
+            snprintf(pending_col, sizeof(pending_col), "%s", pset);
+            continue;
+        }
+        if (*p == '-' || *p == '+' || *p == '^' || *p == '}' || *p == '*') { p++; continue; }
+        if (isdigit((unsigned char)*p) && depth > 0) {
+            while (isdigit((unsigned char)*p)) p++;
+            continue;
+        }
+        if (*p == ':') { p++; continue; }
         const char *st = p;
         while (*p && sq_fts_isword((unsigned char)*p)) p++;
         if (p == st) { p++; continue; }
@@ -6788,15 +6883,33 @@ static int sq_fts_qterms(char out[][3][64], int maxn) {
         for (int i = 0; i < tl; i++) { unsigned char c = (unsigned char)st[i]; if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32); tok[i] = (char)c; }
         tok[tl] = 0;
         if (*p == ':') { snprintf(pending_col, sizeof(pending_col), "%s", tok); p++; continue; }
-        if (!strcasecmp(tok, "and") || !strcasecmp(tok, "or") || !strcasecmp(tok, "not") || !strcasecmp(tok, "near")) continue;
+        if (sq_fts_is_kw(tok)) continue;
         int prefix = 0; if (*p == '*') { prefix = 1; p++; }
-        snprintf(out[n][0], 64, "%s", tok);
-        snprintf(out[n][1], 64, "%s", pending_col);
-        snprintf(out[n][2], 64, "%d", prefix);
+        const char *ec = pending_col[0] ? pending_col : scope[depth < 16 ? depth : 0];
+        SqFtsPhrase *ph = &out[n];
+        memset(ph, 0, sizeof(*ph));
+        ph->ntok = 1; ph->prefix = prefix; snprintf(ph->toks[0], 64, "%s", tok);
+        if (ec && ec[0] == '|') snprintf(ph->colset, sizeof(ph->colset), "%s", ec);
+        else if (ec && ec[0]) snprintf(ph->col, sizeof(ph->col), "%s", ec);
         pending_col[0] = 0;
         n++;
     }
     return n;
+}
+static int sq_fts_phrase_occ(const char *text, const SqFtsPhrase *ph) {
+    if (!ph || ph->ntok <= 0) return 0;
+    char tt[1024][64];
+    int nt = sq_fts_split(text ? text : "", tt, 1024);
+    int cnt = 0;
+    for (int i = 0; i + ph->ntok <= nt; i++) {
+        int ok = 1;
+        for (int k = 0; k < ph->ntok && ok; k++) {
+            int last = (k == ph->ntok - 1);
+            if (!sq_fts_phrase_tok_match(tt[i + k], ph->toks[k], last ? ph->prefix : 0)) ok = 0;
+        }
+        if (ok) { cnt++; i += ph->ntok - 1; }
+    }
+    return cnt;
 }
 static int sq_fts_tok_count(const SqVal *v, int *ntok, const char *term, int prefix, int *occ) {
     char tt[1024][64];
@@ -6804,18 +6917,28 @@ static int sq_fts_tok_count(const SqVal *v, int *ntok, const char *term, int pre
     if (ntok) *ntok = nt;
     int cnt = 0;
     if (term) {
-        int wl = (int)strlen(term);
-        for (int i = 0; i < nt; i++) {
-            if (prefix ? !strncmp(tt[i], term, (size_t)wl) : !strcmp(tt[i], term)) cnt++;
-        }
+        for (int i = 0; i < nt; i++) if (sq_fts_phrase_tok_match(tt[i], term, prefix)) cnt++;
     }
     if (occ) *occ = cnt;
     return cnt;
 }
+typedef struct { const SqTable *t; const SqRow *row; const char *p; } SqFtsCtx;
+static int g_sq_fts_near_all = 0;
+static unsigned long long g_sq_fts_near_mask = 0;
+static int sq_fts_parse_or(SqFtsCtx *c, const char *colonly);
 static double sq_fts_bm25_score(const SqTable *ft, const SqRow *fr, const double *weights, int nw) {
     if (!ft || !fr || !g_sq_fts_q[0]) return 0.0;
-    char qt[64][3][64];
-    int nq = sq_fts_qterms(qt, 64);
+    int near_mode = strstr(g_sq_fts_q, "NEAR") || strstr(g_sq_fts_q, "near");
+    unsigned long long nmask = 0;
+    if (near_mode) {
+        g_sq_fts_near_all = 1; g_sq_fts_near_mask = 0;
+        SqFtsCtx nctx; nctx.t = ft; nctx.row = fr; nctx.p = g_sq_fts_q;
+        sq_fts_parse_or(&nctx, NULL);
+        nmask = g_sq_fts_near_mask;
+        g_sq_fts_near_all = 0;
+    }
+    SqFtsPhrase qp[64];
+    int nq = sq_fts_query_phrases(qp, 64);
     if (nq <= 0) return 0.0;
     int nrow = 0;
     long long total_tok = 0;
@@ -6843,33 +6966,44 @@ static double sq_fts_bm25_score(const SqTable *ft, const SqRow *fr, const double
     double norm = k1 * (1.0 - b + b * dl / avgdl);
     double score = 0.0;
     for (int qi = 0; qi < nq; qi++) {
-        const char *term = qt[qi][0];
-        const char *colonly = qt[qi][1];
-        int prefix = atoi(qt[qi][2]);
-        int term_any = 0;
-        for (int c = 0; c < ft->ncol && c < 63; c++) {
+        const SqFtsPhrase *ph = &qp[qi];
+        int allowed[64]; double wt[64]; int na = 0;
+        for (int c = 0; c < ft->ncol && c < 63 && na < 64; c++) {
             if ((ft->fts_unidx >> c) & 1ULL) continue;
-            if (colonly[0] && (!ft->cols[c].name || strcasecmp(ft->cols[c].name, colonly))) continue;
-            int nhit = 0;
-            for (int r = 0; r < ft->nrow; r++) {
-                SqRow *row = ft->rows ? ft->rows[r] : NULL;
-                if (!row) continue;
-                int occ = 0; sq_fts_tok_count(&row->vals[c], NULL, term, prefix, &occ);
-                if (occ > 0) nhit++;
-            }
-            int occ = 0; sq_fts_tok_count(&fr->vals[c], NULL, term, prefix, &occ);
-            if (occ <= 0) continue;
+            if (ph->col[0] && (!ft->cols[c].name || strcasecmp(ft->cols[c].name, ph->col))) continue;
+            if (ph->colset[0] && !sq_fts_colset_has(ph->colset, ft->cols[c].name)) continue;
             double w = 1.0;
             if (c < nw) w = weights[c];
             if (w == 0.0) continue;
-            term_any = 1;
-            double idf = log(((double)nrow - (double)nhit + 0.5) / ((double)nhit + 0.5));
-            if (idf <= 0.0) idf = 1e-6;
-            double tf = (double)occ * w;
-            if (tf < 0.0) { double a = -tf; score += idf * ((a * (k1 + 1.0)) / (a + norm)); }
-            else score -= idf * ((tf * (k1 + 1.0)) / (tf + norm));
+            allowed[na] = c;
+            wt[na] = w;
+            na++;
         }
-        (void)term_any;
+        if (na <= 0) continue;
+        int nhit = 0;
+        for (int r = 0; r < ft->nrow; r++) {
+            SqRow *row = ft->rows ? ft->rows[r] : NULL;
+            if (!row) continue;
+            int hit = 0;
+            for (int ai = 0; ai < na && !hit; ai++) {
+                int c = allowed[ai];
+                if (row->vals[c].t == SQ_TEXT && sq_fts_phrase_occ(row->vals[c].s ? row->vals[c].s : "", ph) > 0) hit = 1;
+            }
+            if (hit) nhit++;
+        }
+        double tf = 0.0;
+        for (int ai = 0; ai < na; ai++) {
+            int c = allowed[ai];
+            if (near_mode && !((nmask >> c) & 1ULL)) continue;
+            if (fr->vals[c].t != SQ_TEXT) continue;
+            int occ = sq_fts_phrase_occ(fr->vals[c].s ? fr->vals[c].s : "", ph);
+            if (occ > 0) tf += (double)occ * wt[ai];
+        }
+        if (tf == 0.0) continue;
+        double idf = log(((double)nrow - (double)nhit + 0.5) / ((double)nhit + 0.5));
+        if (idf <= 0.0) idf = 1e-6;
+        if (tf < 0.0) { double a = -tf; score += idf * ((a * (k1 + 1.0)) / (a + norm)); }
+        else score -= idf * ((tf * (k1 + 1.0)) / (tf + norm));
     }
     return score;
 }
@@ -6887,7 +7021,6 @@ static int sq_fts_hit_text(const char *text, const char *term, int prefix) {
     }
     return 0;
 }
-typedef struct { const SqTable *t; const SqRow *row; const char *p; } SqFtsCtx;
 static void sq_fts_skipws(SqFtsCtx *c) { while (*c->p && isspace((unsigned char)*c->p)) c->p++; }
 static int sq_fts_peek_kw(SqFtsCtx *c, const char *kw) {
     sq_fts_skipws(c); size_t n = strlen(kw);
@@ -6912,6 +7045,124 @@ static int sq_fts_term_match(SqFtsCtx *c, const char *term, int prefix, const ch
     }
     return 0;
 }
+static int sq_fts_phrase_positions(const char *text, const SqFtsPhrase *ph, int *starts, int *ends, int max) {
+    if (!ph || ph->ntok <= 0) return 0;
+    char tt[1024][64];
+    int nt = sq_fts_split(text ? text : "", tt, 1024);
+    int n = 0;
+    for (int i = 0; i + ph->ntok <= nt && n < max; i++) {
+        int ok = 1;
+        for (int k = 0; k < ph->ntok && ok; k++) {
+            int last = (k == ph->ntok - 1);
+            if (!sq_fts_phrase_tok_match(tt[i + k], ph->toks[k], last ? ph->prefix : 0)) ok = 0;
+        }
+        if (ok) { starts[n] = i; ends[n] = i + ph->ntok - 1; n++; }
+    }
+    return n;
+}
+typedef struct {
+    int nph;
+    int nocc[16];
+    int st[16][32];
+    int en[16][32];
+    int near_n;
+} SqFtsNearCtx;
+static int sq_fts_near_rec(SqFtsNearCtx *nc, int idx, int max_start, int min_end, int have) {
+    if (idx == nc->nph) {
+        if (!have) return 0;
+        return (max_start - min_end - 1) <= nc->near_n;
+    }
+    if (nc->nocc[idx] <= 0) return 0;
+    for (int i = 0; i < nc->nocc[idx]; i++) {
+        int ns = have && nc->st[idx][i] > max_start ? nc->st[idx][i] : max_start;
+        int ne = have && nc->en[idx][i] < min_end ? nc->en[idx][i] : min_end;
+        if (!have) { ns = nc->st[idx][i]; ne = nc->en[idx][i]; }
+        if (have && ns - ne - 1 > nc->near_n) continue;
+        if (sq_fts_near_rec(nc, idx + 1, ns, ne, 1)) return 1;
+    }
+    return 0;
+}
+static int sq_fts_near_eval(SqFtsCtx *c, const char *colonly) {
+    const char *save = c->p;
+    sq_fts_skipws(c);
+    if (!sq_fts_consume_kw(c, "NEAR")) { c->p = save; return 0; }
+    sq_fts_skipws(c);
+    if (*c->p != '(') { c->p = save; return 0; }
+    c->p++;
+    SqFtsPhrase phs[16]; int nph = 0, near_n = 10;
+    char pending_col[64]; pending_col[0] = 0;
+    for (;;) {
+        sq_fts_skipws(c);
+        if (!*c->p) break;
+        if (*c->p == ')' || *c->p == ',') break;
+        if (nph >= 16) return 0;
+        int prefix = 0;
+        char raw[1024]; int k = 0;
+        if (*c->p == '"') {
+            c->p++;
+            while (*c->p) {
+                if (*c->p == '"') { if (c->p[1] == '"') { if (k < 1022) raw[k++] = '"'; c->p += 2; continue; } c->p++; break; }
+                if (k < 1022) raw[k++] = *c->p;
+                c->p++;
+            }
+            raw[k] = 0;
+            if (*c->p == '*') { prefix = 1; c->p++; }
+            if (sq_fts_split_phrase_raw(raw, prefix, pending_col, &phs[nph])) nph++;
+            pending_col[0] = 0;
+            continue;
+        }
+        if (*c->p == '-' || *c->p == '+' || *c->p == '^') { c->p++; continue; }
+        if (!sq_fts_isword((unsigned char)*c->p) && *c->p != '*') { c->p++; continue; }
+        const char *st = c->p;
+        while (*c->p && sq_fts_isword((unsigned char)*c->p)) c->p++;
+        char tok[64]; int tl = (int)(c->p - st); if (tl > 63) tl = 63;
+        for (int i = 0; i < tl; i++) { unsigned char ch = (unsigned char)st[i]; if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32); tok[i] = (char)ch; }
+        tok[tl] = 0;
+        if (*c->p == ':') { c->p++; snprintf(pending_col, sizeof(pending_col), "%s", tok); continue; }
+        if (!tok[0]) { c->p++; continue; }
+        if (*c->p == '*') { prefix = 1; c->p++; }
+        SqFtsPhrase *ph = &phs[nph];
+        memset(ph, 0, sizeof(*ph));
+        ph->ntok = 1; ph->prefix = prefix;
+        snprintf(ph->toks[0], 64, "%s", tok);
+        snprintf(ph->col, sizeof(ph->col), "%s", pending_col);
+        pending_col[0] = 0;
+        nph++;
+    }
+    sq_fts_skipws(c);
+    if (*c->p == ',') {
+        c->p++; sq_fts_skipws(c);
+        if (!isdigit((unsigned char)*c->p)) return 0;
+        near_n = 0;
+        while (isdigit((unsigned char)*c->p)) { near_n = near_n * 10 + (*c->p - '0'); c->p++; if (near_n > 1000000) near_n = 1000000; }
+    }
+    sq_fts_skipws(c);
+    if (*c->p != ')') return 0;
+    c->p++;
+    if (nph <= 0 || !c->row) return 0;
+    for (int ci = 0; ci < c->t->ncol && ci < 63; ci++) {
+        if ((c->t->fts_unidx >> ci) & 1ULL) continue;
+        if (colonly && (!c->t->cols[ci].name || strcasecmp(c->t->cols[ci].name, colonly))) continue;
+        const SqVal *v = &c->row->vals[ci];
+        if (v->t != SQ_TEXT) continue;
+        const char *text = v->s ? v->s : "";
+        SqFtsNearCtx nc; memset(&nc, 0, sizeof(nc));
+        nc.nph = nph; nc.near_n = near_n;
+        int any_missing = 0;
+        for (int i = 0; i < nph; i++) {
+            if (phs[i].col[0] && (!c->t->cols[ci].name || strcasecmp(c->t->cols[ci].name, phs[i].col))) { any_missing = 1; break; }
+            nc.nocc[i] = sq_fts_phrase_positions(text, &phs[i], nc.st[i], nc.en[i], 32);
+            if (nc.nocc[i] <= 0) { any_missing = 1; break; }
+        }
+        if (any_missing) continue;
+        if (sq_fts_near_rec(&nc, 0, 0, 0, 0)) {
+            g_sq_fts_near_mask |= 1ULL << ci;
+            if (!g_sq_fts_near_all) return 1;
+        }
+    }
+    if (g_sq_fts_near_all) return g_sq_fts_near_mask != 0;
+    return 0;
+}
 static int sq_fts_parse_or(SqFtsCtx *c, const char *colonly);
 static int sq_fts_parse_primary(SqFtsCtx *c, const char *colonly) {
     sq_fts_skipws(c);
@@ -6922,6 +7173,45 @@ static int sq_fts_parse_primary(SqFtsCtx *c, const char *colonly) {
     }
     if (sq_fts_consume_kw(c, "NOT")) return !sq_fts_parse_primary(c, colonly);
     if (*c->p == '-') { c->p++; return !sq_fts_parse_primary(c, colonly); }
+    if (sq_fts_peek_kw(c, "NEAR")) {
+        const char *nq = c->p + 4;
+        while (*nq && isspace((unsigned char)*nq)) nq++;
+        if (*nq == '(') return sq_fts_near_eval(c, colonly);
+    }
+    if (!colonly && *c->p == '{') {
+        const char *save = c->p;
+        c->p++;
+        char cols[16][64]; int ncols = 0;
+        for (;;) {
+            sq_fts_skipws(c);
+            if (*c->p == '}') { c->p++; break; }
+            if (!sq_fts_isword((unsigned char)*c->p)) break;
+            const char *st = c->p;
+            while (*c->p && sq_fts_isword((unsigned char)*c->p)) c->p++;
+            if (ncols < 16) {
+                int len = (int)(c->p - st); if (len > 63) len = 63;
+                memcpy(cols[ncols], st, (size_t)len); cols[ncols][len] = 0; ncols++;
+            }
+        }
+        sq_fts_skipws(c);
+        if (*c->p == ':') {
+            c->p++;
+            const char *after = c->p;
+            int any = 0, parsed = 0;
+            for (int i = 0; i < ncols; i++) {
+                int found = 0;
+                for (int j = 0; j < c->t->ncol; j++) if (c->t->cols[j].name && !strcasecmp(c->t->cols[j].name, cols[i])) { found = 1; break; }
+                if (!found) continue;
+                c->p = after;
+                int r = sq_fts_parse_primary(c, cols[i]);
+                parsed = 1;
+                if (r) any = 1;
+            }
+            if (!parsed) { c->p = save; return 0; }
+            return any;
+        }
+        c->p = save;
+    }
     /* optional column filter: ident : expr */
     if (!colonly && (isalpha((unsigned char)*c->p) || *c->p == '_')) {
         const char *q = sq_fts_ident_end(c->p);
@@ -6976,19 +7266,7 @@ static int sq_fts_parse_and(SqFtsCtx *c, const char *colonly) {
         if (!*c->p || *c->p == ')') break;
         if (sq_fts_peek_kw(c, "OR")) break;
         if (sq_fts_consume_kw(c, "AND")) continue;
-        if (sq_fts_peek_kw(c, "NEAR")) {
-            const char *nq = c->p + 4;
-            while (*nq && isspace((unsigned char)*nq)) nq++;
-            if (*nq == '(') {
-                sq_fts_consume_kw(c, "NEAR");
-                sq_fts_skipws(c);
-                if (*c->p == '(') c->p++;
-                int v = sq_fts_parse_and(c, colonly);
-                res = res && v;
-                sq_fts_skipws(c); if (*c->p == ')') c->p++;
-                continue;
-            }
-        }
+
         int v = sq_fts_parse_primary(c, colonly);
         res = res && v;
         if (!res) {
@@ -9259,6 +9537,8 @@ static const SqPragmaFn g_sq_pragma_fns[] = {
     {"trim",'s',2,2099200},{"trunc",'s',1,2099200},{"typeof",'s',1,2099200},
     {"unhex",'s',1,2099200},{"unhex",'s',2,2099200},{"unicode",'s',1,2099200},
     {"unistr",'s',1,2099200},{"unlikely",'s',1,2099200},{"upper",'s',1,2099200},
+    {"unistr_quote",'s',1,2099200},
+    {"likely",'s',1,2099200},
     {"zeroblob",'s',1,2099200},{"->",'s',2,2099200},{"->>",'s',2,2099200}
 };
 static const char *const g_sq_pragma_names[] = {
