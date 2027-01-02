@@ -16961,6 +16961,15 @@ static int sq_cs_ask(VM *vm, Value onconf, int has_onconf, int ctype, int *res_o
     *res_out = (int)rv.u.n;
     return 1;
 }
+static int sq_cs_resolve_conf(VM *vm, Value onconf, int has_onconf, int ctype,
+                              int *res_out, int *threw_out, int *misuse_out) {
+    int res = 0;
+    if (!sq_cs_ask(vm, onconf, has_onconf, ctype, &res, threw_out, misuse_out)) return 0;
+    if (res == 2) { *res_out = 0; return 0; }
+    if (res == 0) return 1;
+    *misuse_out = 1;
+    return 0;
+}
 /* Foreign-key referential actions during applyChangeset(). DELETE rows (and
  * PK-changing UPDATE records, which SQLite applies as DELETE+INSERT) run
  * ON DELETE CASCADE/SET NULL/SET DEFAULT; non-PK key updates run ON UPDATE
@@ -16996,20 +17005,22 @@ static int sq_cs_fk_after_delete(VM *vm, SqDb *db, SqTable *p, SqVal *pvals, SqR
                 if (!match) { r++; continue; }
                 if (act == 2) {
                     SqRow *cdold = NULL;
+                    int cncol = c->ncol;
                     if (db->ntriggers > 0) {
                         cdold = sq_cs_row_snapshot(c, cr->vals, cr->rowid);
                         int ti_ign = 0, ti_c4 = 0;
-                        if (!sq_cs_fire_trig(vm, db, c, 3, 0, cdold, NULL, NULL, 0, &ti_ign, &ti_c4)) { sq_row_free(cdold, c->ncol); return -1; }
-                        if (ti_c4) { sq_row_free(cdold, c->ncol); sq_throw_sql(vm, "FOREIGN KEY constraint failed"); return -1; }
-                        if (ti_ign) { sq_row_free(cdold, c->ncol); r++; continue; }
+                        if (!sq_cs_fire_trig(vm, db, c, 3, 0, cdold, NULL, NULL, 0, &ti_ign, &ti_c4)) { sq_row_free(cdold, cncol); return -1; }
+                        if (ti_c4) { sq_row_free(cdold, cncol); return 0; }
+                        if (ti_ign) { sq_row_free(cdold, cncol); r++; continue; }
                     }
                     int sub = sq_cs_fk_after_delete(vm, db, c, cr->vals, cr, depth + 1);
-                    if (sub != 1) { if (cdold) sq_row_free(cdold, c->ncol); return sub; }
+                    if (sub != 1) { if (cdold) sq_row_free(cdold, cncol); return sub; }
                     sq_row_unlink(c, r);
                     if (cdold) {
                         int ai_ign = 0, ai_c4 = 0;
-                        if (!sq_cs_fire_trig(vm, db, c, 3, 1, cdold, NULL, NULL, 0, &ai_ign, &ai_c4)) { sq_row_free(cdold, c->ncol); return -1; }
-                        sq_row_free(cdold, c->ncol);
+                        if (!sq_cs_fire_trig(vm, db, c, 3, 1, cdold, NULL, NULL, 0, &ai_ign, &ai_c4)) { sq_row_free(cdold, cncol); return -1; }
+                        if (ai_c4) { sq_row_free(cdold, cncol); return 0; }
+                        sq_row_free(cdold, cncol);
                     }
                     continue;
                 }
@@ -17075,12 +17086,12 @@ static int sq_cs_fk_after_update(VM *vm, SqDb *db, SqTable *p, SqRow *pself, SqV
                     int ci = f->from[k];
                     if (ci >= 0 && ci < c->ncol && c->cols[ci].notnull && cr->vals[ci].t == SQ_NULL) { sqcs_vfree_arr(cold, c->ncol); return 0; }
                 }
-                SqRow *cuold = NULL; int *cucols = NULL; int ncucols = 0; long long crid = cr->rowid;
+                SqRow *cuold = NULL; int *cucols = NULL; int ncucols = 0; long long crid = cr->rowid; int cncol = c->ncol;
                 if (db->ntriggers > 0) {
                     cuold = sq_cs_row_snapshot(c, cold, crid);
-                    cucols = (int *)xmalloc(sizeof(int) * (size_t)(c->ncol ? c->ncol : 1));
+                    cucols = (int *)xmalloc(sizeof(int) * (size_t)(cncol ? cncol : 1));
                     for (int k = 0; k < nt; k++) {
-                        int ci = f->from[k]; if (ci < 0 || ci >= c->ncol) continue;
+                        int ci = f->from[k]; if (ci < 0 || ci >= cncol) continue;
                         int isn = 0;
                         if (sqval_cmp(&cold[ci], &cr->vals[ci], &isn) == 0 && !isn) continue;
                         int dup = 0; for (int u = 0; u < ncucols; u++) if (cucols[u] == ci) dup = 1;
@@ -17088,18 +17099,19 @@ static int sq_cs_fk_after_update(VM *vm, SqDb *db, SqTable *p, SqRow *pself, SqV
                     }
                     SqRow unew; memset(&unew, 0, sizeof(unew)); unew.vals = cr->vals; unew.rowid = crid;
                     int tign = 0, tc4 = 0;
-                    if (!sq_cs_fire_trig(vm, db, c, 2, 0, cuold, &unew, cucols, ncucols, &tign, &tc4)) { free(cucols); sq_row_free(cuold, c->ncol); sqcs_vfree_arr(cold, c->ncol); return -1; }
-                    if (tc4) { free(cucols); sq_row_free(cuold, c->ncol); sqcs_vfree_arr(cold, c->ncol); sq_throw_sql(vm, "FOREIGN KEY constraint failed"); return -1; }
-                    if (tign) { for (int ci = 0; ci < c->ncol; ci++) { sqval_free(&cr->vals[ci]); sqval_copy(&cr->vals[ci], &cold[ci]); } free(cucols); sq_row_free(cuold, c->ncol); sqcs_vfree_arr(cold, c->ncol); r++; continue; }
+                    if (!sq_cs_fire_trig(vm, db, c, 2, 0, cuold, &unew, cucols, ncucols, &tign, &tc4)) { free(cucols); sq_row_free(cuold, cncol); sqcs_vfree_arr(cold, cncol); return -1; }
+                    if (tc4) { free(cucols); sq_row_free(cuold, cncol); sqcs_vfree_arr(cold, cncol); return 0; }
+                    if (tign) { for (int ci = 0; ci < cncol; ci++) { sqval_free(&cr->vals[ci]); sqval_copy(&cr->vals[ci], &cold[ci]); } free(cucols); sq_row_free(cuold, cncol); sqcs_vfree_arr(cold, cncol); r++; continue; }
                 }
                 int sub = sq_cs_fk_after_update(vm, db, c, cr, cold, cr->vals, depth + 1);
                 if (sub == 1 && cuold) {
                     SqRow unew; memset(&unew, 0, sizeof(unew)); unew.vals = cr->vals; unew.rowid = crid;
                     int tign2 = 0, tc4b = 0;
-                    if (!sq_cs_fire_trig(vm, db, c, 2, 1, cuold, &unew, cucols, ncucols, &tign2, &tc4b)) { free(cucols); sq_row_free(cuold, c->ncol); sqcs_vfree_arr(cold, c->ncol); return -1; }
+                    if (!sq_cs_fire_trig(vm, db, c, 2, 1, cuold, &unew, cucols, ncucols, &tign2, &tc4b)) { free(cucols); sq_row_free(cuold, cncol); sqcs_vfree_arr(cold, cncol); return -1; }
+                    if (tc4b) { free(cucols); sq_row_free(cuold, cncol); sqcs_vfree_arr(cold, cncol); return 0; }
                 }
-                free(cucols); if (cuold) sq_row_free(cuold, c->ncol);
-                sqcs_vfree_arr(cold, c->ncol);
+                free(cucols); if (cuold) sq_row_free(cuold, cncol);
+                sqcs_vfree_arr(cold, cncol);
                 if (sub != 1) return sub;
             }
         }
@@ -17129,34 +17141,24 @@ static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, in
         int ctype = sq_apply_new_check(vm, db, t, newv, -1, &crow);
         if (!ctype) {
             if (db->ntriggers > 0) {
+                SqTable **stmt_snap = sq_tables_clone(db->tables, db->ntables); int stmt_n = db->ntables;
                 SqRow nctx; memset(&nctx, 0, sizeof(nctx)); nctx.vals = newv; nctx.rowid = sq_apply_peek_rid(t, newv);
                 int ign = 0, c4 = 0;
-                if (!sq_cs_fire_trig(vm, db, t, 1, 0, NULL, &nctx, NULL, 0, &ign, &c4)) { *threw_out = 1; *res_out = 0; return 0; }
+                if (!sq_cs_fire_trig(vm, db, t, 1, 0, NULL, &nctx, NULL, 0, &ign, &c4)) { sq_cs_restore(db, stmt_snap, stmt_n); *threw_out = 1; *res_out = 0; return 0; }
                 if (c4) {
-                    int res = 0;
-                    if (!sq_cs_ask(vm, onconf, has_onconf, 4, &res, threw_out, misuse_out)) return *threw_out ? 0 : 1;
-                    if (res == 2) { *res_out = 0; return 0; }
-                    if (res == 0) return 1;
-                    *misuse_out = 1; return 1;
+                    sq_cs_restore(db, stmt_snap, stmt_n);
+                    return sq_cs_resolve_conf(vm, onconf, has_onconf, 4, res_out, threw_out, misuse_out);
                 }
-                if (ign) return 1;
+                if (ign) { sq_tables_free(stmt_snap, stmt_n); return 1; }
                 SqRow *ins = sq_apply_put_row(t, newv, 0);
-                long long irid = ins ? ins->rowid : nctx.rowid;
-                nctx.rowid = irid;
-                char *tname = xstrdup(t->name);
-                if (!sq_cs_fire_trig(vm, db, t, 1, 1, NULL, &nctx, NULL, 0, &ign, &c4)) { free(tname); *threw_out = 1; *res_out = 0; return 0; }
+                nctx.rowid = ins ? ins->rowid : nctx.rowid;
+                if (!sq_cs_fire_trig(vm, db, t, 1, 1, NULL, &nctx, NULL, 0, &ign, &c4)) { sq_cs_restore(db, stmt_snap, stmt_n); *threw_out = 1; *res_out = 0; return 0; }
                 if (c4) {
-                    SqTable *t2 = sq_find_table(db, tname); free(tname);
-                    if (t2 && !t2->wr) {
-                        for (int ri = 0; ri < t2->nrow; ri++) if (t2->rows[ri] && t2->rows[ri]->rowid == irid) { sq_row_unlink(t2, ri); break; }
-                    }
-                    int res = 0;
-                    if (!sq_cs_ask(vm, onconf, has_onconf, 4, &res, threw_out, misuse_out)) return *threw_out ? 0 : 1;
-                    if (res == 2) { *res_out = 0; return 0; }
-                    if (res == 0) return 1;
-                    *misuse_out = 1; return 1;
+                    sq_cs_restore(db, stmt_snap, stmt_n);
+                    return sq_cs_resolve_conf(vm, onconf, has_onconf, 4, res_out, threw_out, misuse_out);
                 }
-                free(tname);
+                if (ign) { sq_tables_free(stmt_snap, stmt_n); return 1; }
+                sq_tables_free(stmt_snap, stmt_n);
                 return 1;
             }
             sq_apply_put_row(t, newv, 0); return 1;
@@ -17174,21 +17176,22 @@ static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, in
         int idx = sq_apply_find_pk(t, oldv);
         int ctype = idx < 0 ? 2 : (!sq_apply_row_matches_old(t, t->rows[idx], oldv) ? 1 : 0);
         if (!ctype) {
+            int tncol = t->ncol;
+            SqTable **stmt_snap = NULL; int stmt_n = 0;
+            if (db->ntriggers > 0) { stmt_snap = sq_tables_clone(db->tables, db->ntables); stmt_n = db->ntables; }
             SqRow *dold = NULL;
             if (db->ntriggers > 0) {
                 dold = sq_cs_row_snapshot(t, t->rows[idx]->vals, t->rows[idx]->rowid);
                 int ign = 0, c4 = 0;
-                if (!sq_cs_fire_trig(vm, db, t, 3, 0, dold, NULL, NULL, 0, &ign, &c4)) { sq_row_free(dold, t->ncol); *threw_out = 1; *res_out = 0; return 0; }
+                if (!sq_cs_fire_trig(vm, db, t, 3, 0, dold, NULL, NULL, 0, &ign, &c4)) { sq_cs_restore(db, stmt_snap, stmt_n); sq_row_free(dold, tncol); *threw_out = 1; *res_out = 0; return 0; }
                 if (c4) {
-                    sq_row_free(dold, t->ncol);
-                    int res = 0;
-                    if (!sq_cs_ask(vm, onconf, has_onconf, 4, &res, threw_out, misuse_out)) return *threw_out ? 0 : 1;
-                    if (res == 2) { *res_out = 0; return 0; }
-                    if (res == 0) return 1;
-                    *misuse_out = 1; return 1;
+                    sq_cs_restore(db, stmt_snap, stmt_n);
+                    sq_row_free(dold, tncol);
+                    return sq_cs_resolve_conf(vm, onconf, has_onconf, 4, res_out, threw_out, misuse_out);
                 }
                 if (ign) {
-                    sq_row_free(dold, t->ncol);
+                    sq_tables_free(stmt_snap, stmt_n);
+                    sq_row_free(dold, tncol);
                     int res = 0;
                     if (!sq_cs_ask(vm, onconf, has_onconf, 1, &res, threw_out, misuse_out)) return *threw_out ? 0 : 1;
                     if (res == 2) { *res_out = 0; return 0; }
@@ -17200,23 +17203,29 @@ static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, in
                 SqTable **fkb = sq_tables_clone(db->tables, db->ntables); int nfkb = db->ntables;
                 int fr = sq_cs_fk_after_delete(vm, db, t, t->rows[idx]->vals, t->rows[idx], 0);
                 if (fr != 1) {
-                    sq_cs_restore(db, fkb, nfkb);
-                    if (dold) sq_row_free(dold, t->ncol);
+                    if (stmt_snap) { sq_tables_free(fkb, nfkb); sq_cs_restore(db, stmt_snap, stmt_n); stmt_snap = NULL; }
+                    else sq_cs_restore(db, fkb, nfkb);
+                    if (dold) sq_row_free(dold, tncol);
                     if (fr < 0) { *threw_out = 1; *res_out = 0; return 0; }
-                    int res = 0;
-                    if (!sq_cs_ask(vm, onconf, has_onconf, 4, &res, threw_out, misuse_out)) return *threw_out ? 0 : 1;
-                    if (res == 2) { *res_out = 0; return 0; }
-                    if (res == 0) return 1;
-                    *misuse_out = 1; return 1;
+                    return sq_cs_resolve_conf(vm, onconf, has_onconf, 4, res_out, threw_out, misuse_out);
                 }
                 sq_tables_free(fkb, nfkb);
             }
             sq_row_unlink(t, idx);
             if (dold) {
                 int ign = 0, c4 = 0;
-                if (!sq_cs_fire_trig(vm, db, t, 3, 1, dold, NULL, NULL, 0, &ign, &c4)) { sq_row_free(dold, t->ncol); *threw_out = 1; *res_out = 0; return 0; }
-                sq_row_free(dold, t->ncol);
+                if (!sq_cs_fire_trig(vm, db, t, 3, 1, dold, NULL, NULL, 0, &ign, &c4)) {
+                    sq_cs_restore(db, stmt_snap, stmt_n);
+                    sq_row_free(dold, tncol); *threw_out = 1; *res_out = 0; return 0;
+                }
+                if (c4) {
+                    sq_cs_restore(db, stmt_snap, stmt_n); stmt_snap = NULL;
+                    sq_row_free(dold, tncol);
+                    return sq_cs_resolve_conf(vm, onconf, has_onconf, 4, res_out, threw_out, misuse_out);
+                }
+                sq_row_free(dold, tncol);
             }
+            if (stmt_snap) sq_tables_free(stmt_snap, stmt_n);
             return 1;
         }
         int res = 0;
@@ -17253,31 +17262,37 @@ static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, in
     }
     if (!ctype) {
         long long oid = t->rows[idx]->rowid;
+        int tncol = t->ncol;
+        SqTable **stmt_snap = NULL; int stmt_n = 0;
+        if (db->ntriggers > 0) { stmt_snap = sq_tables_clone(db->tables, db->ntables); stmt_n = db->ntables; }
         SqRow *uold = NULL; int *ucols = NULL; int nucols = 0;
         if (db->ntriggers > 0) {
             uold = sq_cs_row_snapshot(t, t->rows[idx]->vals, oid);
             SqRow unew; memset(&unew, 0, sizeof(unew)); unew.vals = cand; unew.rowid = oid;
             if (pk_changed) {
                 int ign = 0, c4 = 0;
-                if (!sq_cs_fire_trig(vm, db, t, 3, 0, uold, NULL, NULL, 0, &ign, &c4)) { sq_row_free(uold, t->ncol); sqcs_vfree_arr(cand, ncol); *threw_out = 1; *res_out = 0; return 0; }
+                if (!sq_cs_fire_trig(vm, db, t, 3, 0, uold, NULL, NULL, 0, &ign, &c4)) { sq_cs_restore(db, stmt_snap, stmt_n); sq_row_free(uold, tncol); sqcs_vfree_arr(cand, ncol); *threw_out = 1; *res_out = 0; return 0; }
                 if (c4) {
-                    sq_row_free(uold, t->ncol); sqcs_vfree_arr(cand, ncol);
-                    int res = 0;
-                    if (!sq_cs_ask(vm, onconf, has_onconf, 4, &res, threw_out, misuse_out)) return *threw_out ? 0 : 1;
-                    if (res == 2) { *res_out = 0; return 0; }
-                    if (res == 0) return 1;
-                    *misuse_out = 1; return 1;
+                    sq_cs_restore(db, stmt_snap, stmt_n);
+                    sq_row_free(uold, tncol); sqcs_vfree_arr(cand, ncol);
+                    return sq_cs_resolve_conf(vm, onconf, has_onconf, 4, res_out, threw_out, misuse_out);
                 }
-                if (ign) { sq_row_free(uold, t->ncol); sqcs_vfree_arr(cand, ncol); return 1; }
+                if (ign) { sq_tables_free(stmt_snap, stmt_n); sq_row_free(uold, tncol); sqcs_vfree_arr(cand, ncol); return 1; }
             } else {
                 ucols = (int *)xmalloc(sizeof(int) * (size_t)(ncol ? ncol : 1));
                 for (int i = 0; i < ncol; i++) if (newv[i].t >= 0) ucols[nucols++] = i;
                 int ign = 0, c4 = 0;
-                if (!sq_cs_fire_trig(vm, db, t, 2, 0, uold, &unew, ucols, nucols, &ign, &c4)) { free(ucols); sq_row_free(uold, t->ncol); sqcs_vfree_arr(cand, ncol); *threw_out = 1; *res_out = 0; return 0; }
-                if (c4 || ign) {
-                    free(ucols); sq_row_free(uold, t->ncol);
+                if (!sq_cs_fire_trig(vm, db, t, 2, 0, uold, &unew, ucols, nucols, &ign, &c4)) { sq_cs_restore(db, stmt_snap, stmt_n); free(ucols); sq_row_free(uold, tncol); sqcs_vfree_arr(cand, ncol); *threw_out = 1; *res_out = 0; return 0; }
+                if (c4) {
+                    sq_cs_restore(db, stmt_snap, stmt_n);
+                    free(ucols); sq_row_free(uold, tncol); sqcs_vfree_arr(cand, ncol);
+                    return sq_cs_resolve_conf(vm, onconf, has_onconf, 4, res_out, threw_out, misuse_out);
+                }
+                if (ign) {
+                    sq_tables_free(stmt_snap, stmt_n);
+                    free(ucols); sq_row_free(uold, tncol);
                     int res = 0;
-                    if (!sq_cs_ask(vm, onconf, has_onconf, c4 ? 4 : 1, &res, threw_out, misuse_out)) { sqcs_vfree_arr(cand, ncol); return *threw_out ? 0 : 1; }
+                    if (!sq_cs_ask(vm, onconf, has_onconf, 1, &res, threw_out, misuse_out)) { sqcs_vfree_arr(cand, ncol); return *threw_out ? 0 : 1; }
                     if (res == 2) { sqcs_vfree_arr(cand, ncol); *res_out = 0; return 0; }
                     if (res == 0) { sqcs_vfree_arr(cand, ncol); return 1; }
                     sqcs_vfree_arr(cand, ncol); *misuse_out = 1; return 1;
@@ -17290,37 +17305,54 @@ static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, in
             if (pk_changed) fr = sq_cs_fk_after_delete(vm, db, t, t->rows[idx]->vals, t->rows[idx], 0);
             else fr = sq_cs_fk_after_update(vm, db, t, t->rows[idx], t->rows[idx]->vals, cand, 0);
             if (fr != 1) {
-                sq_cs_restore(db, fkb, nfkb);
-                free(ucols); if (uold) sq_row_free(uold, t->ncol);
+                if (stmt_snap) { sq_tables_free(fkb, nfkb); sq_cs_restore(db, stmt_snap, stmt_n); stmt_snap = NULL; }
+                else sq_cs_restore(db, fkb, nfkb);
+                free(ucols); if (uold) sq_row_free(uold, tncol);
                 sqcs_vfree_arr(cand, ncol);
                 if (fr < 0) { *threw_out = 1; *res_out = 0; return 0; }
-                int res = 0;
-                if (!sq_cs_ask(vm, onconf, has_onconf, 4, &res, threw_out, misuse_out)) return *threw_out ? 0 : 1;
-                if (res == 2) { *res_out = 0; return 0; }
-                if (res == 0) return 1;
-                *misuse_out = 1; return 1;
+                return sq_cs_resolve_conf(vm, onconf, has_onconf, 4, res_out, threw_out, misuse_out);
             }
             sq_tables_free(fkb, nfkb);
         }
         sq_row_unlink(t, idx);
         if (pk_changed && uold) {
             int ign = 0, c4 = 0;
-            if (!sq_cs_fire_trig(vm, db, t, 3, 1, uold, NULL, NULL, 0, &ign, &c4)) { sq_row_free(uold, t->ncol); sqcs_vfree_arr(cand, ncol); *threw_out = 1; *res_out = 0; return 0; }
+            if (!sq_cs_fire_trig(vm, db, t, 3, 1, uold, NULL, NULL, 0, &ign, &c4)) { sq_cs_restore(db, stmt_snap, stmt_n); sq_row_free(uold, tncol); sqcs_vfree_arr(cand, ncol); *threw_out = 1; *res_out = 0; return 0; }
+            if (c4) {
+                sq_cs_restore(db, stmt_snap, stmt_n); sq_row_free(uold, tncol); sqcs_vfree_arr(cand, ncol);
+                return sq_cs_resolve_conf(vm, onconf, has_onconf, 4, res_out, threw_out, misuse_out);
+            }
             SqRow nctx; memset(&nctx, 0, sizeof(nctx)); nctx.vals = cand; nctx.rowid = oid;
-            if (!sq_cs_fire_trig(vm, db, t, 1, 0, NULL, &nctx, NULL, 0, &ign, &c4)) { sq_row_free(uold, t->ncol); sqcs_vfree_arr(cand, ncol); *threw_out = 1; *res_out = 0; return 0; }
-            if (ign) { sq_row_free(uold, t->ncol); sqcs_vfree_arr(cand, ncol); return 1; }
+            ign = 0; c4 = 0;
+            if (!sq_cs_fire_trig(vm, db, t, 1, 0, NULL, &nctx, NULL, 0, &ign, &c4)) { sq_cs_restore(db, stmt_snap, stmt_n); sq_row_free(uold, tncol); sqcs_vfree_arr(cand, ncol); *threw_out = 1; *res_out = 0; return 0; }
+            if (c4) {
+                sq_cs_restore(db, stmt_snap, stmt_n); sq_row_free(uold, tncol); sqcs_vfree_arr(cand, ncol);
+                return sq_cs_resolve_conf(vm, onconf, has_onconf, 4, res_out, threw_out, misuse_out);
+            }
+            if (ign) { sq_tables_free(stmt_snap, stmt_n); sq_row_free(uold, tncol); sqcs_vfree_arr(cand, ncol); return 1; }
             SqRow *ins = sq_apply_put_row(t, cand, oid);
             nctx.rowid = ins ? ins->rowid : oid;
-            if (!sq_cs_fire_trig(vm, db, t, 1, 1, NULL, &nctx, NULL, 0, &ign, &c4)) { sq_row_free(uold, t->ncol); sqcs_vfree_arr(cand, ncol); *threw_out = 1; *res_out = 0; return 0; }
-            sq_row_free(uold, t->ncol);
+            ign = 0; c4 = 0;
+            if (!sq_cs_fire_trig(vm, db, t, 1, 1, NULL, &nctx, NULL, 0, &ign, &c4)) { sq_cs_restore(db, stmt_snap, stmt_n); sq_row_free(uold, tncol); sqcs_vfree_arr(cand, ncol); *threw_out = 1; *res_out = 0; return 0; }
+            if (c4) {
+                sq_cs_restore(db, stmt_snap, stmt_n); sq_row_free(uold, tncol); sqcs_vfree_arr(cand, ncol);
+                return sq_cs_resolve_conf(vm, onconf, has_onconf, 4, res_out, threw_out, misuse_out);
+            }
+            sq_tables_free(stmt_snap, stmt_n);
+            sq_row_free(uold, tncol);
         } else {
             sq_apply_put_row(t, cand, oid);
             if (uold) {
                 SqRow unew; memset(&unew, 0, sizeof(unew)); unew.vals = cand; unew.rowid = oid;
                 int ign = 0, c4 = 0;
-                if (!sq_cs_fire_trig(vm, db, t, 2, 1, uold, &unew, ucols, nucols, &ign, &c4)) { free(ucols); sq_row_free(uold, t->ncol); sqcs_vfree_arr(cand, ncol); *threw_out = 1; *res_out = 0; return 0; }
-                free(ucols); sq_row_free(uold, t->ncol);
+                if (!sq_cs_fire_trig(vm, db, t, 2, 1, uold, &unew, ucols, nucols, &ign, &c4)) { sq_cs_restore(db, stmt_snap, stmt_n); free(ucols); sq_row_free(uold, tncol); sqcs_vfree_arr(cand, ncol); *threw_out = 1; *res_out = 0; return 0; }
+                if (c4) {
+                    sq_cs_restore(db, stmt_snap, stmt_n); free(ucols); sq_row_free(uold, tncol); sqcs_vfree_arr(cand, ncol);
+                    return sq_cs_resolve_conf(vm, onconf, has_onconf, 4, res_out, threw_out, misuse_out);
+                }
+                free(ucols); sq_row_free(uold, tncol);
             }
+            if (stmt_snap) sq_tables_free(stmt_snap, stmt_n);
         }
         sqcs_vfree_arr(cand, ncol);
         return 1;
@@ -17478,6 +17510,7 @@ static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
         SqTable *t = active ? sq_find_table(db, tname) : NULL;
         if (t && t->ncol != ncol) t = NULL;
         while (pos < n && data[pos] != 'T' && data[pos] != 'P' && !malformed && !stop) {
+            if (active) { t = sq_find_table(db, tname); if (t && t->ncol != ncol) t = NULL; }
             unsigned char op = data[pos++];
             if (op != 0x09 && op != 0x12 && op != 0x17) { malformed = 1; break; }
             uint64_t lead = 0;
@@ -17833,6 +17866,7 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
             }
             if (misuse) {
                 sq_throw_code(vm, "Error", "ERR_SQLITE_ERROR", "bad parameter or other API misuse");
+                if (vm->thrown.t == V_OBJ && vm->thrown.u.o) obj_set(vm->thrown.u.o, "errcode", v_num(21));
                 return v_undef();
             }
             if (malformed) {
