@@ -17168,7 +17168,117 @@ static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, in
         if (res == 2) { *res_out = 0; return 0; }
         if (res == 0) return 1;
         if (ctype != 3) { *misuse_out = 1; return 1; }
-        if (crow >= 0 && crow < t->nrow) sq_row_unlink(t, crow);
+        if (crow >= 0 && crow < t->nrow && db->ntriggers > 0) {
+            int tncol = t->ncol; char tnm[128];
+            snprintf(tnm, sizeof(tnm), "%s", t->name);
+            SqTable **sna = sq_tables_clone(db->tables, db->ntables); int nsna = db->ntables;
+            SqRow *drow = sq_cs_row_snapshot(t, t->rows[crow]->vals, t->rows[crow]->rowid);
+            SqRow nctx; memset(&nctx, 0, sizeof(nctx)); nctx.vals = newv; nctx.rowid = sq_apply_peek_rid(t, newv);
+            int ign = 0, c4 = 0;
+            /* REPLACE conflict resolution deletes the conflicting row first,
+             * firing BEFORE/AFTER DELETE triggers, then inserts the new row. */
+            if (!sq_cs_fire_trig(vm, db, t, 3, 0, drow, NULL, NULL, 0, &ign, &c4)) {
+                sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol); *threw_out = 1; *res_out = 0; return 0;
+            }
+            if (c4) {
+                sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol);
+                sq_throw_sql(vm, "constraint failed");
+                if (vm->thrown.t == V_OBJ && vm->thrown.u.o) {
+                    obj_set(vm->thrown.u.o, "errcode", v_num(19));
+                    obj_set(vm->thrown.u.o, "errstr", v_undef());
+                }
+                *threw_out = 1; *res_out = 0; return 0;
+            }
+            int di = sq_apply_find_pk(t, newv);
+            if (di < 0 && crow < t->nrow) di = crow;
+            if (di >= 0 && di < t->nrow && db->foreign_keys && sq_cs_has_fk_actions(db, t, 0)) {
+                int fr = sq_cs_fk_after_delete(vm, db, t, t->rows[di]->vals, t->rows[di], 0);
+                if (fr != 1) {
+                    sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol);
+                    if (fr < 0) { *threw_out = 1; *res_out = 0; return 0; }
+                    sq_throw_sql(vm, "constraint failed");
+                    if (vm->thrown.t == V_OBJ && vm->thrown.u.o) {
+                        obj_set(vm->thrown.u.o, "errcode", v_num(19));
+                        obj_set(vm->thrown.u.o, "errstr", v_undef());
+                    }
+                    *threw_out = 1; *res_out = 0; return 0;
+                }
+            }
+            if (di >= 0 && di < t->nrow) sq_row_unlink(t, di);
+            if (!sq_cs_fire_trig(vm, db, t, 3, 1, drow, NULL, NULL, 0, &ign, &c4)) {
+                sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol); *threw_out = 1; *res_out = 0; return 0;
+            }
+            if (c4) {
+                sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol);
+                sq_throw_sql(vm, "constraint failed");
+                if (vm->thrown.t == V_OBJ && vm->thrown.u.o) {
+                    obj_set(vm->thrown.u.o, "errcode", v_num(19));
+                    obj_set(vm->thrown.u.o, "errstr", v_undef());
+                }
+                *threw_out = 1; *res_out = 0; return 0;
+            }
+            ign = 0; c4 = 0;
+            if (!sq_cs_fire_trig(vm, db, t, 1, 0, NULL, &nctx, NULL, 0, &ign, &c4)) {
+                sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol); *threw_out = 1; *res_out = 0; return 0;
+            }
+            if (c4) {
+                sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol);
+                int r2 = 0;
+                if (!sq_cs_ask(vm, onconf, has_onconf, 4, &r2, threw_out, misuse_out)) return *threw_out ? 0 : 1;
+                if (r2 == 0) {
+                    SqTable *tr = sq_find_table(db, tnm);
+                    if (tr) {
+                        int ci2 = sq_apply_find_pk(tr, newv);
+                        if (ci2 >= 0 && ci2 < tr->nrow) sq_row_unlink(tr, ci2);
+                    }
+                    return 1;
+                }
+                if (r2 == 2) { *res_out = 0; return 0; }
+                *misuse_out = 1; return 1;
+            }
+            if (ign) { sq_tables_free(sna, nsna); sq_row_free(drow, tncol); return 1; }
+            SqRow *nr = sq_apply_put_row(t, newv, 0);
+            nctx.rowid = nr ? nr->rowid : nctx.rowid;
+            ign = 0; c4 = 0;
+            if (!sq_cs_fire_trig(vm, db, t, 1, 1, NULL, &nctx, NULL, 0, &ign, &c4)) {
+                sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol); *threw_out = 1; *res_out = 0; return 0;
+            }
+            if (c4) {
+                sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol);
+                int r2 = 0;
+                if (!sq_cs_ask(vm, onconf, has_onconf, 4, &r2, threw_out, misuse_out)) return *threw_out ? 0 : 1;
+                if (r2 == 0) {
+                    SqTable *tr = sq_find_table(db, tnm);
+                    if (tr) {
+                        int ci2 = sq_apply_find_pk(tr, newv);
+                        if (ci2 >= 0 && ci2 < tr->nrow) sq_row_unlink(tr, ci2);
+                    }
+                    return 1;
+                }
+                if (r2 == 2) { *res_out = 0; return 0; }
+                *misuse_out = 1; return 1;
+            }
+            sq_tables_free(sna, nsna); sq_row_free(drow, tncol);
+            return 1;
+        }
+        if (crow >= 0 && crow < t->nrow) {
+            if (db->foreign_keys && sq_cs_has_fk_actions(db, t, 0)) {
+                SqTable **fkb = sq_tables_clone(db->tables, db->ntables); int nfkb = db->ntables;
+                int fr = sq_cs_fk_after_delete(vm, db, t, t->rows[crow]->vals, t->rows[crow], 0);
+                if (fr != 1) {
+                    sq_cs_restore(db, fkb, nfkb);
+                    if (fr < 0) { *threw_out = 1; *res_out = 0; return 0; }
+                    sq_throw_sql(vm, "constraint failed");
+                    if (vm->thrown.t == V_OBJ && vm->thrown.u.o) {
+                        obj_set(vm->thrown.u.o, "errcode", v_num(19));
+                        obj_set(vm->thrown.u.o, "errstr", v_undef());
+                    }
+                    *threw_out = 1; *res_out = 0; return 0;
+                }
+                sq_tables_free(fkb, nfkb);
+            }
+            sq_row_unlink(t, crow);
+        }
         sq_apply_put_row(t, newv, 0);
         return 1;
     }
