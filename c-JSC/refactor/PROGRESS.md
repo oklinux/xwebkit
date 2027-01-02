@@ -5348,3 +5348,13 @@
   - `ALTER TABLE RENAME TO` 同步所有引用表的 `ref_table`；`ALTER TABLE RENAME COLUMN` 同步所有引用该表的外键 `to` 列名（含自引用），保证后续级联/外键列表继续生效。
 - 验证：O2 构建 `/tmp/w320_build5.log` RC=0、0 error。新增 `/tmp/w320_fk.cjs`（SET DEFAULT/NULL、无效默认回滚、父表更新级联、多层与自引用 CASCADE）、`/tmp/w320_defer.cjs`（defer_foreign_keys、COMMIT 失败自动回滚/复位、FK 关闭与 ROLLBACK）、`/tmp/w320_fknn.cjs`（SET NULL + NOT NULL）、`/tmp/w320_fkdef.cjs`（DEFERRABLE INITIALLY DEFERRED/IMMEDIATE，含 ORDER BY 对齐行序）、`/tmp/w320_alter.cjs`（RENAME COLUMN/TO 后外键列表与级联）均与 Node v22.24 零 diff；回归 w318_fk/w318_fk2/w318_fk3、w317_probe、w316_join、w315_atomic、w319_fts/w319_fts2/w319_fts4 零 diff；三份基线 sha256 未变。
 - 遗留：未实现冲突目标自定义与 `ON DELETE SET DEFAULT` 引发 UNIQUE 冲突的完整顺序；外键动作后未重跑子表 CHECK 校验；DEFERRABLE 的隐式事务外行为未细分；触发器时序未与 SQLite 全量对拍。
+
+## w321: node:sqlite RIGHT/FULL JOIN、IS DISTINCT FROM、聚合内部 ORDER BY 与 unistr()
+
+- `src/node_sqlite.inc.c` 11078→11229（+151）：
+  - JOIN：解析并执行 `RIGHT [OUTER] JOIN`、`FULL [OUTER] JOIN`（`SqJoin.right/full`、`FULL` 加入子句关键字避免被当表别名）；迭代连接中记录右侧已匹配行，为 `LEFT/FULL` 输出左侧未匹配行、为 `RIGHT/FULL` 在连接结果末尾输出右侧未匹配行（保留前表列 NULL、当前表 jrowid/mask），链式 RIGHT/FULL、WHERE/COUNT、括号派生表均可用；`USING/NATURAL` 在 RIGHT/FULL 下对未限定列与 `SELECT *` 做左右列 COALESCE（`SqExpr.star_merge`、`SqEval.nmerge/mleft/mright`），限定列（如 `a.id`）仍保留原侧 NULL。
+  - `IS DISTINCT FROM` / `IS NOT DISTINCT FROM`：复用 `EX_IS` 空值安全比较，`IS [NOT] DISTINCT FROM` 解析后正确取反语义。
+  - 聚合函数内部 `ORDER BY`：函数调用解析支持 `agg(args... ORDER BY expr [ASC|DESC] [NULLS FIRST|LAST], ...)`，`SqExpr.aorder/naorder`，在 `sq_eval_agg` 入口按排序键对组内行做稳定索引排序（`sq_agg_order_rows`/`sq_agg_ord_cmp_val`，默认 ASC NULLS FIRST、DESC NULLS LAST，支持 COLLATE），用于 `group_concat`/`string_agg`/`json_group_array`/`json_group_object`/`min/max` 等；`OVER` 窗口函数携带 ORDER BY 时按 SQLite 报 `ORDER BY may not be used with non-aggregate f()`。
+  - 新增 SQLite `unistr()`：支持 `\XXXX`、`\uXXXX`、`\UXXXXXXXX`、`\\`，非法转义报 `invalid Unicode escape`，NULL 传播。
+- 验证：O2 构建 `/tmp/w321_build7.log` RC=0、0 error。新增 `/tmp/w321_join_ok.cjs`（RIGHT/FULL/JOIN USING/NATURAL 合并列/链式连接/派生表/IS [NOT] DISTINCT FROM）与 Node v22.24 零 diff；`/tmp/w321_aggord.cjs`（聚合 ORDER BY/NULLS/DISTINCT/FILTER/表达式/窗口报错）零 diff；`/tmp/w321_unistr2.cjs`（转义与错误）零 diff；`/tmp/w321_wo.cjs` 窗口聚合 ORDER BY 报错零 diff。回归 w320_*、w319_fts/fts2/fts4、w318_fk/fk2/fk3、w317_probe、w316_join、w315_atomic 零 diff；三份基线 sha256 未变。
+- 遗留：`SELECT 1 IS DISTINCT FROM 1, 2 IS DISTINCT FROM 3` 无别名时表达式列名仍为通用 `expr`（值与语义正确，属既有表达式列名近似）；`unistr()` 未对孤立代理项/超范围码点做 WTF-8 细节复刻；聚合内部 ORDER BY 对错误路径的临时排序数组释放未全覆盖（正常路径已释放）；聚合 ORDER BY 与窗口帧、FILTER 组合仅做了基础测试。
