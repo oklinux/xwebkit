@@ -16911,6 +16911,129 @@ static int sq_cs_ask(VM *vm, Value onconf, int has_onconf, int ctype, int *res_o
     *res_out = (int)rv.u.n;
     return 1;
 }
+/* Foreign-key referential actions during applyChangeset(). DELETE rows (and
+ * PK-changing UPDATE records, which SQLite applies as DELETE+INSERT) run
+ * ON DELETE CASCADE/SET NULL/SET DEFAULT; non-PK key updates run ON UPDATE
+ * actions. NO ACTION/RESTRICT are left for the post-apply FK check. */
+static int sq_cs_fk_after_delete(VM *vm, SqDb *db, SqTable *p, SqVal *pvals, SqRow *pself, int depth) {
+    if (!db || !db->foreign_keys) return 1;
+    if (depth > 64) { sq_throw_sql(vm, "FOREIGN KEY constraint failed"); return -1; }
+    for (int ti = 0; ti < db->ntables; ti++) {
+        SqTable *c = db->tables[ti]; if (!c) continue;
+        for (int fi = 0; fi < c->nfks; fi++) {
+            SqFK *f = &c->fks[fi];
+            if (!f->ref_table || strcasecmp(f->ref_table, p->name)) continue;
+            int act = f->on_delete;
+            if (act != 2 && act != 3 && act != 4) continue;
+            const char *tcols[32]; int nt = sq_fk_target_cols(db, f, tcols, 32);
+            if (nt != f->nfrom || nt <= 0) continue;
+            int pcs[32], okc = 1;
+            for (int k = 0; k < nt; k++) { pcs[k] = sq_table_col(p, tcols[k]); if (pcs[k] < 0) { okc = 0; break; } }
+            if (!okc) continue;
+            int pnull = 0;
+            for (int k = 0; k < nt; k++) if (pvals[pcs[k]].t == SQ_NULL) pnull = 1;
+            if (pnull) continue;
+            for (int r = 0; r < c->nrow; ) {
+                SqRow *cr = c->rows[r]; if (!cr) { r++; continue; }
+                if (c == p && cr == pself) { r++; continue; }
+                int match = 1;
+                for (int k = 0; k < nt && match; k++) {
+                    if (f->from[k] < 0 || f->from[k] >= c->ncol) { match = 0; break; }
+                    const SqVal *cv = &cr->vals[f->from[k]];
+                    if (cv->t == SQ_NULL) { match = 0; break; }
+                    int isn = 0; if (sqval_cmp(cv, &pvals[pcs[k]], &isn) != 0) match = 0;
+                }
+                if (!match) { r++; continue; }
+                if (act == 2) {
+                    int sub = sq_cs_fk_after_delete(vm, db, c, cr->vals, cr, depth + 1);
+                    if (sub != 1) return sub;
+                    sq_row_unlink(c, r);
+                    continue;
+                }
+                for (int k = 0; k < nt; k++) {
+                    int ci = f->from[k]; if (ci < 0 || ci >= c->ncol) continue;
+                    sqval_free(&cr->vals[ci]);
+                    if (act == 3) sqval_null(&cr->vals[ci]);
+                    else if (c->cols[ci].has_default) sqval_copy(&cr->vals[ci], &c->cols[ci].def);
+                    else sqval_null(&cr->vals[ci]);
+                }
+                for (int k = 0; k < nt; k++) {
+                    int ci = f->from[k];
+                    if (ci >= 0 && ci < c->ncol && c->cols[ci].notnull && cr->vals[ci].t == SQ_NULL) return 0;
+                }
+                r++;
+            }
+        }
+    }
+    return 1;
+}
+static int sq_cs_fk_after_update(VM *vm, SqDb *db, SqTable *p, SqRow *pself, SqVal *ovals, SqVal *nvals, int depth) {
+    if (!db || !db->foreign_keys) return 1;
+    if (depth > 64) { sq_throw_sql(vm, "FOREIGN KEY constraint failed"); return -1; }
+    for (int ti = 0; ti < db->ntables; ti++) {
+        SqTable *c = db->tables[ti]; if (!c) continue;
+        for (int fi = 0; fi < c->nfks; fi++) {
+            SqFK *f = &c->fks[fi];
+            if (!f->ref_table || strcasecmp(f->ref_table, p->name)) continue;
+            int act = f->on_update;
+            if (act != 2 && act != 3 && act != 4) continue;
+            const char *tcols[32]; int nt = sq_fk_target_cols(db, f, tcols, 32);
+            if (nt != f->nfrom || nt <= 0) continue;
+            int pcs[32], okc = 1, changed = 0;
+            for (int k = 0; k < nt; k++) { pcs[k] = sq_table_col(p, tcols[k]); if (pcs[k] < 0) { okc = 0; break; } }
+            if (!okc) continue;
+            for (int k = 0; k < nt; k++) { int isn = 0; if (sqval_cmp(&ovals[pcs[k]], &nvals[pcs[k]], &isn) != 0) changed = 1; }
+            if (!changed) continue;
+            int onull = 0;
+            for (int k = 0; k < nt; k++) if (ovals[pcs[k]].t == SQ_NULL) onull = 1;
+            if (onull) continue;
+            for (int r = 0; r < c->nrow; r++) {
+                SqRow *cr = c->rows[r]; if (!cr) continue;
+                if (c == p && cr == pself) continue;
+                int match = 1;
+                for (int k = 0; k < nt && match; k++) {
+                    if (f->from[k] < 0 || f->from[k] >= c->ncol) { match = 0; break; }
+                    const SqVal *cv = &cr->vals[f->from[k]];
+                    if (cv->t == SQ_NULL) { match = 0; break; }
+                    int isn = 0; if (sqval_cmp(cv, &ovals[pcs[k]], &isn) != 0) match = 0;
+                }
+                if (!match) continue;
+                SqVal *cold = (SqVal *)sq_calloc((size_t)c->ncol, sizeof(SqVal));
+                for (int ci = 0; ci < c->ncol; ci++) sqval_copy(&cold[ci], &cr->vals[ci]);
+                for (int k = 0; k < nt; k++) {
+                    int ci = f->from[k]; if (ci < 0 || ci >= c->ncol) continue;
+                    sqval_free(&cr->vals[ci]);
+                    if (act == 2) sqval_copy(&cr->vals[ci], &nvals[pcs[k]]);
+                    else if (act == 3) sqval_null(&cr->vals[ci]);
+                    else if (c->cols[ci].has_default) sqval_copy(&cr->vals[ci], &c->cols[ci].def);
+                    else sqval_null(&cr->vals[ci]);
+                }
+                for (int k = 0; k < nt; k++) {
+                    int ci = f->from[k];
+                    if (ci >= 0 && ci < c->ncol && c->cols[ci].notnull && cr->vals[ci].t == SQ_NULL) { sqcs_vfree_arr(cold, c->ncol); return 0; }
+                }
+                int sub = sq_cs_fk_after_update(vm, db, c, cr, cold, cr->vals, depth + 1);
+                sqcs_vfree_arr(cold, c->ncol);
+                if (sub != 1) return sub;
+            }
+        }
+    }
+    return 1;
+}
+static void sq_cs_restore(SqDb *db, SqTable **backup, int nbackup);
+static int sq_cs_has_fk_actions(SqDb *db, SqTable *p, int for_update) {
+    if (!db || !p) return 0;
+    for (int ti = 0; ti < db->ntables; ti++) {
+        SqTable *c = db->tables[ti]; if (!c) continue;
+        for (int fi = 0; fi < c->nfks; fi++) {
+            SqFK *f = &c->fks[fi];
+            if (!f->ref_table || strcasecmp(f->ref_table, p->name)) continue;
+            int act = for_update ? f->on_update : f->on_delete;
+            if (act >= 2 && act <= 4) return 1;
+        }
+    }
+    return 0;
+}
 static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, int patch,
                               SqVal *oldv, SqVal *newv, int ncol,
                               Value onconf, int has_onconf,
@@ -16931,7 +17054,23 @@ static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, in
     if (op == 0x09) {
         int idx = sq_apply_find_pk(t, oldv);
         int ctype = idx < 0 ? 2 : (!sq_apply_row_matches_old(t, t->rows[idx], oldv) ? 1 : 0);
-        if (!ctype) { sq_row_unlink(t, idx); return 1; }
+        if (!ctype) {
+            if (db->foreign_keys && sq_cs_has_fk_actions(db, t, 0)) {
+                SqTable **fkb = sq_tables_clone(db->tables, db->ntables); int nfkb = db->ntables;
+                int fr = sq_cs_fk_after_delete(vm, db, t, t->rows[idx]->vals, t->rows[idx], 0);
+                if (fr != 1) {
+                    sq_cs_restore(db, fkb, nfkb);
+                    if (fr < 0) { *threw_out = 1; *res_out = 0; return 0; }
+                    int res = 0;
+                    if (!sq_cs_ask(vm, onconf, has_onconf, 4, &res, threw_out, misuse_out)) return *threw_out ? 0 : 1;
+                    if (res == 2) { *res_out = 0; return 0; }
+                    if (res == 0) return 1;
+                    *misuse_out = 1; return 1;
+                }
+                sq_tables_free(fkb, nfkb);
+            }
+            sq_row_unlink(t, idx); return 1;
+        }
         int res = 0;
         if (!sq_cs_ask(vm, onconf, has_onconf, ctype, &res, threw_out, misuse_out)) return *threw_out ? 0 : 1;
         if (res == 2) { *res_out = 0; return 0; }
@@ -16965,6 +17104,23 @@ static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, in
         ctype = sq_apply_new_check(vm, db, t, cand, idx, &crow);
     }
     if (!ctype) {
+        if (db->foreign_keys && sq_cs_has_fk_actions(db, t, pk_changed ? 0 : 1)) {
+            SqTable **fkb = sq_tables_clone(db->tables, db->ntables); int nfkb = db->ntables;
+            int fr;
+            if (pk_changed) fr = sq_cs_fk_after_delete(vm, db, t, t->rows[idx]->vals, t->rows[idx], 0);
+            else fr = sq_cs_fk_after_update(vm, db, t, t->rows[idx], t->rows[idx]->vals, cand, 0);
+            if (fr != 1) {
+                sq_cs_restore(db, fkb, nfkb);
+                sqcs_vfree_arr(cand, ncol);
+                if (fr < 0) { *threw_out = 1; *res_out = 0; return 0; }
+                int res = 0;
+                if (!sq_cs_ask(vm, onconf, has_onconf, 4, &res, threw_out, misuse_out)) return *threw_out ? 0 : 1;
+                if (res == 2) { *res_out = 0; return 0; }
+                if (res == 0) return 1;
+                *misuse_out = 1; return 1;
+            }
+            sq_tables_free(fkb, nfkb);
+        }
         long long oid = t->rows[idx]->rowid;
         sq_row_unlink(t, idx);
         sq_apply_put_row(t, cand, oid);
@@ -17012,17 +17168,88 @@ static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, in
     *misuse_out = 1;
     return 1;
 }
+/* Foreign-key violation key snapshots for applyChangeset(). SQLite checks
+ * foreign keys after all changeset records have been applied and reports
+ * SQLITE_CHANGESET_FOREIGN_KEY (5) only for violations introduced by the
+ * changeset, not for pre-existing violations. */
+typedef struct { char *p; size_t n, cap; } SqSb;
+static void sq_sb_put(SqSb *b, const void *d, size_t n) {
+    if (b->n + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 256;
+        while (nc < b->n + n + 1) nc *= 2;
+        b->p = (char *)xrealloc(b->p, nc); b->cap = nc;
+    }
+    if (n) memcpy(b->p + b->n, d, n);
+    b->n += n; b->p[b->n] = 0;
+}
+static void sq_sb_puts(SqSb *b, const char *s) { sq_sb_put(b, s, strlen(s)); }
+static void sq_sb_putv(SqSb *b, const SqVal *v) {
+    char tag[80];
+    switch (v->t) {
+        case SQ_NULL: sq_sb_puts(b, "N;"); break;
+        case SQ_INT: snprintf(tag, sizeof(tag), "I%lld;", v->i); sq_sb_puts(b, tag); break;
+        case SQ_REAL: snprintf(tag, sizeof(tag), "R%.17g;", v->r); sq_sb_puts(b, tag); break;
+        case SQ_TEXT: {
+            int len = v->len > 0 ? v->len : 0;
+            snprintf(tag, sizeof(tag), "T%d:", len); sq_sb_puts(b, tag);
+            if (len) sq_sb_put(b, v->s ? v->s : "", (size_t)len);
+            sq_sb_puts(b, ";"); break;
+        }
+        case SQ_BLOB: {
+            int len = v->len > 0 ? v->len : 0;
+            snprintf(tag, sizeof(tag), "B%d:", len); sq_sb_puts(b, tag);
+            if (len) sq_sb_put(b, v->b ? (const void *)v->b : (const void *)"", (size_t)len);
+            sq_sb_puts(b, ";"); break;
+        }
+        default: sq_sb_puts(b, "?;"); break;
+    }
+}
+typedef struct { char **keys; int n, cap; } SqFkList;
+static void sq_fk_list_add(SqFkList *l, char *k) {
+    if (l->n >= l->cap) { l->cap = l->cap ? l->cap * 2 : 8; l->keys = (char **)xrealloc(l->keys, sizeof(char *) * (size_t)l->cap); }
+    l->keys[l->n++] = k;
+}
+static int sq_fk_list_has(const SqFkList *l, const char *k) {
+    for (int i = 0; i < l->n; i++) if (!strcmp(l->keys[i], k)) return 1;
+    return 0;
+}
+static void sq_fk_list_free(SqFkList *l) {
+    for (int i = 0; i < l->n; i++) free(l->keys[i]);
+    free(l->keys); l->keys = NULL; l->n = l->cap = 0;
+}
+static void sq_fk_viol_keys(SqDb *db, SqFkList *out) {
+    if (!db) return;
+    for (int ti = 0; ti < db->ntables; ti++) {
+        SqTable *t = db->tables[ti];
+        if (!t || t->nfks <= 0) continue;
+        for (int r = 0; r < t->nrow; r++) {
+            SqRow *row = t->rows[r]; if (!row) continue;
+            for (int fi = 0; fi < t->nfks; fi++) {
+                if (sq_fk_child_ok(NULL, db, t, &t->fks[fi], row->vals)) continue;
+                SqSb b; memset(&b, 0, sizeof(b));
+                char hdr[160];
+                snprintf(hdr, sizeof(hdr), "%d:%s|r%lld|f%d|", t->temp ? 1 : 0, t->name ? t->name : "", row->rowid, fi);
+                sq_sb_puts(&b, hdr);
+                for (int ci = 0; ci < t->ncol; ci++) sq_sb_putv(&b, &row->vals[ci]);
+                sq_fk_list_add(out, b.p ? b.p : xstrdup(""));
+            }
+        }
+    }
+}
 static void sq_cs_restore(SqDb *db, SqTable **backup, int nbackup) {
     sq_tables_free(db->tables, db->ntables);
     db->tables = backup; db->ntables = nbackup; db->cap = nbackup;
 }
 static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
                        Value filter, int has_filter, Value onconf, int has_onconf,
-                       int *res_out, int *malformed_out, int *threw_out, int *misuse_out) {
-    *res_out = 1; *malformed_out = 0; *threw_out = 0; *misuse_out = 0;
+                       int *res_out, int *malformed_out, int *threw_out, int *misuse_out, int *fkerr_out) {
+    *res_out = 1; *malformed_out = 0; *threw_out = 0; *misuse_out = 0; *fkerr_out = 0;
     if (!db || !data || n == 0) return *res_out;
     SqTable **backup = sq_tables_clone(db->tables, db->ntables);
     int nbackup = db->ntables;
+    int check_fk = db->foreign_keys;
+    SqFkList fk_before; memset(&fk_before, 0, sizeof(fk_before));
+    if (check_fk) sq_fk_viol_keys(db, &fk_before);
     size_t pos = 0;
     int malformed = 0, stop = 0;
     while (pos < n && !malformed && !stop) {
@@ -17104,10 +17331,41 @@ static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
     }
     if (malformed || stop || *misuse_out) {
         sq_cs_restore(db, backup, nbackup);
+        sq_fk_list_free(&fk_before);
         if (malformed) { *malformed_out = 1; *res_out = 0; }
         if (stop && !malformed) *res_out = 0;
         return 0;
     }
+    if (check_fk && fk_before.n >= 0) {
+        SqFkList fk_after; memset(&fk_after, 0, sizeof(fk_after));
+        sq_fk_viol_keys(db, &fk_after);
+        int newfk = 0;
+        for (int i = 0; i < fk_after.n && !newfk; i++) {
+            if (!sq_fk_list_has(&fk_before, fk_after.keys[i])) newfk = 1;
+        }
+        sq_fk_list_free(&fk_after);
+        if (newfk) {
+            int omit = 0;
+            if (has_onconf) {
+                Value arg = v_num(5);
+                Value rv = call_value(vm, onconf, v_undef(), 1, &arg);
+                if (vm_stopped(vm)) {
+                    sq_cs_restore(db, backup, nbackup);
+                    sq_fk_list_free(&fk_before);
+                    *threw_out = 1; *res_out = 0;
+                    return 0;
+                }
+                if (rv.t == V_NUM && !isnan(rv.u.n) && rv.u.n == 0.0) omit = 1;
+            }
+            if (!omit) {
+                sq_cs_restore(db, backup, nbackup);
+                sq_fk_list_free(&fk_before);
+                *fkerr_out = 1; *res_out = 0;
+                return 0;
+            }
+        }
+    }
+    sq_fk_list_free(&fk_before);
     sq_tables_free(backup, nbackup);
     if (db->path && db->path[0] && strcmp(db->path, ":memory:") != 0) sq_db_save(db);
     *res_out = 1;
@@ -17362,11 +17620,19 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
                 if (!ta_view_get_num(ta, i, &dv)) { bad = 1; break; }
                 data[i] = (unsigned char)((long long)dv & 0xff);
             }
-            int result = 0, malformed = 0, threw = 0, misuse = 0;
-            if (!bad) sq_cs_apply(vm, db, data, (size_t)len, filter, has_filter, onconf, has_onconf, &result, &malformed, &threw, &misuse);
+            int result = 0, malformed = 0, threw = 0, misuse = 0, fkerr = 0;
+            if (!bad) sq_cs_apply(vm, db, data, (size_t)len, filter, has_filter, onconf, has_onconf, &result, &malformed, &threw, &misuse, &fkerr);
             else malformed = 1;
             free(data);
             if (threw) return v_undef();
+            if (fkerr) {
+                sq_throw_code(vm, "Error", "ERR_SQLITE_ERROR", "constraint failed");
+                if (vm->thrown.t == V_OBJ && vm->thrown.u.o) {
+                    obj_set(vm->thrown.u.o, "errcode", v_num(787));
+                    obj_set(vm->thrown.u.o, "errstr", v_str("constraint failed"));
+                }
+                return v_undef();
+            }
             if (misuse) {
                 sq_throw_code(vm, "Error", "ERR_SQLITE_ERROR", "bad parameter or other API misuse");
                 return v_undef();
