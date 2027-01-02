@@ -2325,13 +2325,18 @@ static void set_lvalue(VM *vm, Env *env, Node *target, Value v) {
 
 static void spread_values(VM *vm, Obj *a, Value v) {
     Value iter;
-    if (!iter_open(vm, v, &iter)) return;
+    int hm = gc_handle_count;
+    gc_push_handle(v_obj(a));
+    gc_push_handle(v);
+    if (!iter_open(vm, v, &iter)) { gc_pop_handles(hm); return; }
+    gc_push_handle(iter);
     for (;;) {
         Value x; int done = 0;
-        if (!iter_next_value(vm, iter, &x, &done)) return;
+        if (!iter_next_value(vm, iter, &x, &done)) { gc_pop_handles(hm); return; }
         if (done) break;
         array_push_raw(a, x);
     }
+    gc_pop_handles(hm);
 }
 static void apply_class_fields(VM *vm, Obj *ctor, Value inst) {
     if (!ctor || inst.t != V_OBJ) return;

@@ -392,6 +392,7 @@ static SqDb *g_sqdb[64];
 static int g_sqdb_count = 0;
 static Obj *g_sqdb_proto = NULL;
 static Obj *g_sqstmt_proto = NULL;
+static Obj *g_sqiter_proto = NULL;
 static Value g_sqdb_ctor = { V_UNDEF };
 static Value g_sqstmt_ctor = { V_UNDEF };
 static VM *g_sqvm = NULL;
@@ -15348,14 +15349,23 @@ static Obj *sq_row_to_js(VM *vm, SqStatement *st, SqResult *res, int ri) {
     for (int i = 0; i < n; i++) obj_set(o, res->names[i] ? res->names[i] : "", cv[i]);
     free(cv); return o;
 }
+static Obj *sq_stmt_iter_proto_get(VM *vm) {
+    if (g_sqiter_proto) return g_sqiter_proto;
+    Obj *p = obj_new(OBJ_OBJECT);
+    p->proto = vm->iterator_proto ? vm->iterator_proto : vm->object_proto;
+    obj_set(p, "next", modn_new_fn("next", 15160));
+    obj_set(p, "return", modn_new_fn("return", 15161));
+    if (!vm->iterator_proto) obj_set(p, "Symbol.\037iterator", modn_new_fn("[Symbol.iterator]", 15159));
+    Value ctor = modx_fn(vm, "StatementSyncIterator", 15120, v_undef());
+    function_define_meta(ctor.t == V_OBJ ? ctor.u.o : NULL, "StatementSyncIterator", 0);
+    obj_set(p, "constructor", ctor);
+    g_sqiter_proto = p;
+    return p;
+}
 static Value sq_make_iter(VM *vm, Obj *rows_arr) {
-    Obj *it = obj_new(OBJ_OBJECT); it->proto = vm->object_proto;
+    Obj *it = obj_new(OBJ_OBJECT); it->proto = sq_stmt_iter_proto_get(vm);
     obj_set(it, "\001rows", v_obj(rows_arr));
     obj_set(it, "\001idx", v_num(0));
-    Value nf = modn_new_fn("next", 15160);
-    obj_set(it, "next", nf);
-    Value sf = modn_new_fn("[Symbol.iterator]", 15159);
-    obj_define_data(it, "Symbol.\037iterator", sf, 0, 0, 1);
     return v_obj(it);
 }
 static int sq_replay_ddl_obj(SqDb *db, const char *sql, int kind, int order) {
@@ -15547,7 +15557,13 @@ static Value sq_run_stmt_mode(VM *vm, Value thisv, int argc, Value *argv, int mo
     if (!db || !db->open) { sq_throw_code(vm, "Error", "ERR_INVALID_STATE", "database is not open"); return v_undef(); }
     sq_fts_reset_query();
     if (mode >= 15126 && mode <= 15129) {
-        int val = argc > 0 ? value_to_bool(argv[0]) : 0;
+        const char *an = mode == 15126 ? "allowBareNamedParameters" : mode == 15127 ? "enabled" : mode == 15128 ? "readBigInts" : "returnArrays";
+        if (argc < 1 || argv[0].t != V_BOOL) {
+            char em[160]; snprintf(em, sizeof(em), "The \"%s\" argument must be a boolean.", an);
+            sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", em);
+            return v_undef();
+        }
+        int val = argv[0].u.b ? 1 : 0;
         if (mode == 15126) st->allow_bare = val;
         else if (mode == 15127) st->allow_unknown = val;
         else if (mode == 15128) st->read_bigints = val;
@@ -15774,6 +15790,7 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
         }
         if (mode == 15106) { /* location */
             db = sq_db_get_this(thisv); if (!db) { sq_throw_code(vm, "TypeError", "ERR_INVALID_THIS", "Illegal invocation"); return v_undef(); }
+            if (!db->open) { sq_throw_code(vm, "Error", "ERR_INVALID_STATE", "database is not open"); return v_undef(); }
             if (!db->path || !db->path[0] || !strcmp(db->path, ":memory:")) return v_null();
             return v_str(db->path);
         }
@@ -15912,19 +15929,20 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
     }
     if (mode >= 15121 && mode <= 15129) return sq_run_stmt_mode(vm, thisv, argc, argv, (int)mode);
     if (mode == 15159) return thisv; /* iterator[Symbol.iterator] */
-    if (mode == 15160) { /* iterator.next() */
-        if (thisv.t != V_OBJ || !thisv.u.o) { sq_throw_code(vm, "TypeError", "ERR_INVALID_THIS", "Illegal invocation"); return v_undef(); }
-        Value rows = obj_get(thisv.u.o, "\001rows");
+    if (mode == 15160 || mode == 15161) { /* iterator.next() / iterator.return() */
+        Value rows = (thisv.t == V_OBJ && thisv.u.o) ? obj_get(thisv.u.o, "\001rows") : v_undef();
+        if (rows.t != V_OBJ || !rows.u.o || rows.u.o->type != OBJ_ARRAY) { vm_throw_named(vm, "TypeError", "Illegal invocation"); return v_undef(); }
         Value idxv = obj_get(thisv.u.o, "\001idx");
         int idx = (int)value_to_number(idxv);
         Obj *res = obj_new(OBJ_OBJECT); res->proto = vm->object_proto;
-        if (rows.t == V_OBJ && rows.u.o && rows.u.o->type == OBJ_ARRAY && idx < rows.u.o->len) {
-            obj_set(res, "value", rows.u.o->items[idx]);
+        if (mode == 15160 && rows.t == V_OBJ && rows.u.o && rows.u.o->type == OBJ_ARRAY && idx < rows.u.o->len) {
             obj_set(res, "done", v_bool(0));
+            obj_set(res, "value", rows.u.o->items[idx]);
             obj_set(thisv.u.o, "\001idx", v_num(idx + 1));
         } else {
-            obj_set(res, "value", v_undef());
+            if (mode == 15161 || (rows.t == V_OBJ && rows.u.o && idx < rows.u.o->len)) obj_set(thisv.u.o, "\001idx", v_num(0x3fffffff));
             obj_set(res, "done", v_bool(1));
+            obj_set(res, "value", v_null());
         }
         return v_obj(res);
     }
@@ -15980,6 +15998,7 @@ static Obj *sq_db_proto_get(VM *vm) {
 static void msqlite_gc_mark(void) {
     if (g_sqdb_proto) gc_mark_obj(g_sqdb_proto);
     if (g_sqstmt_proto) gc_mark_obj(g_sqstmt_proto);
+    if (g_sqiter_proto) gc_mark_obj(g_sqiter_proto);
     if (g_sqdb_ctor.t == V_OBJ && g_sqdb_ctor.u.o) gc_mark_obj(g_sqdb_ctor.u.o);
     if (g_sqstmt_ctor.t == V_OBJ && g_sqstmt_ctor.u.o) gc_mark_obj(g_sqstmt_ctor.u.o);
     for (int i = 0; i < g_sqdb_count; i++) {

@@ -5684,3 +5684,13 @@
   - 参数绑定对齐 Node：JavaScript `Number` 统一按 SQLite REAL 绑定，`NaN` 绑定为 NULL；布尔值、`undefined` 绑定抛 `TypeError ERR_INVALID_ARG_TYPE`；BigInt 默认限安全整数，超出抛 `RangeError ERR_OUT_OF_RANGE`（原文数值），超过 int64 抛 `TypeError ERR_INVALID_ARG_VALUE BigInt value is too large to bind.`；`readBigInts=true` 时允许 int64 范围 BigInt；`expandedSQL` 的 REAL 整数值保持 `.0` 形式。
 - 验证：最终 O2 构建 `/tmp/w351_b6.log` RC=0、`error:` 0。新探针 `/tmp/w351_b.cjs` 覆盖 columns/sourceSQL/expandedSQL/视图/临时表/JOIN/UNION/RETURNING/PRAGMA 与 Node v22.24 对齐（仅复杂混合位置/命名参数错误编号、BigInt 绑定失败后的 expandedSQL 边角差异）；`/tmp/w351_c.cjs`（bool/undefined/BigInt/readBigInts 绑定）、`/tmp/w351_d.cjs`（Number storage class 与 NaN/Infinity/readBigInts）与 Node 零 diff；回归 w350_chk、w350_kw、w350_n2、w349_b、w348_t2 零 diff。
 - 遗留：复杂混合位置/命名参数绑定失败时错误中的参数序号与 Node 略有差异；已绑定大 BigInt 失败后 Node 的 expandedSQL 保留原数值而引擎显示 NULL；此前视图/触发器未限定表名阴影、ALTER TABLE 严格校验、附加 schema 回滚、FTS5、表达式索引等遗留不变。
+
+## w352: node:sqlite StatementSync 迭代器协议、setter 参数校验与 location 状态
+
+- `src/node_sqlite.inc.c` 16013→16032（+19）：
+  - 新增 `StatementSyncIterator` 共享迭代器原型（`g_sqiter_proto`，继承 `Iterator.prototype`，含 `next`/`return`/`constructor`，主循环 GC 标记），`StatementSync.iterate()` 返回实例继承该原型；`next()` 与 `return()` 做品牌校验（非迭代器对象抛 TypeError `Illegal invocation`），结果对象属性顺序 `done`/`value`，耗尽/关闭返回 `{done:true,value:null}`，`return()` 后保持关闭。
+  - `setAllowBareNamedParameters` / `setAllowUnknownNamedParameters` / `setReadBigInts` / `setReturnArrays` 严格校验参数为布尔值，缺参或非布尔抛 `ERR_INVALID_ARG_TYPE`（消息分别用 `allowBareNamedParameters`、`enabled`、`readBigInts`、`returnArrays`）。
+  - `DatabaseSync.location()` 在数据库未打开时抛出 `ERR_INVALID_STATE database is not open`（此前返回路径或 null）。
+- `src/interpreter.inc.c` 4385→4390（+5）：`spread_values()` 对结果数组、被展开值及迭代器做 GC 根保护（修复展开迭代器时局部值未入根句柄的隐患）。
+- 验证：最终 O2 构建 `/tmp/w352_b5.log` RC=0、`error:` 0。`/tmp/w352_l.cjs`（setter 返回值/非布尔校验/迭代器品牌检查/展开/解构/return）、`/tmp/w352_j.cjs`（迭代器原型链、Symbol.iterator、Array.from、return/next）与 Node v22.24 中兼容语法下零 diff；`/tmp/w352_m.cjs`（location 未打开/打开后）零 diff；回归 w351_c/d、w350_chk/kw/n2、w349_b、w348_t2 零 diff，w351_b 仍仅既有两处错误边角差异。三份基线 sha256 未变。
+- 遗留：引擎全局 `console.log` 用 ToString 而非 inspect，打印含 null 原型行对象的数组（如 `console.log([...stmt.iterate()])`）抛 `Cannot convert object to primitive value`，普通对象打印 `[object Object]`（全局既有差异，未在本轮改动 console 输出格式）；此前混合参数错误编号、BigInt 失败后 expandedSQL、视图/触发器阴影、ALTER TABLE 严格校验、附加 schema 回滚、FTS5、表达式索引等遗留不变。
