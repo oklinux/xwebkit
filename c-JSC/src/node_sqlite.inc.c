@@ -1574,6 +1574,12 @@ struct SqExpr {
     int frame_unit; /* 0 default, 1 ROWS, 2 RANGE, 3 GROUPS */
     int fstart_type, fend_type; /* 0 UNBOUNDED PRECEDING, 1 N PRECEDING, 2 CURRENT ROW, 3 N FOLLOWING, 4 UNBOUNDED FOLLOWING */
     SqExpr *fstart_expr, *fend_expr;
+    int frame_exclude; /* 0 NO OTHERS/default, 1 CURRENT ROW, 2 GROUP, 3 TIES */
+    /* named window reference (resolved after WINDOW clause parsing) */
+    char *wname;
+    char *wlabel;
+    int w_has_part, w_has_order, w_has_frame, w_paren_ref;
+    int w_resolved, w_resolving;
     /* FILTER (WHERE expr) on aggregate/window function */
     SqExpr *filter;
     char *coll; /* COLLATE clause attached to this expression */
@@ -1584,7 +1590,7 @@ static SqExpr *sq_expr_new(int kind) {
 static void sq_expr_free(SqExpr *e) {
     if (!e) return;
     sqval_free(&e->lit);
-    free(e->name); free(e->table); free(e->coll);
+    free(e->name); free(e->table); free(e->coll); free(e->wname); free(e->wlabel);
     sq_expr_free(e->a); sq_expr_free(e->b); sq_expr_free(e->c);
     for (int i = 0; i < e->nargs; i++) sq_expr_free(e->args[i]);
     free(e->args);
@@ -1642,8 +1648,14 @@ typedef struct {
     char **names;
     int *descs;
 } SqConsDef;
+typedef struct SqWinDef {
+    char *name;
+    SqExpr *spec;
+} SqWinDef;
 typedef struct SqStmt {
     int kind;
+    SqWinDef *wdefs;
+    int nwdefs;
     char *table;
     char *alias;
     char *tvf_name;
@@ -1810,15 +1822,12 @@ static int sq_parse_frame_bound(SqParser *p, SqExpr **num_out) {
     sq_expr_free(n); sq_perr(p, "near \"frame bound\": syntax error (expected PRECEDING or FOLLOWING)");
     return -1;
 }
-static void sq_parse_over_clause(SqParser *p, SqExpr *e) {
-    e->is_window = 1;
-    if (e->distinct) { sq_perr(p, "DISTINCT is not supported for window functions"); return; }
-    if (!sq_expect_ch(p, "(")) return;
-    if (sq_cur(p)->kind == SQ_TK_ID && !sq_is_kw(sq_cur(p), "PARTITION") && !sq_is_kw(sq_cur(p), "ORDER") &&
-        !sq_is_kw(sq_cur(p), "ROWS") && !sq_is_kw(sq_cur(p), "RANGE") && !sq_is_kw(sq_cur(p), "GROUPS") &&
-        !sq_is_ch(sq_cur(p), ")")) {
-        char wm[160]; snprintf(wm, sizeof(wm), "no such window: %s", sq_cur(p)->s ? sq_cur(p)->s : "");
-        sq_perr(p, wm); return;
+static int sq_parse_window_body(SqParser *p, SqExpr *e) {
+    SqTok *t = sq_cur(p);
+    if (t && t->kind == SQ_TK_ID && !sq_is_kw(t, "PARTITION") && !sq_is_kw(t, "ORDER") &&
+        !sq_is_kw(t, "ROWS") && !sq_is_kw(t, "RANGE") && !sq_is_kw(t, "GROUPS") && !sq_is_ch(t, ")")) {
+        char *wn = sq_take_id(p);
+        if (wn) { free(e->wname); e->wname = wn; e->w_paren_ref = 1; }
     }
     if (sq_accept_kw(p, "PARTITION")) {
         sq_expect_kw(p, "BY");
@@ -1859,8 +1868,126 @@ static void sq_parse_over_clause(SqParser *p, SqExpr *e) {
             e->fstart_type = sq_parse_frame_bound(p, &e->fstart_expr);
             e->fend_type = 2;
         }
+        if (sq_accept_kw(p, "EXCLUDE")) {
+            if (sq_accept_kw(p, "CURRENT")) { sq_expect_kw(p, "ROW"); e->frame_exclude = 1; }
+            else if (sq_accept_kw(p, "GROUP")) e->frame_exclude = 2;
+            else if (sq_accept_kw(p, "TIES")) e->frame_exclude = 3;
+            else if (sq_accept_kw(p, "NO")) { sq_expect_kw(p, "OTHERS"); e->frame_exclude = 0; }
+            else { char m[128]; snprintf(m, sizeof(m), "near \"%s\": syntax error", sq_cur(p)->s ? sq_cur(p)->s : ""); sq_perr(p, m); }
+        }
     }
+    /* record which clauses were explicitly present in this spec */
+    e->w_has_part = e->nwparts > 0;
+    e->w_has_order = e->nworder > 0;
+    e->w_has_frame = e->frame_unit != 0;
+    return !p->err;
+}
+static void sq_parse_over_clause(SqParser *p, SqExpr *e) {
+    e->is_window = 1;
+    if (e->distinct) { sq_perr(p, "DISTINCT is not supported for window functions"); return; }
+    if (!sq_expect_ch(p, "(")) return;
+    sq_parse_window_body(p, e);
     sq_expect_ch(p, ")");
+}
+static SqExpr *sq_expr_dup(const SqExpr *s) {
+    if (!s) return NULL;
+    SqExpr *d = sq_expr_new(s->kind);
+    d->op = s->op; d->neg = s->neg; d->distinct = s->distinct; d->star_merge = s->star_merge;
+    sqval_copy(&d->lit, &s->lit);
+    d->pidx = s->pidx; d->has_name = s->has_name;
+    if (s->name) d->name = xstrdup(s->name);
+    if (s->table) d->table = xstrdup(s->table);
+    if (s->coll) d->coll = xstrdup(s->coll);
+    if (s->wname) d->wname = xstrdup(s->wname);
+    if (s->wlabel) d->wlabel = xstrdup(s->wlabel);
+    d->a = sq_expr_dup(s->a); d->b = sq_expr_dup(s->b); d->c = sq_expr_dup(s->c);
+    d->nargs = s->nargs;
+    if (d->nargs > 0) { d->args = (SqExpr **)sq_calloc((size_t)d->nargs, sizeof(SqExpr *)); for (int i = 0; i < d->nargs; i++) d->args[i] = sq_expr_dup(s->args[i]); }
+    d->ncase = s->ncase;
+    if (d->ncase > 0) {
+        d->when_e = (SqExpr **)sq_calloc((size_t)d->ncase, sizeof(SqExpr *)); d->then_e = (SqExpr **)sq_calloc((size_t)d->ncase, sizeof(SqExpr *));
+        for (int i = 0; i < d->ncase; i++) { d->when_e[i] = sq_expr_dup(s->when_e[i]); d->then_e[i] = sq_expr_dup(s->then_e[i]); }
+    }
+    d->else_e = sq_expr_dup(s->else_e);
+    d->is_window = s->is_window; d->frame_unit = s->frame_unit; d->fstart_type = s->fstart_type; d->fend_type = s->fend_type; d->frame_exclude = s->frame_exclude;
+    d->w_has_part = s->w_has_part; d->w_has_order = s->w_has_order; d->w_has_frame = s->w_has_frame; d->w_paren_ref = s->w_paren_ref;
+    d->nwparts = s->nwparts;
+    if (d->nwparts > 0) { d->wparts = (SqExpr **)sq_calloc((size_t)d->nwparts, sizeof(SqExpr *)); for (int i = 0; i < d->nwparts; i++) d->wparts[i] = sq_expr_dup(s->wparts[i]); }
+    d->nworder = s->nworder;
+    if (d->nworder > 0) {
+        d->worder = (SqWinOrd *)sq_calloc((size_t)d->nworder, sizeof(SqWinOrd));
+        for (int i = 0; i < d->nworder; i++) { d->worder[i] = s->worder[i]; d->worder[i].e = sq_expr_dup(s->worder[i].e); d->worder[i].coll = NULL; }
+    }
+    d->fstart_expr = sq_expr_dup(s->fstart_expr); d->fend_expr = sq_expr_dup(s->fend_expr);
+    d->filter = sq_expr_dup(s->filter);
+    d->naorder = s->naorder;
+    if (d->naorder > 0) {
+        d->aorder = (SqWinOrd *)sq_calloc((size_t)d->naorder, sizeof(SqWinOrd));
+        for (int i = 0; i < d->naorder; i++) { d->aorder[i] = s->aorder[i]; d->aorder[i].e = sq_expr_dup(s->aorder[i].e); d->aorder[i].coll = NULL; }
+    }
+    /* subqueries are not cloned (not valid inside window specs) */
+    d->subquery = NULL;
+    return d;
+}
+static SqWinDef *sq_find_windef(SqStmt *s, const char *name) {
+    for (int i = s->nwdefs - 1; i >= 0; i--) if (s->wdefs[i].name && !strcasecmp(s->wdefs[i].name, name)) return &s->wdefs[i];
+    return NULL;
+}
+static void sq_win_move_clauses(SqExpr *dst, SqExpr *base) {
+    if (!dst->nwparts && base->nwparts) {
+        dst->wparts = (SqExpr **)sq_calloc((size_t)base->nwparts, sizeof(SqExpr *));
+        for (int i = 0; i < base->nwparts; i++) dst->wparts[i] = sq_expr_dup(base->wparts[i]);
+        dst->nwparts = base->nwparts;
+    }
+    if (!dst->nworder && base->nworder) {
+        dst->worder = (SqWinOrd *)sq_calloc((size_t)base->nworder, sizeof(SqWinOrd));
+        for (int i = 0; i < base->nworder; i++) { dst->worder[i] = base->worder[i]; dst->worder[i].e = sq_expr_dup(base->worder[i].e); dst->worder[i].coll = NULL; }
+        dst->nworder = base->nworder;
+    }
+    if (!dst->frame_unit && base->frame_unit) {
+        dst->frame_unit = base->frame_unit; dst->fstart_type = base->fstart_type; dst->fend_type = base->fend_type; dst->frame_exclude = base->frame_exclude;
+        dst->fstart_expr = sq_expr_dup(base->fstart_expr); dst->fend_expr = sq_expr_dup(base->fend_expr);
+    }
+}
+static int sq_resolve_window_ref(SqParser *p, SqStmt *s, SqExpr *e);
+static int sq_resolve_window_spec(SqParser *p, SqStmt *s, SqExpr *spec) {
+    if (!spec || !spec->wname || spec->w_resolved) return 1;
+    if (spec->w_resolving) { spec->w_resolved = 1; return 1; }
+    char *base = xstrdup(spec->wname);
+    SqWinDef *def = sq_find_windef(s, base);
+    if (!def) { char m[200]; snprintf(m, sizeof(m), "no such window: %s", base); sq_perr(p, m); free(base); return 0; }
+    if (def->spec == spec) { /* self reference resolves to empty base */ free(spec->wname); spec->wname = NULL; spec->w_resolved = 1; free(base); return 1; }
+    int curidx = -1, baseidx = -1;
+    for (int i = 0; i < s->nwdefs; i++) { if (&s->wdefs[i] == def) baseidx = i; if (s->wdefs[i].spec == spec) curidx = i; }
+    int forward = curidx >= 0 && baseidx > curidx;
+    if (forward) { /* forward base window reference: base spec is ignored */
+        free(spec->wname); spec->wname = NULL; spec->w_resolved = 1; free(base); return 1;
+    }
+    if (def->spec && def->spec->w_resolving) { char m[200]; snprintf(m, sizeof(m), "circular reference in window definition: %s", base); sq_perr(p, m); free(base); return 0; }
+    spec->w_resolving = 1;
+    int ok = sq_resolve_window_spec(p, s, def->spec);
+    if (ok && !forward && spec->w_has_part) { char m[200]; snprintf(m, sizeof(m), "cannot override PARTITION clause of window: %s", base); sq_perr(p, m); ok = 0; }
+    if (ok && !forward && (spec->w_has_frame || spec->w_paren_ref) && def->spec && def->spec->frame_unit) { char m[200]; snprintf(m, sizeof(m), "cannot override frame specification of window: %s", base); sq_perr(p, m); ok = 0; }
+    if (ok && !forward && spec->w_has_order && def->spec && def->spec->worder) { char m[200]; snprintf(m, sizeof(m), "cannot override ORDER BY clause of window: %s", base); sq_perr(p, m); ok = 0; }
+    if (ok) sq_win_move_clauses(spec, def->spec);
+    spec->w_resolving = 0;
+    spec->w_resolved = 1;
+    free(spec->wname); spec->wname = NULL;
+    free(base);
+    return ok;
+}
+static int sq_resolve_window_ref(SqParser *p, SqStmt *s, SqExpr *e) {
+    if (!e || p->err) return !p->err;
+    if (e->is_window && e->wname && !e->w_resolved) {
+        if (!sq_resolve_window_spec(p, s, e)) return 0;
+    }
+    if (!sq_resolve_window_ref(p, s, e->a) || !sq_resolve_window_ref(p, s, e->b) || !sq_resolve_window_ref(p, s, e->c)) return 0;
+    for (int i = 0; i < e->nargs; i++) if (!sq_resolve_window_ref(p, s, e->args[i])) return 0;
+    for (int i = 0; i < e->ncase; i++) if (!sq_resolve_window_ref(p, s, e->when_e[i]) || !sq_resolve_window_ref(p, s, e->then_e[i])) return 0;
+    if (!sq_resolve_window_ref(p, s, e->else_e)) return 0;
+    if (!sq_resolve_window_ref(p, s, e->filter)) return 0;
+    /* subqueries own their WINDOW scope; do not descend */
+    return 1;
 }
 static SqExpr *sq_parse_primary_atom(SqParser *p) {
     SqTok *t = sq_cur(p);
@@ -1979,8 +2106,12 @@ static SqExpr *sq_parse_primary_atom(SqParser *p) {
                     sq_expect_ch(p, ")");
                 }
             }
-            if (sq_accept_kw(p, "OVER")) {
-                sq_parse_over_clause(p, e);
+            if (sq_is_kw(sq_cur(p), "OVER")) {
+                int ovp = p->pos;
+                sq_next(p);
+                if (sq_cur(p)->kind == SQ_TK_ID) { e->is_window = 1; if (e->distinct) sq_perr(p, "DISTINCT is not supported for window functions"); else e->wname = sq_take_id(p); }
+                else sq_parse_over_clause(p, e);
+                if (!p->err && p->pos > ovp) e->wlabel = sq_stmt_src_slice(p->src, &p->tl, ovp, p->pos);
                 if (!p->err && e->naorder > 0) { char wm[200]; snprintf(wm, sizeof(wm), "ORDER BY may not be used with non-aggregate %s()", e->name ? e->name : ""); sq_perr(p, wm); }
             }
             return e;
@@ -2109,7 +2240,7 @@ static SqExpr *sq_parse_expr(SqParser *p) {
 }
 static int sq_is_clause_kw(SqTok *t) {
     if (!t || t->kind != SQ_TK_ID) return 0;
-    static const char *kws[] = {"FROM","WHERE","GROUP","ORDER","LIMIT","HAVING","OFFSET","UNION","INTERSECT","EXCEPT","JOIN","LEFT","RIGHT","INNER","OUTER","CROSS","NATURAL","FULL","USING","ON","SET","VALUES","WHEN","THEN","ELSE","END","AND","OR","RETURNING",NULL};
+    static const char *kws[] = {"FROM","WHERE","GROUP","ORDER","LIMIT","HAVING","OFFSET","UNION","INTERSECT","EXCEPT","JOIN","LEFT","RIGHT","INNER","OUTER","CROSS","NATURAL","FULL","USING","ON","SET","VALUES","WHEN","THEN","ELSE","END","AND","OR","RETURNING","WINDOW",NULL};
     for (int i = 0; kws[i]; i++) if (!strcasecmp(t->s, kws[i])) return 1;
     return 0;
 }
@@ -2296,6 +2427,8 @@ static int sq_parse_table_cons(SqParser *p, SqStmt *s) {
 }
 static void sq_stmt_free(SqStmt *s) {
     if (!s) return;
+    for (int i = 0; i < s->nwdefs; i++) { free(s->wdefs[i].name); sq_expr_free(s->wdefs[i].spec); }
+    free(s->wdefs);
     free(s->table); free(s->alias);
     free(s->tvf_name);
     for (int ti = 0; ti < s->ntvf_args; ti++) sq_expr_free(s->tvf_args[ti]);
@@ -2539,6 +2672,22 @@ static void sq_parse_select(SqParser *p, SqStmt *s) {
         }
     }
     if (sq_accept_kw(p, "HAVING")) s->having = sq_parse_expr(p);
+    if (sq_accept_kw(p, "WINDOW")) {
+        for (;;) {
+            char *wn = sq_take_id(p);
+            if (!wn) break;
+            if (!sq_expect_kw(p, "AS")) { free(wn); break; }
+            if (!sq_expect_ch(p, "(")) { free(wn); break; }
+            SqExpr *spec = sq_expr_new(EX_FUNC); spec->is_window = 1; spec->name = xstrdup("");
+            sq_parse_window_body(p, spec);
+            if (!sq_expect_ch(p, ")")) { sq_expr_free(spec); free(wn); break; }
+            s->wdefs = (SqWinDef *)xrealloc(s->wdefs, sizeof(SqWinDef) * (size_t)(s->nwdefs + 1));
+            s->wdefs[s->nwdefs].name = wn;
+            s->wdefs[s->nwdefs].spec = spec;
+            s->nwdefs++;
+            if (!sq_accept_ch(p, ",")) break;
+        }
+    }
     if (sq_accept_kw(p, "ORDER")) {
         sq_expect_kw(p, "BY");
         for (;;) {
@@ -2558,6 +2707,15 @@ static void sq_parse_select(SqParser *p, SqStmt *s) {
         s->limit = sq_parse_expr(p);
         if (sq_accept_kw(p, "OFFSET")) s->offset = sq_parse_expr(p);
         else if (sq_accept_ch(p, ",")) { s->offset = s->limit; s->limit = sq_parse_expr(p); }
+    }
+    if (!p->err) {
+        for (int wi = 0; wi < s->nwdefs && !p->err; wi++) sq_resolve_window_spec(p, s, s->wdefs[wi].spec);
+        for (int i = 0; i < s->nitems && !p->err; i++) sq_resolve_window_ref(p, s, s->items[i].e);
+        for (int i = 0; i < s->njoins && !p->err; i++) sq_resolve_window_ref(p, s, s->joins[i].on);
+        for (int i = 0; i < s->ngroup && !p->err; i++) sq_resolve_window_ref(p, s, s->group[i]);
+        sq_resolve_window_ref(p, s, s->having);
+        for (int i = 0; i < s->norder && !p->err; i++) sq_resolve_window_ref(p, s, s->order[i].e);
+        sq_resolve_window_ref(p, s, s->where); sq_resolve_window_ref(p, s, s->limit); sq_resolve_window_ref(p, s, s->offset);
     }
 }
 static SqStmt *sq_parse_query_term(SqParser *p) {
@@ -5751,23 +5909,36 @@ static int sq_win_frame_bounds(SqEval *base, SqExpr *e, SqWinRow *run, int m, in
     *out_s = s; *out_e = en;
     return 1;
 }
+static int sq_win_excl_pos(int excl, int pos, int curj, const int *peer_s, const int *peer_e) {
+    if (!excl) return 0;
+    if (excl == 1) return pos == curj;
+    if (excl == 2) return pos >= peer_s[curj] && pos <= peer_e[curj];
+    if (excl == 3) return pos >= peer_s[curj] && pos <= peer_e[curj] && pos != curj;
+    return 0;
+}
 static int sq_win_agg_grp(SqEval *base, SqExpr *e, SqRow **filtered, const SqWinGrp *wgrps,
-                          SqWinRow *wr, int ps, int fs, int fe, const SqWinGrp *curgrp, SqRow *cur, SqVal *out) {
+                          SqWinRow *wr, int ps, int fs, int fe, const SqWinGrp *curgrp, SqRow *cur,
+                          int excl, int curj, const int *peer_s, const int *peer_e, SqVal *out) {
     const char *fn = e->name ? e->name : "";
     int na = e->nargs, cnt = fe >= fs ? fe - fs + 1 : 0;
     VM *vm = base->vm;
     if (!strcasecmp(fn, "count")) {
         long long c = 0;
         if (na == 0 || (na > 0 && e->args[0]->kind == EX_STAR)) {
-            if (!e->filter) c = cnt;
+            if (!e->filter && !excl) c = cnt;
             else for (int q = 0; q < cnt; q++) {
-                int idx = wr[ps + fs + q].idx; SqVal fv;
+                int pos = fs + q;
+                if (sq_win_excl_pos(excl, pos, curj, peer_s, peer_e)) continue;
+                int idx = wr[ps + pos].idx; SqVal fv;
+                if (!e->filter) { c++; continue; }
                 if (!sq_win_eval_at(base, filtered[idx], wgrps ? &wgrps[idx] : NULL, e->filter, &fv)) return 0;
                 if (sqval_truth(&fv)) c++;
                 sqval_free(&fv);
             }
         } else for (int q = 0; q < cnt; q++) {
-            int idx = wr[ps + fs + q].idx;
+            int pos = fs + q;
+            if (sq_win_excl_pos(excl, pos, curj, peer_s, peer_e)) continue;
+            int idx = wr[ps + pos].idx;
             if (e->filter) {
                 SqVal fv;
                 if (!sq_win_eval_at(base, filtered[idx], wgrps ? &wgrps[idx] : NULL, e->filter, &fv)) return 0;
@@ -5788,7 +5959,9 @@ static int sq_win_agg_grp(SqEval *base, SqExpr *e, SqRow **filtered, const SqWin
             char *tmp = sqval_text_dup(&sv); free(sep); sep = tmp; sqval_free(&sv);
         }
         for (int q = 0; q < cnt; q++) {
-            int idx = wr[ps + fs + q].idx; SqVal v;
+            int pos = fs + q;
+            if (sq_win_excl_pos(excl, pos, curj, peer_s, peer_e)) continue;
+            int idx = wr[ps + pos].idx; SqVal v;
             if (e->filter) {
                 SqVal fv;
                 if (!sq_win_eval_at(base, filtered[idx], wgrps ? &wgrps[idx] : NULL, e->filter, &fv)) { free(sep); free(b.data); return 0; }
@@ -5806,7 +5979,9 @@ static int sq_win_agg_grp(SqEval *base, SqExpr *e, SqRow **filtered, const SqWin
     if (!strcasecmp(fn, "json_group_array")) {
         Buf b; buf_init(&b); buf_putc(&b, '['); int any = 0;
         for (int q = 0; q < cnt; q++) {
-            int idx = wr[ps + fs + q].idx; SqVal v;
+            int pos = fs + q;
+            if (sq_win_excl_pos(excl, pos, curj, peer_s, peer_e)) continue;
+            int idx = wr[ps + pos].idx; SqVal v;
             if (e->filter) {
                 SqVal fv;
                 if (!sq_win_eval_at(base, filtered[idx], wgrps ? &wgrps[idx] : NULL, e->filter, &fv)) { free(b.data); return 0; }
@@ -5822,7 +5997,9 @@ static int sq_win_agg_grp(SqEval *base, SqExpr *e, SqRow **filtered, const SqWin
     if (!strcasecmp(fn, "json_group_object")) {
         Buf b; buf_init(&b); buf_putc(&b, '{'); int any = 0;
         if (na >= 2) for (int q = 0; q < cnt; q++) {
-            int idx = wr[ps + fs + q].idx; const SqWinGrp *g = wgrps ? &wgrps[idx] : NULL; SqVal k;
+            int pos = fs + q;
+            if (sq_win_excl_pos(excl, pos, curj, peer_s, peer_e)) continue;
+            int idx = wr[ps + pos].idx; const SqWinGrp *g = wgrps ? &wgrps[idx] : NULL; SqVal k;
             if (e->filter) {
                 SqVal fv;
                 if (!sq_win_eval_at(base, filtered[idx], g, e->filter, &fv)) { free(b.data); return 0; }
@@ -5842,7 +6019,9 @@ static int sq_win_agg_grp(SqEval *base, SqExpr *e, SqRow **filtered, const SqWin
     }
     SqVal acc; sqval_null(&acc); int any = 0; double sum = 0; long long nnum = 0;
     for (int q = 0; q < cnt; q++) {
-        int idx = wr[ps + fs + q].idx; SqVal v;
+        int pos = fs + q;
+        if (sq_win_excl_pos(excl, pos, curj, peer_s, peer_e)) continue;
+        int idx = wr[ps + pos].idx; SqVal v;
         if (e->filter) {
             SqVal fv;
             if (!sq_win_eval_at(base, filtered[idx], wgrps ? &wgrps[idx] : NULL, e->filter, &fv)) { sqval_free(&acc); return 0; }
@@ -5995,12 +6174,20 @@ static int sq_win_compute(SqEval *base, struct SqWinCol *wc, SqRow **filtered, i
                         if (e->nargs < 1) { ok = sq_eval_error(vm, "wrong number of arguments"); }
                         else {
                             int pick = -1;
-                            if (!strcasecmp(fn, "first_value")) pick = fs;
-                            else if (!strcasecmp(fn, "last_value")) pick = fe;
-                            else {
+                            if (!strcasecmp(fn, "first_value")) {
+                                for (int p = fs; p <= fe; p++) if (!sq_win_excl_pos(e->frame_exclude, p, j, peer_s, peer_e)) { pick = p; break; }
+                            } else if (!strcasecmp(fn, "last_value")) {
+                                for (int p = fe; p >= fs; p--) if (!sq_win_excl_pos(e->frame_exclude, p, j, peer_s, peer_e)) { pick = p; break; }
+                            } else {
                                 long long nth = 1;
                                 if (e->nargs >= 2) { if (!sq_win_num_eval(&c, cur, curgrp, e->args[1], &nth)) ok = 0; }
-                                if (ok && nth >= 1) pick = fs + (int)nth - 1;
+                                if (ok && nth >= 1) {
+                                    long long seen = 0;
+                                    for (int p = fs; p <= fe; p++) {
+                                        if (sq_win_excl_pos(e->frame_exclude, p, j, peer_s, peer_e)) continue;
+                                        seen++; if (seen == nth) { pick = p; break; }
+                                    }
+                                }
                             }
                             if (ok && pick >= fs && pick <= fe && pick >= 0 && pick < m) {
                                 int pidx = wr[ps + pick].idx;
@@ -6009,12 +6196,17 @@ static int sq_win_compute(SqEval *base, struct SqWinCol *wc, SqRow **filtered, i
                             else if (ok) sqval_null(&res);
                         }
                     } else if (wgrps) {
-                        ok = sq_win_agg_grp(&c, e, filtered, wgrps, wr, ps, fs, fe, curgrp, cur, &res);
+                        ok = sq_win_agg_grp(&c, e, filtered, wgrps, wr, ps, fs, fe, curgrp, cur, e->frame_exclude, j, peer_s, peer_e, &res);
                     } else {
                         int cnt = fe >= fs ? fe - fs + 1 : 0;
                         SqRow **fr = cnt > 0 ? (SqRow **)xmalloc(sizeof(SqRow *) * (size_t)cnt) : NULL;
-                        for (int q = 0; q < cnt; q++) fr[q] = filtered[wr[ps + fs + q].idx];
-                        SqEval ac = c; ac.row = cur; ac.grows = fr; ac.ngrows = cnt; ac.wincols = NULL; ac.nwincols = 0; ac.win_row = 0;
+                        int nfr = 0;
+                        for (int q = 0; q < cnt; q++) {
+                            int pos = fs + q;
+                            if (sq_win_excl_pos(e->frame_exclude, pos, j, peer_s, peer_e)) continue;
+                            fr[nfr++] = filtered[wr[ps + pos].idx];
+                        }
+                        SqEval ac = c; ac.row = cur; ac.grows = fr; ac.ngrows = nfr; ac.wincols = NULL; ac.nwincols = 0; ac.win_row = 0;
                         ok = sq_eval_agg(&ac, e, &res);
                         free(fr);
                     }
@@ -7215,6 +7407,12 @@ static char *sq_expr_label(SqExpr *e, const char *alias) {
             buf_append(&b, al); free(al);
         }
         buf_putc(&b, ')');
+        if (e->filter) {
+            buf_append(&b, " FILTER (WHERE ");
+            char *fl = sq_expr_label(e->filter, NULL); buf_append(&b, fl); free(fl);
+            buf_append(&b, ")");
+        }
+        if (e->is_window && e->wlabel) { buf_putc(&b, ' '); buf_append(&b, e->wlabel); }
         char *r = (char *)buf_take(&b); return r ? r : xstrdup("");
     }
     if (e->kind == EX_STAR) return xstrdup("*");
