@@ -16702,6 +16702,20 @@ static void sq_sess_collect(SqTable *old, SqTable *cur, SqSessRec **out, int *no
             }
         }
     }
+    /* A PK-changing UPDATE that also changes a non-PK column leaves one old
+     * and one new row unmatched.  SQLite still emits DELETE(old)+INSERT(new)
+     * in that order; pair the sole remaining rows so sorting keeps the pair
+     * adjacent with DELETE first. */
+    {
+        int ro = 0, rn = 0, lo = -1, ln = -1;
+        for (int j = 0; j < oldn; j++) if (!om[j]) { ro++; lo = j; }
+        for (int i = 0; i < cur->nrow; i++) if (!cm[i]) { rn++; ln = i; }
+        if (ro == 1 && rn == 1 && lo >= 0 && ln >= 0) {
+            om[lo] = 1; cm[ln] = 1;
+            sq_sess_add_rec(&rs, &n, &cap, 0x09, old->rows[lo], NULL);
+            sq_sess_add_rec(&rs, &n, &cap, 0x12, old->rows[lo], cur->rows[ln]);
+        }
+    }
     for (int j = 0; j < oldn; j++) if (!om[j]) sq_sess_add_rec(&rs, &n, &cap, 0x09, old->rows[j], NULL);
     for (int i = 0; i < cur->nrow; i++) if (!cm[i]) sq_sess_add_rec(&rs, &n, &cap, 0x12, NULL, cur->rows[i]);
     free(om); free(cm);
@@ -17163,6 +17177,23 @@ static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, in
             }
             sq_apply_put_row(t, newv, 0); return 1;
         }
+        /* SQLite runs a BEFORE INSERT trigger before PK conflict resolution for
+         * an INSERT.  If it raises IGNORE the INSERT is skipped without calling
+         * the conflict callback; any trigger side effects stay.  Probe on a
+         * cloned table set and discard side effects unless IGNORE fired. */
+        if (ctype == 3 && db->ntriggers > 0) {
+            char ptm[128]; snprintf(ptm, sizeof(ptm), "%s", t->name);
+            SqTable **orig = db->tables; int on = db->ntables, ocap = db->cap;
+            db->tables = sq_tables_clone(orig, on); db->ntables = on; db->cap = on;
+            SqTable *tt = sq_find_table(db, ptm);
+            SqRow pctx; memset(&pctx, 0, sizeof(pctx)); pctx.vals = newv; pctx.rowid = tt ? sq_apply_peek_rid(tt, newv) : 0;
+            int pig = 0, pc4 = 0;
+            int pok = tt ? sq_cs_fire_trig(vm, db, tt, 1, 0, NULL, &pctx, NULL, 0, &pig, &pc4) : 1;
+            if (pok && pig && !pc4) { sq_tables_free(orig, on); return 1; }
+            sq_tables_free(db->tables, db->ntables);
+            db->tables = orig; db->ntables = on; db->cap = ocap;
+            if (!pok) { *threw_out = 1; *res_out = 0; return 0; }
+        }
         int res = 0;
         if (!sq_cs_ask(vm, onconf, has_onconf, ctype, &res, threw_out, misuse_out)) return *threw_out ? 0 : 1;
         if (res == 2) { *res_out = 0; return 0; }
@@ -17174,20 +17205,37 @@ static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, in
             SqTable **sna = sq_tables_clone(db->tables, db->ntables); int nsna = db->ntables;
             SqRow *drow = sq_cs_row_snapshot(t, t->rows[crow]->vals, t->rows[crow]->rowid);
             SqRow nctx; memset(&nctx, 0, sizeof(nctx)); nctx.vals = newv; nctx.rowid = sq_apply_peek_rid(t, newv);
-            int ign = 0, c4 = 0;
+            int ign = 0, c4 = 0, bdretry = 0;
             /* REPLACE conflict resolution deletes the conflicting row first,
-             * firing BEFORE/AFTER DELETE triggers, then inserts the new row. */
-            if (!sq_cs_fire_trig(vm, db, t, 3, 0, drow, NULL, NULL, 0, &ign, &c4)) {
-                sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol); *threw_out = 1; *res_out = 0; return 0;
-            }
-            if (c4) {
-                sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol);
-                sq_throw_sql(vm, "constraint failed");
-                if (vm->thrown.t == V_OBJ && vm->thrown.u.o) {
-                    obj_set(vm->thrown.u.o, "errcode", v_num(19));
-                    obj_set(vm->thrown.u.o, "errstr", v_undef());
+             * firing BEFORE/AFTER DELETE triggers, then inserts the new row.
+             * If BEFORE DELETE raises IGNORE the delete is skipped, trigger
+             * side effects remain and SQLite retries the conflict resolution
+             * (twice as INSERT PK conflict, then once as constraint conflict). */
+            for (;;) {
+                ign = 0; c4 = 0;
+                if (!sq_cs_fire_trig(vm, db, t, 3, 0, drow, NULL, NULL, 0, &ign, &c4)) {
+                    sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol); *threw_out = 1; *res_out = 0; return 0;
                 }
-                *threw_out = 1; *res_out = 0; return 0;
+                if (c4) {
+                    sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol);
+                    sq_throw_sql(vm, "constraint failed");
+                    if (vm->thrown.t == V_OBJ && vm->thrown.u.o) {
+                        obj_set(vm->thrown.u.o, "errcode", v_num(19));
+                        obj_set(vm->thrown.u.o, "errstr", v_undef());
+                    }
+                    *threw_out = 1; *res_out = 0; return 0;
+                }
+                if (!ign) break;
+                int ct2 = bdretry >= 2 ? 4 : 3;
+                int rr2 = 0;
+                if (!sq_cs_ask(vm, onconf, has_onconf, ct2, &rr2, threw_out, misuse_out)) {
+                    sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol);
+                    return *threw_out ? 0 : 1;
+                }
+                if (rr2 == 2) { sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol); *res_out = 0; return 0; }
+                if (rr2 == 0) { sq_tables_free(sna, nsna); sq_row_free(drow, tncol); return 1; }
+                if (ct2 == 4) { sq_cs_restore(db, sna, nsna); sq_row_free(drow, tncol); *misuse_out = 1; return 1; }
+                bdretry++;
             }
             int di = sq_apply_find_pk(t, newv);
             if (di < 0 && crow < t->nrow) di = crow;
@@ -17236,7 +17284,20 @@ static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, in
                 if (r2 == 2) { *res_out = 0; return 0; }
                 *misuse_out = 1; return 1;
             }
-            if (ign) { sq_tables_free(sna, nsna); sq_row_free(drow, tncol); return 1; }
+            if (ign) {
+                /* REPLACE's delete is undone when BEFORE INSERT raises IGNORE;
+                 * replay that trigger on the restored state so its side effects
+                 * (before the IGNORE) persist as in SQLite. */
+                sq_cs_restore(db, sna, nsna);
+                sq_row_free(drow, tncol);
+                SqTable *tr = sq_find_table(db, tnm);
+                if (tr) {
+                    SqRow rc2; memset(&rc2, 0, sizeof(rc2)); rc2.vals = newv; rc2.rowid = sq_apply_peek_rid(tr, newv);
+                    int ig2 = 0, c42 = 0;
+                    if (!sq_cs_fire_trig(vm, db, tr, 1, 0, NULL, &rc2, NULL, 0, &ig2, &c42)) { *threw_out = 1; *res_out = 0; return 0; }
+                }
+                return 1;
+            }
             SqRow *nr = sq_apply_put_row(t, newv, 0);
             nctx.rowid = nr ? nr->rowid : nctx.rowid;
             ign = 0; c4 = 0;
@@ -17592,7 +17653,7 @@ static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
     if (check_fk) sq_fk_viol_keys(db, &fk_before);
     size_t pos = 0;
     int malformed = 0, stop = 0;
-    while (pos < n && !malformed && !stop) {
+    while (pos < n && !malformed && !stop && !*misuse_out) {
         unsigned char hdr = data[pos++];
         int patch;
         if (hdr == 'T') patch = 0;
@@ -17619,7 +17680,7 @@ static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
         }
         SqTable *t = active ? sq_find_table(db, tname) : NULL;
         if (t && t->ncol != ncol) t = NULL;
-        while (pos < n && data[pos] != 'T' && data[pos] != 'P' && !malformed && !stop) {
+        while (pos < n && data[pos] != 'T' && data[pos] != 'P' && !malformed && !stop && !*misuse_out) {
             if (active) { t = sq_find_table(db, tname); if (t && t->ncol != ncol) t = NULL; }
             unsigned char op = data[pos++];
             if (op != 0x09 && op != 0x12 && op != 0x17) { malformed = 1; break; }
@@ -17713,6 +17774,7 @@ static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
     return 1;
 }
 
+static Value sq_global_sym(VM *vm, const char *desc);
 static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn) {
     (void)fn;
     if (mode == 15100) { /* DatabaseSync constructor */
@@ -17765,6 +17827,14 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
         Obj *o = obj_new(OBJ_OBJECT); o->proto = sq_db_proto_get(vm); o->helper_items = v_num(id);
         Value g1 = modx_fn(vm, "isOpen", 15110, v_undef()); obj_define_accessor(o, "isOpen", g1, v_undef());
         Value g2 = modx_fn(vm, "isTransaction", 15110, v_undef()); obj_define_accessor(o, "isTransaction", g2, v_undef());
+        { Prop *op1 = obj_find_prop(o, "isOpen"); if (op1) op1->configurable = 0;
+          Prop *op2 = obj_find_prop(o, "isTransaction"); if (op2) op2->configurable = 0; }
+        {
+            Value stv = sq_global_sym(vm, "sqlite-type");
+            char *stk = value_to_property_key(vm, stv);
+            obj_set(o, stk, v_str("node:sqlite"));
+            free(stk);
+        }
         /* keep key order isOpen,isTransaction */
         return v_obj(o);
     }
@@ -17777,7 +17847,7 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
     }
     if (mode >= 15101 && mode < 15120) {
         SqDb *db = NULL;
-        if (mode != 15101 && mode != 15102 && mode != 15103 && mode != 15104 && mode != 15105 && mode != 15106 && mode != 15107 && mode != 15108 && mode != 15109 && mode != 15111 && mode != 15112) { sq_throw_code(vm, "TypeError", "ERR_INVALID_THIS", "Illegal invocation"); return v_undef(); }
+        if (mode != 15101 && mode != 15102 && mode != 15103 && mode != 15104 && mode != 15105 && mode != 15106 && mode != 15107 && mode != 15108 && mode != 15109 && mode != 15111 && mode != 15112 && mode != 15113) { sq_throw_code(vm, "TypeError", "ERR_INVALID_THIS", "Illegal invocation"); return v_undef(); }
         if (mode == 15101) { /* open */
             db = sq_db_get_this(thisv); if (!db) { sq_throw_code(vm, "TypeError", "ERR_INVALID_THIS", "Illegal invocation"); return v_undef(); }
             if (db->open) { sq_throw_code(vm, "Error", "ERR_INVALID_STATE", "database is already open"); return v_undef(); }
@@ -17793,6 +17863,22 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
         if (mode == 15102) { /* close */
             db = sq_db_get_this(thisv); if (!db) { sq_throw_code(vm, "TypeError", "ERR_INVALID_THIS", "Illegal invocation"); return v_undef(); }
             if (!db->open) { sq_throw_code(vm, "Error", "ERR_INVALID_STATE", "database is not open"); return v_undef(); }
+            if (db->tx) db->tx = 0;
+            sq_savepoints_clear(db);
+            sq_db_save(db);
+            sq_tables_free(db->tables, db->ntables); db->tables = NULL; db->ntables = 0; db->cap = 0;
+            sq_tables_free(db->snap, db->nsnap); db->snap = NULL; db->nsnap = 0;
+            sq_func_free(db->funcs); db->funcs = NULL;
+            sq_db_clear_views(db);
+            sq_db_clear_indexes(db);
+            sq_db_clear_triggers(db);
+            sq_tx_ddl_clear(db);
+            db->schema_seq = 0; db->master_active = 0; db->temp_used = 0;
+            db->open = 0; return v_undef();
+        }
+        if (mode == 15113) { /* [Symbol.for('nodejs.dispose')](): close, ignoring errors */
+            db = sq_db_get_this(thisv);
+            if (!db || !db->open) return v_undef();
             if (db->tx) db->tx = 0;
             sq_savepoints_clear(db);
             sq_db_save(db);
@@ -18098,12 +18184,31 @@ static Obj *sq_stmt_proto_get(VM *vm) {
     g_sqstmt_proto = p;
     return p;
 }
+static Value sq_global_sym(VM *vm, const char *desc) {
+    if (!vm->symbol_registry) vm->symbol_registry = obj_new(OBJ_OBJECT);
+    Prop *pr = obj_find_prop(vm->symbol_registry, desc);
+    if (pr) return pr->val;
+    char nm[96]; snprintf(nm, sizeof(nm), "Symbol(%s)", desc);
+    Obj *sym = obj_new(OBJ_SYMBOL);
+    sym->name = xstrdup(nm); sym->symbol_has_desc = 1; sym->symbol_registered = 1;
+    symbol_assign_key(vm, sym); symbol_attach_proto(vm, sym);
+    obj_set(vm->symbol_registry, desc, v_obj(sym));
+    return v_obj(sym);
+}
 static Obj *sq_db_proto_get(VM *vm) {
     if (g_sqdb_proto) return g_sqdb_proto;
     Obj *p = obj_new(OBJ_OBJECT);
     const char *ms[] = {"open", "close", "prepare", "exec", "function", "location", "aggregate", "createSession", "applyChangeset", "enableLoadExtension", "loadExtension"};
     double modes[] = {15101, 15102, 15103, 15104, 15105, 15106, 15107, 15108, 15109, 15111, 15112};
     for (int i = 0; i < 11; i++) obj_set(p, ms[i], modn_new_fn(ms[i], modes[i]));
+    {
+        Value dsym = sq_global_sym(vm, "nodejs.dispose");
+        char *dkey = value_to_property_key(vm, dsym);
+        Value dfn = modn_new_fn("", 15113);
+        if (dfn.t == V_OBJ && dfn.u.o) function_define_meta(dfn.u.o, "", 0);
+        obj_set(p, dkey, dfn);
+        free(dkey);
+    }
     Value ctor = modx_fn(vm, "DatabaseSync", 15100, v_undef());
     function_define_meta(ctor.t == V_OBJ ? ctor.u.o : NULL, "DatabaseSync", 0);
     if (ctor.t == V_OBJ && ctor.u.o) obj_set(ctor.u.o, "prototype", v_obj(p));
