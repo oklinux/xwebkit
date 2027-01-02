@@ -181,6 +181,7 @@ typedef struct {
     int nto;
     char **to;
     int on_update, on_delete, match;
+    int deferrable, initially_deferred;
 } SqFKDef;
 typedef struct {
     int nfrom;
@@ -189,6 +190,7 @@ typedef struct {
     int nto;
     char **to;
     int on_update, on_delete;
+    int deferrable, initially_deferred;
 } SqFK;
 typedef struct {
     char *name;
@@ -302,7 +304,7 @@ typedef struct {
     int nindexes, indexcap;
     SqTrigger *triggers;
     int ntriggers, triggercap;
-    int user_version, application_id, foreign_keys, schema_version;
+    int user_version, application_id, foreign_keys, defer_fk, schema_version;
     int recursive_triggers;
     char *view_stack[32];
     int nview_stack;
@@ -389,7 +391,7 @@ static SqTable *sq_table_clone(const SqTable *t) {
             n->fks[i].nto = t->fks[i].nto;
             n->fks[i].to = (char **)xmalloc(sizeof(char *) * (size_t)(n->fks[i].nto ? n->fks[i].nto : 1));
             for (int k = 0; k < n->fks[i].nto; k++) n->fks[i].to[k] = t->fks[i].to[k] ? xstrdup(t->fks[i].to[k]) : NULL;
-            n->fks[i].on_update = t->fks[i].on_update; n->fks[i].on_delete = t->fks[i].on_delete;
+            n->fks[i].on_update = t->fks[i].on_update; n->fks[i].on_delete = t->fks[i].on_delete; n->fks[i].deferrable = t->fks[i].deferrable; n->fks[i].initially_deferred = t->fks[i].initially_deferred;
         }
     }
     if (t->ncons > 0) {
@@ -2133,11 +2135,13 @@ static int sq_parse_fk_tail(SqParser *p, SqFKDef *f) {
         } else if (sq_accept_kw(p, "MATCH")) {
             char *nm = sq_take_id(p); free(nm); f->match = 1;
         } else if (sq_accept_kw(p, "NOT")) {
-            sq_accept_kw(p, "DEFERRABLE");
+            sq_accept_kw(p, "DEFERRABLE"); f->deferrable = 0; f->initially_deferred = 0;
         } else if (sq_accept_kw(p, "DEFERRABLE")) {
-            /* initial deferred ignored */
+            f->deferrable = 1;
         } else if (sq_accept_kw(p, "INITIALLY")) {
-            char *nm = sq_take_id(p); free(nm);
+            if (sq_accept_kw(p, "DEFERRED")) { if (f->deferrable) f->initially_deferred = 1; }
+            else if (sq_accept_kw(p, "IMMEDIATE")) f->initially_deferred = 0;
+            else { char *nm = sq_take_id(p); free(nm); }
         } else break;
     }
     return 1;
@@ -2382,7 +2386,7 @@ static SqView *sq_find_view(SqDb *db, const char *name) {
 static int sq_is_pragma_tvf_name(const char *n) {
     if (!n || strncasecmp(n, "pragma_", 7)) return 0;
     const char *pn = n + 7;
-    static const char *names[] = {"table_info","table_xinfo","table_list","index_list","index_info","index_xinfo","foreign_key_list","database_list","foreign_keys","recursive_triggers","journal_mode","user_version","application_id","schema_version","encoding","page_size","integrity_check","quick_check","collation_list",NULL};
+    static const char *names[] = {"table_info","table_xinfo","table_list","index_list","index_info","index_xinfo","foreign_key_list","database_list","foreign_keys","defer_foreign_keys","recursive_triggers","journal_mode","user_version","application_id","schema_version","encoding","page_size","integrity_check","quick_check","collation_list",NULL};
     for (int i = 0; names[i]; i++) if (!strcasecmp(pn, names[i])) return 1;
     return 0;
 }
@@ -6525,7 +6529,7 @@ static void sq_table_copy_fks(SqTable *t, SqStmt *s) {
         f->nto = d->nto;
         f->to = (char **)xmalloc(sizeof(char *) * (size_t)(d->nto ? d->nto : 1));
         for (int k = 0; k < d->nto; k++) f->to[k] = d->to[k] ? xstrdup(d->to[k]) : NULL;
-        f->on_update = d->on_update; f->on_delete = d->on_delete;
+        f->on_update = d->on_update; f->on_delete = d->on_delete; f->deferrable = d->deferrable; f->initially_deferred = d->initially_deferred;
     }
 }
 static void sq_table_restore_fts(SqTable *t) {
@@ -6601,7 +6605,7 @@ static int sq_fk_target_cols(SqDb *db, SqFK *f, const char **out, int max) {
     for (int i = 0; i < pt->ncol && n < max; i++) if (pt->cols[i].pk) out[n++] = pt->cols[i].name;
     return n > 0 ? n : -1;
 }
-static int sq_fk_child_ok(VM *vm, SqDb *db, SqTable *t, SqFK *f, SqVal *vals) {
+static int sq_fk_child_ok_pend(VM *vm, SqDb *db, SqTable *t, SqFK *f, SqVal *vals, SqRow *skip, SqVal *pendnew) {
     if (!f || f->nfrom <= 0) return 1;
     for (int k = 0; k < f->nfrom; k++) {
         if (f->from[k] < 0 || f->from[k] >= t->ncol) return 0;
@@ -6617,10 +6621,11 @@ static int sq_fk_child_ok(VM *vm, SqDb *db, SqTable *t, SqFK *f, SqVal *vals) {
     }
     for (int r = 0; r < pt->nrow; r++) {
         SqRow *pr = pt->rows[r]; if (!pr) continue;
+        if (pr == skip && !pendnew) continue;
         int match = 1;
         for (int k = 0; k < nt && match; k++) {
             const SqVal *cv = &vals[f->from[k]];
-            const SqVal *pv = &pr->vals[pcs[k]];
+            const SqVal *pv = (pendnew && pr == skip) ? &pendnew[pcs[k]] : &pr->vals[pcs[k]];
             if (pv->t == SQ_NULL) { match = 0; break; }
             int isn = 0; int cmp = sqval_cmp(cv, pv, &isn);
             if (cmp != 0) match = 0;
@@ -6629,25 +6634,56 @@ static int sq_fk_child_ok(VM *vm, SqDb *db, SqTable *t, SqFK *f, SqVal *vals) {
     }
     return 0;
 }
+static int sq_fk_child_ok(VM *vm, SqDb *db, SqTable *t, SqFK *f, SqVal *vals) {
+    return sq_fk_child_ok_pend(vm, db, t, f, vals, NULL, NULL);
+}
+static int sq_fk_deferred(SqDb *db) { return db && db->foreign_keys && db->tx && db->defer_fk; }
+static int sq_fk_def_f(SqDb *db, SqFK *f) { return sq_fk_deferred(db) || (db && db->foreign_keys && db->tx && f && f->initially_deferred); }
+static int sq_db_has_deferred_fk(SqDb *db) {
+    if (!db || !db->foreign_keys) return 0;
+    if (db->defer_fk) return 1;
+    if (!db->tx) return 0;
+    for (int ti = 0; ti < db->ntables; ti++) {
+        SqTable *t = db->tables[ti]; if (!t) continue;
+        for (int i = 0; i < t->nfks; i++) if (sq_fk_def_f(db, &t->fks[i])) return 1;
+    }
+    return 0;
+}
+static int sq_fk_check_all(VM *vm, SqDb *db) {
+    if (!db->foreign_keys) return 1;
+    for (int ti = 0; ti < db->ntables; ti++) {
+        SqTable *t = db->tables[ti]; if (!t || t->nfks == 0) continue;
+        for (int r = 0; r < t->nrow; r++) {
+            SqRow *row = t->rows[r]; if (!row) continue;
+            for (int i = 0; i < t->nfks; i++) {
+                if (!db->defer_fk && !t->fks[i].initially_deferred) continue;
+                if (!sq_fk_child_ok(vm, db, t, &t->fks[i], row->vals)) { sq_throw_sql(vm, "FOREIGN KEY constraint failed"); return 0; }
+            }
+        }
+    }
+    return 1;
+}
 static int sq_fk_check_row(VM *vm, SqDb *db, SqTable *t, SqVal *vals) {
     if (!db->foreign_keys || !t || t->nfks == 0) return 1;
     for (int i = 0; i < t->nfks; i++) {
+        if (sq_fk_def_f(db, &t->fks[i])) continue;
         if (!sq_fk_child_ok(vm, db, t, &t->fks[i], vals)) { sq_throw_sql(vm, "FOREIGN KEY constraint failed"); return 0; }
     }
     return 1;
 }
 /* Parent DELETE handling for each child table referencing p. Returns 1 ok, 0 error. */
-static int sq_fk_parent_delete(VM *vm, SqDb *db, SqTable *p, SqVal *pvals) {
+static int sq_fk_parent_delete_d(VM *vm, SqDb *db, SqTable *p, SqVal *pvals, SqRow *pself, int depth) {
     if (!db->foreign_keys) return 1;
+    if (depth > 64) { sq_throw_sql(vm, "FOREIGN KEY constraint failed"); return 0; }
     for (int pass = 0; pass < 2; pass++) {
         for (int ti = 0; ti < db->ntables; ti++) {
-            SqTable *c = db->tables[ti]; if (!c || c == p) continue;
+            SqTable *c = db->tables[ti]; if (!c) continue;
             for (int fi = 0; fi < c->nfks; fi++) {
                 SqFK *f = &c->fks[fi];
                 if (!f->ref_table || strcasecmp(f->ref_table, p->name)) continue;
-                int casc = (f->on_delete == 2);
-                if (pass == 0 && !casc) continue;
-                if (pass == 1 && casc) continue;
+                int casc = (f->on_delete == 2), setn = (f->on_delete == 3), setd = (f->on_delete == 4);
+                if (pass == 0 && !(casc || setn || setd)) continue;
+                if (pass == 1 && (casc || setn || setd)) continue;
                 const char *tcols[32]; int nt = sq_fk_target_cols(db, f, tcols, 32);
                 if (nt != f->nfrom || nt <= 0) continue;
                 int pcs[32];
@@ -6658,6 +6694,7 @@ static int sq_fk_parent_delete(VM *vm, SqDb *db, SqTable *p, SqVal *pvals) {
                 if (pnull) continue;
                 for (int r = 0; r < c->nrow; ) {
                     SqRow *cr = c->rows[r]; if (!cr) { r++; continue; }
+                    if (c == p && cr == pself) { r++; continue; }
                     int match = 1;
                     for (int k = 0; k < nt && match; k++) {
                         if (f->from[k] < 0 || f->from[k] >= c->ncol) { match = 0; break; }
@@ -6667,10 +6704,30 @@ static int sq_fk_parent_delete(VM *vm, SqDb *db, SqTable *p, SqVal *pvals) {
                     }
                     if (!match) { r++; continue; }
                     if (casc) {
+                        if (!sq_fk_parent_delete_d(vm, db, c, cr->vals, cr, depth + 1)) return 0;
                         sq_row_free(cr, c->ncol);
                         for (int q = r; q + 1 < c->nrow; q++) c->rows[q] = c->rows[q + 1];
                         c->nrow--; continue;
                     }
+                    if (setn || setd) {
+                        for (int k = 0; k < nt; k++) {
+                            int ci = f->from[k];
+                            if (ci < 0 || ci >= c->ncol) continue;
+                            sqval_free(&cr->vals[ci]);
+                            if (setn) sqval_null(&cr->vals[ci]);
+                            else if (c->cols[ci].has_default) sqval_copy(&cr->vals[ci], &c->cols[ci].def);
+                            else sqval_null(&cr->vals[ci]);
+                        }
+                        for (int k = 0; k < nt; k++) {
+                            int ci = f->from[k];
+                            if (ci >= 0 && ci < c->ncol && c->cols[ci].notnull && cr->vals[ci].t == SQ_NULL) {
+                                char mb[256]; snprintf(mb, sizeof(mb), "NOT NULL constraint failed: %s.%s", c->name, c->cols[ci].name); sq_throw_sql(vm, mb); return 0;
+                            }
+                        }
+                        if (!setn && !sq_fk_child_ok_pend(vm, db, c, f, cr->vals, p == sq_find_table(db, f->ref_table) ? pself : NULL, NULL)) { sq_throw_sql(vm, "FOREIGN KEY constraint failed"); return 0; }
+                        r++; continue;
+                    }
+                    if (sq_fk_def_f(db, f)) { r++; continue; }
                     sq_throw_sql(vm, "FOREIGN KEY constraint failed"); return 0;
                 }
             }
@@ -6678,8 +6735,11 @@ static int sq_fk_parent_delete(VM *vm, SqDb *db, SqTable *p, SqVal *pvals) {
     }
     return 1;
 }
+static int sq_fk_parent_delete(VM *vm, SqDb *db, SqTable *p, SqVal *pvals, SqRow *pself) {
+    return sq_fk_parent_delete_d(vm, db, p, pvals, pself, 0);
+}
 /* Parent UPDATE handling: reject or propagate changed referenced key. */
-static int sq_fk_parent_update(VM *vm, SqDb *db, SqTable *p, SqVal *ovals, SqVal *nvals) {
+static int sq_fk_parent_update(VM *vm, SqDb *db, SqTable *p, SqRow *pself, SqVal *ovals, SqVal *nvals) {
     if (!db->foreign_keys) return 1;
     for (int ti = 0; ti < db->ntables; ti++) {
         SqTable *c = db->tables[ti]; if (!c || c == p) continue;
@@ -6710,8 +6770,28 @@ static int sq_fk_parent_update(VM *vm, SqDb *db, SqTable *p, SqVal *ovals, SqVal
                         int ci = f->from[k]; sqval_free(&cr->vals[ci]); sqval_copy(&cr->vals[ci], &nvals[pcs[k]]);
                     }
                 } else if (f->on_update == 3) { /* SET NULL */
-                    for (int k = 0; k < nt; k++) { int ci = f->from[k]; sqval_free(&cr->vals[ci]); sqval_null(&cr->vals[ci]); }
+                    for (int k = 0; k < nt; k++) {
+                        int ci = f->from[k]; sqval_free(&cr->vals[ci]); sqval_null(&cr->vals[ci]);
+                        if (ci >= 0 && ci < c->ncol && c->cols[ci].notnull) {
+                            char mb[256]; snprintf(mb, sizeof(mb), "NOT NULL constraint failed: %s.%s", c->name, c->cols[ci].name); sq_throw_sql(vm, mb); return 0;
+                        }
+                    }
+                } else if (f->on_update == 4) { /* SET DEFAULT */
+                    for (int k = 0; k < nt; k++) {
+                        int ci = f->from[k]; if (ci < 0 || ci >= c->ncol) continue;
+                        sqval_free(&cr->vals[ci]);
+                        if (c->cols[ci].has_default) sqval_copy(&cr->vals[ci], &c->cols[ci].def);
+                        else sqval_null(&cr->vals[ci]);
+                    }
+                    for (int k = 0; k < nt; k++) {
+                        int ci = f->from[k];
+                        if (ci >= 0 && ci < c->ncol && c->cols[ci].notnull && cr->vals[ci].t == SQ_NULL) {
+                            char mb[256]; snprintf(mb, sizeof(mb), "NOT NULL constraint failed: %s.%s", c->name, c->cols[ci].name); sq_throw_sql(vm, mb); return 0;
+                        }
+                    }
+                    if (!sq_fk_child_ok_pend(vm, db, c, f, cr->vals, p == sq_find_table(db, f->ref_table) ? pself : NULL, nvals)) { sq_throw_sql(vm, "FOREIGN KEY constraint failed"); return 0; }
                 } else {
+                    if (sq_fk_def_f(db, f)) continue;
                     sq_throw_sql(vm, "FOREIGN KEY constraint failed"); return 0;
                 }
             }
@@ -8256,6 +8336,11 @@ static int sq_exec_pragma(VM *vm, SqDb *db, SqStmt *s, SqResult *res) {
         const char *cn[1] = {"foreign_keys"}; sq_result_free(res); sq_res_init_cols(res, cn, 1);
         SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal)); sqval_int(&vals[0], db->foreign_keys ? 1 : 0); sq_res_push_row(res, vals); return 1;
     }
+    if (!strcasecmp(name, "defer_foreign_keys")) {
+        if (arg) { db->defer_fk = sq_pragma_truth_arg(arg); return 1; }
+        const char *cn[1] = {"defer_foreign_keys"}; sq_result_free(res); sq_res_init_cols(res, cn, 1);
+        SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal)); sqval_int(&vals[0], db->defer_fk ? 1 : 0); sq_res_push_row(res, vals); return 1;
+    }
     if (!strcasecmp(name, "recursive_triggers")) {
         if (arg) { db->recursive_triggers = sq_pragma_truth_arg(arg); return 1; }
         const char *cn[1] = {"recursive_triggers"}; sq_result_free(res); sq_res_init_cols(res, cn, 1);
@@ -9063,6 +9148,8 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
     }
     if (s->kind == ST_COMMIT) {
         if (!db->tx) { sq_throw_sql(vm, "cannot commit - no transaction is active"); return 0; }
+        if (sq_db_has_deferred_fk(db) && !sq_fk_check_all(vm, db)) return 0;
+        db->defer_fk = 0;
         sq_savepoints_clear(db);
         sq_tables_free(db->snap, db->nsnap); db->snap = NULL; db->nsnap = 0; sq_tx_ddl_clear(db); db->tx = 0;
         if (!sq_db_save(db)) { sq_throw_sql(vm, "unable to write database file"); return 0; }
@@ -9074,6 +9161,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
         sq_tables_free(db->tables, db->ntables); db->tables = db->snap; db->ntables = db->nsnap; db->cap = db->nsnap; db->snap = NULL; db->nsnap = 0;
         sq_tx_ddl_restore(db); sq_tx_ddl_clear(db); db->tx = 0;
         db->user_version = db->tx_user_version; db->application_id = db->tx_application_id;
+        db->defer_fk = 0;
         db->last_changes = 0; return 1;
     }
     if (s->kind == ST_SAVEPOINT) {
@@ -9325,6 +9413,10 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
             for (int ti = 0; ti < db->ntriggers; ti++) if (db->triggers[ti].table && !strcasecmp(db->triggers[ti].table, t->name)) { free(db->triggers[ti].table); db->triggers[ti].table = xstrdup(s->alias); if (db->triggers[ti].sql) { char *ns = sq_rewrite_ddl_ident(db->triggers[ti].sql, t->name, s->alias); free(db->triggers[ti].sql); db->triggers[ti].sql = ns; } }
             for (int ii = 0; ii < db->nindexes; ii++) if (db->indexes[ii].table && !strcasecmp(db->indexes[ii].table, t->name)) { free(db->indexes[ii].table); db->indexes[ii].table = xstrdup(s->alias); if (db->indexes[ii].sql) { char *ns = sq_rewrite_ddl_ident(db->indexes[ii].sql, t->name, s->alias); free(db->indexes[ii].sql); db->indexes[ii].sql = ns; } }
             if (t->sql) { char *nsql = sq_rewrite_ddl_ident(t->sql, t->name, s->alias); free(t->sql); t->sql = nsql; }
+            for (int ti = 0; ti < db->ntables; ti++) {
+                SqTable *ct = db->tables[ti]; if (!ct) continue;
+                for (int fi = 0; fi < ct->nfks; fi++) if (ct->fks[fi].ref_table && !strcasecmp(ct->fks[fi].ref_table, t->name)) { free(ct->fks[fi].ref_table); ct->fks[fi].ref_table = xstrdup(s->alias); }
+            }
             free(t->name); t->name = xstrdup(s->alias);
         } else if (s->alter_action == 3) {
             int ci = s->alter_col ? sq_table_col(t, s->alter_col) : -1;
@@ -9344,6 +9436,14 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
                     free(t->checks[qi].expr); t->checks[qi].expr = ne;
                 }
                 sq_check_ast_release(t->checks[qi].ast); t->checks[qi].ast = NULL;
+            }
+            for (int ti = 0; ti < db->ntables; ti++) {
+                SqTable *ct = db->tables[ti]; if (!ct) continue;
+                for (int fi = 0; fi < ct->nfks; fi++) {
+                    SqFK *fk = &ct->fks[fi];
+                    if (!fk->ref_table || strcasecmp(fk->ref_table, t->name)) continue;
+                    for (int k = 0; k < fk->nto; k++) if (fk->to[k] && !strcasecmp(fk->to[k], t->cols[ci].name)) { free(fk->to[k]); fk->to[k] = xstrdup(s->alias); }
+                }
             }
             free(t->cols[ci].name); t->cols[ci].name = xstrdup(s->alias);
         } else if (s->alter_action == 2) {
@@ -9930,7 +10030,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
                         else if (cr < 0) vok = 0;
                     }
                     if (vok && t->nfks > 0 && db->foreign_keys) { if (!sq_fk_check_row(vm, db, t, sc)) vok = 0; }
-                    if (vok && db->foreign_keys) { if (!sq_fk_parent_update(vm, db, t, row->vals, sc)) vok = 0; }
+                    if (vok && db->foreign_keys) { if (!sq_fk_parent_update(vm, db, t, row, row->vals, sc)) vok = 0; }
                     for (int k = 0; k < t->ncol; k++) sqval_free(&sc[k]);
                     free(sc);
                     if (!vok) {
@@ -10047,7 +10147,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
                                     else if (cr < 0) vok = 0;
                                 }
                                 if (vok && t->nfks > 0 && db->foreign_keys) { if (!sq_fk_check_row(vm, db, t, sc)) vok = 0; }
-                                if (vok && db->foreign_keys) { if (!sq_fk_parent_update(vm, db, t, row->vals, sc)) vok = 0; }
+                                if (vok && db->foreign_keys) { if (!sq_fk_parent_update(vm, db, t, row, row->vals, sc)) vok = 0; }
                                 for (int k = 0; k < t->ncol; k++) sqval_free(&sc[k]);
                                 free(sc);
                                 if (!vok) {
@@ -10132,7 +10232,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
                     if (db->trig_ignore) db->trig_ignore = 0;
                     sq_row_free(dold, t->ncol);
                 }
-                if (t->nfks > 0 || db->foreign_keys) { if (!sq_fk_parent_delete(vm, db, t, row->vals)) { return 0; } }
+                if (t->nfks > 0 || db->foreign_keys) { if (!sq_fk_parent_delete(vm, db, t, row->vals, row)) { return 0; } }
                 sq_row_free(row, t->ncol); changes++;
             }
             else t->rows[out++] = row;

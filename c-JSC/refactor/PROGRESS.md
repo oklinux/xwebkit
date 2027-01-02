@@ -5338,3 +5338,13 @@
   - 辅助函数：`highlight(table,col,open,close)`、`snippet(table,col,open,close,ellipsis,tokens)`、`bm25(...)` 基础实现（基于全局当前 MATCH 查询与当前行，逐行输出）。
 - 验证：O2 构建 `/tmp/w319_build6.log` RC=0、0 error。新增 `/tmp/w319_fts.cjs`（MATCH AND/OR/列过滤/短语/前缀/NOT、多表、rowid）、`/tmp/w319_fts2.cjs`（UNINDEXED、highlight/snippet、文件重开、表结构）与 `/tmp/w319_fts4.cjs`（括号/OR/列级 MATCH/删除更新后查询/前缀）均与 Node v22.24 零 diff；回归 w318_fk、w318_fk2、w318_fk3、w317_probe、w316_join、w315_atomic 零 diff；三份基线 sha256 未变。
 - 遗留：FTS5 目前为动态扫描实现，无持久化倒排索引与 bm25 精确评分（`rank` 当前返回 0.0，bm25 为命中数近似）；tokenizer 仅简化的 ASCII/UTF-8 小写分词，不支持 porter/trigram、NEAR 精确语义、`MATCH` 错误文案与非法查询校验、fts5vocab 虚拟表、contentless/external content 表；非 FTS 列使用 MATCH 的错误对齐有限。
+
+## w320: node:sqlite 外键动作补全、延迟约束与 ALTER 外键元数据联动
+
+- `src/node_sqlite.inc.c` 10978→11078（+100）：
+  - `ON DELETE/UPDATE SET NULL / SET DEFAULT`：父表删除/更新时对匹配子行置 NULL 或列默认值；SET DEFAULT 结果行按父表当前状态（排除/代入正在删除/更新的父行）重新校验，未命中父键报 `FOREIGN KEY constraint failed`，子列 NOT NULL 被置 NULL 报 `NOT NULL constraint failed: 表.列`。
+  - `ON DELETE CASCADE` 递归化并支持自引用表：删除父行时先递归通知更下层子表删除，再移除子行；传入当前父行指针避免自引用误删父行，深度上限 64。
+  - 延迟外键：`PRAGMA defer_foreign_keys` 读写（事务内跳过检查，COMMIT 全库校验失败时报错并回滚/复位，ROLLBACK 复位）；`SqFKDef`/`SqFK` 增加 `deferrable`/`initially_deferred`，解析 `REFERENCES ... ON UPDATE/DELETE ... DEFERRABLE [NOT] [INITIALLY DEFERRED|IMMEDIATE]`，克隆/建表复制保留，事务内仅对 INITIALLY DEFERRED 或全局 pragma 生效的外键跳过检查，COMMIT 按延迟外键校验。
+  - `ALTER TABLE RENAME TO` 同步所有引用表的 `ref_table`；`ALTER TABLE RENAME COLUMN` 同步所有引用该表的外键 `to` 列名（含自引用），保证后续级联/外键列表继续生效。
+- 验证：O2 构建 `/tmp/w320_build5.log` RC=0、0 error。新增 `/tmp/w320_fk.cjs`（SET DEFAULT/NULL、无效默认回滚、父表更新级联、多层与自引用 CASCADE）、`/tmp/w320_defer.cjs`（defer_foreign_keys、COMMIT 失败自动回滚/复位、FK 关闭与 ROLLBACK）、`/tmp/w320_fknn.cjs`（SET NULL + NOT NULL）、`/tmp/w320_fkdef.cjs`（DEFERRABLE INITIALLY DEFERRED/IMMEDIATE，含 ORDER BY 对齐行序）、`/tmp/w320_alter.cjs`（RENAME COLUMN/TO 后外键列表与级联）均与 Node v22.24 零 diff；回归 w318_fk/w318_fk2/w318_fk3、w317_probe、w316_join、w315_atomic、w319_fts/w319_fts2/w319_fts4 零 diff；三份基线 sha256 未变。
+- 遗留：未实现冲突目标自定义与 `ON DELETE SET DEFAULT` 引发 UNIQUE 冲突的完整顺序；外键动作后未重跑子表 CHECK 校验；DEFERRABLE 的隐式事务外行为未细分；触发器时序未与 SQLite 全量对拍。
