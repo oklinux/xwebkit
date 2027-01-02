@@ -257,6 +257,7 @@ typedef struct {
     int master_active;
     int schema_seq;
     int loading;
+    int temp_used;
 } SqDb;
 static void sq_db_clear_views(SqDb *db);
 static void sq_db_clear_indexes(SqDb *db);
@@ -6196,7 +6197,13 @@ static int sq_exec_pragma(VM *vm, SqDb *db, SqStmt *s, SqResult *res) {
         SqVal *vals = (SqVal *)xmalloc(sizeof(SqVal) * 3);
         sqval_int(&vals[0], 0); sqval_text(&vals[1], "main", -1);
         if (!db->path || !db->path[0] || !strcmp(db->path, ":memory:")) sqval_text(&vals[2], "", 0); else sqval_text(&vals[2], db->path, -1);
-        sq_res_push_row(res, vals); return 1;
+        sq_res_push_row(res, vals);
+        if (db->temp_used) {
+            SqVal *tv = (SqVal *)xmalloc(sizeof(SqVal) * 3);
+            sqval_int(&tv[0], 1); sqval_text(&tv[1], "temp", -1); sqval_text(&tv[2], "", 0);
+            sq_res_push_row(res, tv);
+        }
+        return 1;
     }
     if (!strcasecmp(name, "foreign_keys")) {
         if (arg) { if (!db->tx) db->foreign_keys = sq_pragma_truth_arg(arg); return 1; }
@@ -6905,7 +6912,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
         SqView *v = &db->views[db->nviews++];
         memset(v, 0, sizeof(*v));
         v->name = xstrdup(s->table); v->query = s->view_query; s->view_query = NULL;
-        v->sql = s->src_sql ? sq_norm_ddl_sql(s->src_sql) : NULL; v->order = ++db->schema_seq; v->temp = s->create_temp;
+        v->sql = s->src_sql ? sq_norm_ddl_sql(s->src_sql) : NULL; v->order = ++db->schema_seq; v->temp = s->create_temp; if (v->temp) db->temp_used = 1;
         v->ncols = s->nvcols;
         if (v->ncols > 0) {
             v->cols = (char **)xmalloc(sizeof(char *) * (size_t)v->ncols);
@@ -6962,7 +6969,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
         SqTrigger *tr = &db->triggers[db->ntriggers++];
         memset(tr, 0, sizeof(*tr));
         tr->name = xstrdup(s->table); tr->table = xstrdup(s->alias);
-        tr->sql = s->src_sql ? sq_norm_ddl_sql(s->src_sql) : NULL; tr->order = ++db->schema_seq; tr->temp = s->create_temp || (trtbl && trtbl->temp) || (trview && trview->temp);
+        tr->sql = s->src_sql ? sq_norm_ddl_sql(s->src_sql) : NULL; tr->order = ++db->schema_seq; tr->temp = s->create_temp || (trtbl && trtbl->temp) || (trview && trview->temp); if (tr->temp) db->temp_used = 1;
         tr->timing = s->trig_timing; tr->event = s->trig_event;
         tr->update_cols = s->trig_update_cols; tr->nupdate_cols = s->ntrig_update_cols;
         s->trig_update_cols = NULL; s->ntrig_update_cols = 0;
@@ -7074,7 +7081,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
             SqResult cr; memset(&cr, 0, sizeof(cr));
             if (!sq_exec_stmt(vm, db, s->as_query, bind, &cr, NULL, NULL)) { sq_result_free(&cr); return 0; }
             SqTable *ct = sq_add_table(db, s->table);
-            ct->sql = s->src_sql ? xstrdup(s->src_sql) : NULL; ct->order = ++db->schema_seq; ct->temp = s->create_temp;
+            ct->sql = s->src_sql ? xstrdup(s->src_sql) : NULL; ct->order = ++db->schema_seq; ct->temp = s->create_temp; if (ct->temp) db->temp_used = 1;
             ct->ncol = cr.ncol;
             ct->cols = (SqCol *)sq_calloc((size_t)(ct->ncol ? ct->ncol : 1), sizeof(SqCol));
             char **names = (char **)xmalloc(sizeof(char *) * (size_t)(ct->ncol ? ct->ncol : 1));
@@ -7135,7 +7142,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
             return 1;
         }
         SqTable *t = sq_add_table(db, s->table);
-        t->sql = s->src_sql ? sq_norm_ddl_sql(s->src_sql) : NULL; t->order = ++db->schema_seq; t->temp = s->create_temp;
+        t->sql = s->src_sql ? sq_norm_ddl_sql(s->src_sql) : NULL; t->order = ++db->schema_seq; t->temp = s->create_temp; if (t->temp) db->temp_used = 1;
         t->ncol = s->ncols;
         t->cols = (SqCol *)sq_calloc((size_t)(t->ncol ? t->ncol : 1), sizeof(SqCol));
         for (int i = 0; i < t->ncol; i++) {
@@ -8340,7 +8347,7 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
             sq_db_clear_indexes(db);
             sq_db_clear_triggers(db);
             sq_tx_ddl_clear(db);
-            db->schema_seq = 0; db->master_active = 0;
+            db->schema_seq = 0; db->master_active = 0; db->temp_used = 0;
             db->open = 0; return v_undef();
         }
         if (mode == 15103) { /* prepare */

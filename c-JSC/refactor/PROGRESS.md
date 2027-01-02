@@ -5216,11 +5216,13 @@
 
 ## w308: node:sqlite SAVEPOINT/RELEASE/ROLLBACK TO、INTERSECT/EXCEPT 与 PRAGMA 表值函数
 
-- `src/node_sqlite.inc.c` 8302→8557（+255）：
+- `src/node_sqlite.inc.c` 8302→8564（+262）：
   - SAVEPOINT / RELEASE [SAVEPOINT] / ROLLBACK [TRANSACTION] TO [SAVEPOINT]：新增 `ST_SAVEPOINT`、`ST_RELEASE`、`ST_ROLLBACK_TO` 解析执行；`SqSavepoint` 保存名称、表数据克隆、视图/索引/触发器 DDL 快照、schema_seq/schema_version 及 user_version/application_id；支持无事务时 SAVEPOINT 隐式开启事务、最外层隐式 RELEASE 提交并落盘、显式事务内 RELEASE 仅释放保存点、嵌套与同名覆盖（取最近一个）、大小写不敏感匹配、ROLLBACK TO 恢复数据与 DDL 并保留目标保存点可重复回滚、释放/撤销其后的保存点；触发 `RAISE(ROLLBACK)`、COMMIT、ROLLBACK、close、db_free 均清理保存点栈。
   - 事务 DDL 快照 helper 重构：抽出 `sq_tx_ddl_free_arr`、`sq_tx_ddl_capture_into`、`sq_tx_ddl_restore_from`，供事务基础快照与保存点快照共用。
   - 事务性 PRAGMA：`user_version`、`application_id` 纳入事务与保存点快照，ROLLBACK / ROLLBACK TO / 触发回滚恢复正常值；`PRAGMA foreign_keys` 在事务内赋值不再改变值（对齐 SQLite/Node）。
   - 复合查询补全：解析并执行 `INTERSECT`、`EXCEPT`（含 DISTINCT 形式，按左到右链式结合），UNION/INTERSECT/EXCEPT 去重与匹配对 NULL 采用集合相等语义；列数不一致按运算符报错 `... left and right of INTERSECT/EXCEPT/UNION ...`；子查询、CTE、视图内均可用；补全 `sq_parse_select` 子句关键字避免 INTERSECT/EXCEPT 被误当别名；NULL 字面量列名为 `NULL`。
   - PRAGMA 表值函数：新增 `sq_is_pragma_tvf_name` 与 `sq_exec_pragma_tvf`，支持 `pragma_table_info/table_xinfo/table_list/index_list/index_info/index_xinfo/foreign_key_list/database_list/foreign_keys/recursive_triggers/journal_mode/user_version/application_id/schema_version/encoding/page_size/integrity_check/quick_check/collation_list`；支持 0/1 参数、无括号零参写法（如 `FROM pragma_user_version`）、AS 别名、WHERE/ORDER/LIMIT/CTE/子查询/聚合，未知 `pragma_x(...)` 报 `no such table: pragma_x`；结果物化为临时表执行后清理。
+  - PRAGMA database_list / pragma_database_list 增加 temp 行：`SqDb.temp_used` 在成功创建任意 TEMP 表/视图/触发器时置位（DROP 后仍保留，close 重置），database_list 第二行输出 `seq=1,name=temp,file=""`，与 Node 临时库触达后保留 temp 行的行为对齐。
+
 - 验证：O2 构建 `/tmp/w308_build6.log` RC=0、0 error；ASAN 构建并运行新探针与回归探针全部 rc=0、0 ASAN 报告；`/tmp/w308_sp.cjs`（隐式/显式保存点、嵌套、同名、DDL/索引/视图/触发器/ALTER 回滚、重做、AUTOINCREMENT/sqlite_sequence、触发器 RAISE(ROLLBACK)、文件重开）与 Node 零 diff；`/tmp/w308_compound.cjs`（UNION/UNION ALL/INTERSECT/EXCEPT 链、NULL、重复行、列数错误、VALUES、子查询、CTE、视图、ORDER/LIMIT）与 Node 零 diff；`/tmp/w308_pragma_tx.cjs` 零 diff；`/tmp/w308_ptvf.cjs` 仅剩既有差异（pragma_database_list 缺 temp 行、pragma_schema_version 计数 1 vs 2）及双 TVF JOIN 语法未支持；w307_probe/w307_autoinc/w307_auto_file 零 diff，w307_sem 仍仅既有 3 行 DROP COLUMN 报错文案差异；只读接口核对 INVENTORY_OK（native 1701、obj_set 7752、cases 1938，lost=0）；三份基线 sha256 未变；未跑全量 `tests/run_tests.sh`（旧入口 build/xcjs 返回 127）。
 - 遗留：FROM 子句 JOIN 仅解析普通表名，不支持 `JOIN pragma_xxx(...)` 表值函数（单表/CTE/子查询可用）；`PRAGMA database_list`/`pragma_database_list` 未含 temp 行；`pragma_schema_version` 与 Node 计数差 1（w305 起既有 schema_version 初始/DDL 计数差异）；`PRAGMA foreign_keys`/`recursive_triggers` 事务外切换未持久化到文件（未在要求内）；w307 及更早遗留不变。
