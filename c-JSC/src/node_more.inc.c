@@ -775,7 +775,7 @@ static int modmore_domain_has_error_listener(VM *vm, Obj *d) {
     Value ev = get_property(vm, v_obj(d), "\001events");
     if (vm_stopped(vm)) return 0;
     if (ev.t != V_OBJ || !ev.u.o) return 0;
-    Value arr = get_property(vm, ev, "e:error");
+    Value arr = get_property(vm, ev, "error");
     if (vm_stopped(vm)) return 0;
     if (arr.t == V_OBJ && arr.u.o && arr.u.o->type == OBJ_ARRAY) return arr.u.o->len > 0;
     return 0;

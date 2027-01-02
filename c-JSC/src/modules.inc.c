@@ -2388,7 +2388,7 @@ static Obj *modn_make_fs_promises(VM *vm) {
     return p;
 }
 static Value modn_event_key(const char *ev, char *buf, size_t cap) {
-    snprintf(buf, cap, "e:%s", ev ? ev : "undefined");
+    snprintf(buf, cap, "%s", ev ? ev : "undefined");
     return v_str(buf);
 }
 static Obj *modn_events_obj(VM *vm, Value thisv, int create) {
@@ -2397,10 +2397,22 @@ static Obj *modn_events_obj(VM *vm, Value thisv, int create) {
     if (!vm_stopped(vm) && ev.t == V_OBJ && ev.u.o) return ev.u.o;
     if (!create) return NULL;
     Obj *o = obj_new(OBJ_OBJECT);
+    o->proto = NULL;
+    o->proto_is_null_explicit = 1;
     obj_define_data(thisv.u.o, "\001events", v_obj(o), 1, 0, 1);
-    /* also expose _events as non-enumerable for compatibility with common inspection */
-    obj_define_data(thisv.u.o, "_events", v_obj(o), 1, 0, 1);
+    obj_define_data(thisv.u.o, "_events", v_obj(o), 1, 1, 1);
+    obj_define_data(thisv.u.o, "_eventsCount", v_num(0), 1, 1, 1);
+    obj_define_data(thisv.u.o, "_maxListeners", v_undef(), 1, 1, 1);
     return o;
+}
+static void modn_events_sync_count(VM *vm, Value thisv) {
+    if (thisv.t != V_OBJ || !thisv.u.o) return;
+    Obj *evs = modn_events_obj(vm, thisv, 0);
+    int cnt = 0;
+    if (evs) for (Prop *pr = evs->props; pr; pr = pr->next) {
+        if (pr->key && pr->key[0] != '\001' && pr->val.t == V_OBJ && pr->val.u.o && pr->val.u.o->type == OBJ_ARRAY && pr->val.u.o->len > 0) cnt++;
+    }
+    obj_define_data(thisv.u.o, "_eventsCount", v_num(cnt), 1, 1, 1);
 }
 static int modn_event_listener_ok(Value v) { return value_is_callable_value(v); }
 static Value modn_events_add(VM *vm, Value thisv, int argc, Value *argv, int once, int prepend) {
@@ -2431,7 +2443,17 @@ static Value modn_events_add(VM *vm, Value thisv, int argc, Value *argv, int onc
         if (arr->present) arr->present[0] = 1;
         arr->len++;
     } else array_push_raw(arr, v_obj(entry));
+    modn_events_sync_count(vm, thisv);
     return thisv;
+}
+static void modn_events_drop_key(Obj *evs, const char *kb) {
+    if (!evs || !kb) return;
+    Prop **pp = &evs->props;
+    while (*pp) {
+        Prop *p = *pp;
+        if (!strcmp(p->key, kb)) { *pp = p->next; free(p->key); free(p); return; }
+        pp = &p->next;
+    }
 }
 static int modn_events_remove_one(VM *vm, Value thisv, const char *kb, Value listener, int last) {
     Obj *evs = modn_events_obj(vm, thisv, 0);
@@ -2446,10 +2468,28 @@ static int modn_events_remove_one(VM *vm, Value thisv, const char *kb, Value lis
         if (modn_strict_eq(listener, fnv)) {
             for (int j = i; j + 1 < arr->len; j++) arr->items[j] = arr->items[j + 1];
             arr->len--;
+            if (arr->len == 0) modn_events_drop_key(evs, kb);
+            modn_events_sync_count(vm, thisv);
             return 1;
         }
     }
     return 0;
+}
+static Value modn_events_throw_unhandled(VM *vm, int argc, Value *argv) {
+    if (argc > 1 && argv[1].t == V_OBJ && argv[1].u.o && argv[1].u.o->type == OBJ_ERROR) {
+        vm->thrown = argv[1];
+        vm->throwing = 1;
+        return v_undef();
+    }
+    char msg[256];
+    if (argc < 2) snprintf(msg, sizeof(msg), "Unhandled error. (undefined)");
+    else if (argv[1].t == V_NULL) snprintf(msg, sizeof(msg), "Unhandled error. (null)");
+    else if (argv[1].t == V_STR) snprintf(msg, sizeof(msg), "Unhandled error. ('%s')", argv[1].u.s ? argv[1].u.s : "");
+    else if (argv[1].t == V_NUM) snprintf(msg, sizeof(msg), "Unhandled error. (%.15g)", argv[1].u.n);
+    else if (argv[1].t == V_BOOL) snprintf(msg, sizeof(msg), "Unhandled error. (%s)", argv[1].u.b ? "true" : "false");
+    else snprintf(msg, sizeof(msg), "Unhandled error. ([object Object])");
+    modn_throw_code(vm, "Error", "ERR_UNHANDLED_ERROR", msg);
+    return v_undef();
 }
 static Value modn_events_emit_raw(VM *vm, Value thisv, int argc, Value *argv) {
     if (!(argc > 0)) return v_bool(0);
@@ -2458,15 +2498,14 @@ static Value modn_events_emit_raw(VM *vm, Value thisv, int argc, Value *argv) {
         Obj *evs = modn_events_obj(vm, thisv, 0);
         if (!evs) {
             if (!strcmp(type, "error")) {
-                const char *msg = argc > 1 && argv[1].t == V_OBJ ? "Unhandled error event" : "Unhandled error event";
-                free(type); vm_throw_named(vm, "Error", msg); return v_undef();
+                free(type); return modn_events_throw_unhandled(vm, argc, argv);
             }
             free(type); return v_bool(0);
         }
         Value av = get_property(vm, v_obj(evs), kb); free(type);
         if (vm_stopped(vm)) return v_undef();
         if (av.t != V_OBJ || !av.u.o || av.u.o->type != OBJ_ARRAY || av.u.o->len == 0) {
-            if (!strcmp(kb, "e:error")) { vm_throw_named(vm, "Error", "Unhandled error event"); return v_undef(); }
+            if (!strcmp(kb, "error")) return modn_events_throw_unhandled(vm, argc, argv);
             return v_bool(0);
         }
         Obj *arr = av.u.o;
@@ -2535,32 +2574,63 @@ static Value modn_events_method(VM *vm, Value thisv, int argc, Value *argv, doub
         return v_num(cnt);
     }
     if (!strcmp(name, "removeAllListeners")) {
-        if (argc < 1) { Obj *evs = modn_events_obj(vm, thisv, 0); if (evs) { evs->props = NULL; } return thisv; }
+        if (argc < 1) { Obj *evs = modn_events_obj(vm, thisv, 0); if (evs) { evs->props = NULL; } modn_events_sync_count(vm, thisv); return thisv; }
         char *type = modn_arg(vm, argc, argv, 0); char kb[128]; modn_event_key(type, kb, sizeof(kb)); free(type);
         Obj *evs = modn_events_obj(vm, thisv, 0);
-        if (evs) { Value av = get_property(vm, v_obj(evs), kb); if (av.t == V_OBJ && av.u.o && av.u.o->type == OBJ_ARRAY) av.u.o->len = 0; }
+        if (evs) { Value av = get_property(vm, v_obj(evs), kb); if (av.t == V_OBJ && av.u.o && av.u.o->type == OBJ_ARRAY) av.u.o->len = 0; modn_events_drop_key(evs, kb); }
+        modn_events_sync_count(vm, thisv);
         return thisv;
     }
     if (!strcmp(name, "eventNames")) {
         Obj *out = obj_new(OBJ_ARRAY);
         Obj *evs = modn_events_obj(vm, thisv, 0);
         if (evs) for (Prop *pr = evs->props; pr; pr = pr->next) {
-            if (!pr->key || strncmp(pr->key, "e:", 2) || pr->val.t != V_OBJ || !pr->val.u.o || pr->val.u.o->type != OBJ_ARRAY || pr->val.u.o->len == 0) continue;
-            array_push_raw(out, v_str(pr->key + 2));
+            if (!pr->key || pr->val.t != V_OBJ || !pr->val.u.o || pr->val.u.o->type != OBJ_ARRAY || pr->val.u.o->len == 0) continue;
+            array_push_raw(out, v_str(pr->key));
         }
         return v_obj(out);
     }
     if (!strcmp(name, "setMaxListeners")) {
-        double n = argc > 0 ? value_to_number(argv[0]) : 10;
-        if (thisv.t == V_OBJ && thisv.u.o) obj_define_data(thisv.u.o, "\001max", v_num(n), 1, 0, 1);
-        else vm_throw_type(vm, "The \"this\" value must be an EventEmitter");
+        Value av = argc > 0 ? argv[0] : v_undef();
+        if (av.t != V_NUM) {
+            char rb[160], msg[320];
+            if (av.t == V_UNDEF) snprintf(rb, sizeof(rb), "undefined");
+            else if (av.t == V_NULL) snprintf(rb, sizeof(rb), "null");
+            else if (av.t == V_BOOL) snprintf(rb, sizeof(rb), "type boolean (%s)", av.u.b ? "true" : "false");
+            else if (av.t == V_STR) snprintf(rb, sizeof(rb), "type string ('%s')", av.u.s ? av.u.s : "");
+            else if (av.t == V_NUM) snprintf(rb, sizeof(rb), "type number (%.15g)", av.u.n);
+            else snprintf(rb, sizeof(rb), "an instance of Object");
+            snprintf(msg, sizeof(msg), "The \"setMaxListeners\" argument must be of type number. Received %s", rb);
+            modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", msg);
+            return v_undef();
+        }
+        double n = av.u.n;
+        if (isnan(n) || n < 0) {
+            char msg[220], num[64];
+            if (isnan(n)) snprintf(num, sizeof(num), "NaN");
+            else if (isinf(n)) snprintf(num, sizeof(num), n < 0 ? "-Infinity" : "Infinity");
+            else snprintf(num, sizeof(num), "%.15g", n);
+            snprintf(msg, sizeof(msg), "The value of \"setMaxListeners\" is out of range. It must be >= 0. Received %s", num);
+            modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", msg);
+            return v_undef();
+        }
+        if (thisv.t == V_OBJ && thisv.u.o) {
+            obj_define_data(thisv.u.o, "\001max", v_num(n), 1, 0, 1);
+            obj_define_data(thisv.u.o, "_maxListeners", v_num(n), 1, 1, 1);
+        } else vm_throw_type(vm, "The \"this\" value must be an EventEmitter");
         return thisv;
     }
     if (!strcmp(name, "getMaxListeners")) {
         if (thisv.t == V_OBJ && thisv.u.o) {
-            Value mv = get_property(vm, thisv, "\001max");
-            if (mv.t == V_NUM) return mv;
+            Value mv = get_property(vm, thisv, "_maxListeners");
+            if (vm_stopped(vm)) { if (vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; } }
+            else if (mv.t == V_NUM) return mv;
+            mv = get_property(vm, thisv, "\001max");
+            if (!vm_stopped(vm) && mv.t == V_NUM) return mv;
         }
+        Value dv = env_get(vm->global, "\001_mutil_ee_default_max");
+        if (vm_stopped(vm)) { if (vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; } }
+        else if (dv.t == V_NUM) return dv;
         return v_num(10);
     }
     if (!strcmp(name, "hasListeners")) {
@@ -2575,16 +2645,17 @@ static Value modn_events_method(VM *vm, Value thisv, int argc, Value *argv, doub
 static Obj *modn_make_events(VM *vm) {
     Obj *fn = modn_new_fn("EventEmitter", 4000).u.o;
     Obj *proto = obj_new(OBJ_OBJECT); proto->proto = vm->object_proto;
-    obj_set(fn, "prototype", v_obj(proto));
-    { Prop *pp = obj_find_prop(fn, "prototype"); if (pp) pp->enumerable = 0; }
-    obj_set(proto, "constructor", v_obj(fn));
-    { Prop *cp = obj_find_prop(proto, "constructor"); if (cp) cp->enumerable = 0; }
-    const char *names[] = {"on","addListener","once","prependListener","prependOnceListener","off","removeListener","emit","listeners","rawListeners","listenerCount","removeAllListeners","eventNames","setMaxListeners","getMaxListeners","hasListeners",NULL};
+    obj_define_data(fn, "prototype", v_obj(proto), 1, 0, 0);
+    obj_define_data(proto, "constructor", v_obj(fn), 1, 0, 1);
+    obj_define_data(proto, "_events", v_undef(), 1, 1, 1);
+    obj_define_data(proto, "_eventsCount", v_num(0), 1, 1, 1);
+    obj_define_data(proto, "_maxListeners", v_undef(), 1, 1, 1);
+    const char *names[] = {"setMaxListeners","getMaxListeners","emit","addListener","on","prependListener","once","prependOnceListener","removeListener","off","removeAllListeners","listeners","rawListeners","listenerCount","eventNames","hasListeners",NULL};
     for (int i = 0; names[i]; i++) modn_def(proto, names[i], 4001);
-    obj_set(fn, "EventEmitter", v_obj(fn));
-    obj_set(fn, "defaultMaxListeners", v_num(10));
-    obj_set(fn, "captureRejections", v_bool(0));
-    obj_set(fn, "errorMonitor", v_obj(obj_new(OBJ_SYMBOL)));
+    obj_define_data(fn, "EventEmitter", v_obj(fn), 1, 1, 1);
+    obj_define_data(fn, "defaultMaxListeners", v_num(10), 1, 1, 1);
+    obj_define_data(fn, "captureRejections", v_bool(0), 1, 1, 1);
+    obj_define_data(fn, "errorMonitor", v_obj(obj_new(OBJ_SYMBOL)), 1, 1, 1);
     {
         Value symfn = env_get(vm->global, "Symbol");
         if (symfn.t == V_OBJ && value_is_callable_value(symfn)) {
@@ -2595,7 +2666,7 @@ static Obj *modn_make_events(VM *vm) {
                 Value sv = call_value(vm, symfn, v_undef(), 1, &dv);
                 if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); break; }
                 obj_set(fn, skeys[si], sv);
-                Prop *sp = obj_find_prop(fn, skeys[si]); if (sp) sp->enumerable = 0;
+                Prop *sp = obj_find_prop(fn, skeys[si]); if (sp) { sp->enumerable = 0; sp->writable = 0; sp->configurable = 0; }
             }
         }
     }
@@ -4885,7 +4956,7 @@ static Obj *mods_make_ctor_obj(VM *vm, const char *name, double mode, Obj *proto
     return f;
 }
 static Value msx_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn);
-static Obj *msx_legacy_stream_ctor(VM *vm, Obj *duplex_proto);
+static Obj *msx_stream_proto(VM *vm, Obj *stream_fn, Obj *ee_proto);
 static Obj *mods_make_stream_module(VM *vm) {
     Obj *ee_proto = vm->object_proto;
     Value ev = mod_node_builtin_exports(vm, "events");
@@ -4896,6 +4967,10 @@ static Obj *mods_make_stream_module(VM *vm) {
             if (!vm_stopped(vm) && ep.t == V_OBJ && ep.u.o) ee_proto = ep.u.o;
         }
     }
+    Value modfv = modn_new_fn("Stream", 15509);
+    Obj *mod = modfv.t == V_OBJ ? modfv.u.o : obj_new(OBJ_OBJECT);
+    Obj *sp = msx_stream_proto(vm, mod, ee_proto);
+    obj_define_data(mod, "prototype", v_obj(sp), 1, 0, 0);
     Obj *rp = mods_make_proto(ee_proto);
     Obj *wp = mods_make_proto(ee_proto);
     Obj *dp = mods_make_proto(rp);
@@ -4919,8 +4994,6 @@ static Obj *mods_make_stream_module(VM *vm) {
         modn_def(rc, "from", 4180);
         env_define(vm->global, "\001stream_Readable", v_obj(rc));
     }
-    Obj *mod = obj_new(OBJ_OBJECT);
-    if (vm->object_proto) mod->proto = vm->object_proto;
     modn_def(mod, "isDestroyed", 15500);
     modn_def(mod, "isDisturbed", 15501);
     modn_def(mod, "isErrored", 15502);
@@ -4943,8 +5016,7 @@ static Obj *mods_make_stream_module(VM *vm) {
     modn_def(prom, "pipeline", 4362);
     modn_def(prom, "finished", 4363);
     obj_set(mod, "promises", v_obj(prom));
-    Obj *legacy = msx_legacy_stream_ctor(vm, dp);
-    if (legacy) obj_set(mod, "Stream", v_obj(legacy));
+    obj_set(mod, "Stream", v_obj(mod));
     modn_def(mod, "_isArrayBufferView", 15512);
     modn_def(mod, "_isUint8Array", 15513);
     modn_def(mod, "_uint8ArrayToBuffer", 15514);

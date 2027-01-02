@@ -832,6 +832,7 @@ static Value mutil_events_set_max(VM *vm, int argc, Value *argv) {
         return v_undef();
     }
     Value arg = argv[0];
+    if (argc <= 1) env_define(vm->global, "\001_mutil_ee_default_max", v_num(d));
     for (int i = 1; i < argc; i++) {
         Value emitter = argv[i];
         if (emitter.t == V_OBJ && emitter.u.o) mutil_events_call_method(vm, emitter, "setMaxListeners", 1, &arg);
@@ -1406,6 +1407,59 @@ static Value mutil_native(VM *vm, Value thisv, int argc, Value *argv, double mod
         }
         return v_undef();
     }
+    if (mode >= 14093 && mode < 14094) { /* EventEmitter.init */
+        if (thisv.t == V_OBJ && thisv.u.o) modn_events_obj(vm, thisv, 1);
+        return v_undef();
+    }
+    if (mode >= 14095 && mode < 14096) { /* captureRejections getter */
+        Value v = env_get(vm->global, "\001_mutil_ee_capture");
+        if (vm_stopped(vm)) { if (vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; } return v_bool(0); }
+        return v.t == V_BOOL ? v : v_bool(0);
+    }
+    if (mode >= 14096 && mode < 14097) { /* captureRejections setter */
+        Value v = argc > 0 ? argv[0] : v_undef();
+        if (v.t != V_BOOL) {
+            char rb[128], msg[320];
+            mutil_received_desc(rb, sizeof(rb), v);
+            snprintf(msg, sizeof(msg), "The \"EventEmitter.captureRejections\" property must be of type boolean. Received %s", rb);
+            modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", msg);
+            return v_undef();
+        }
+        env_define(vm->global, "\001_mutil_ee_capture", v);
+        return v_undef();
+    }
+    if (mode >= 14097 && mode < 14098) { /* defaultMaxListeners getter */
+        Value v = env_get(vm->global, "\001_mutil_ee_default_max");
+        if (vm_stopped(vm)) { if (vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; } return v_num(10); }
+        return v.t == V_NUM ? v : v_num(10);
+    }
+    if (mode >= 14098 && mode < 14099) { /* defaultMaxListeners setter */
+        Value v = argc > 0 ? argv[0] : v_undef();
+        if (v.t != V_NUM) {
+            char rb[128], msg[320];
+            mutil_received_desc(rb, sizeof(rb), v);
+            snprintf(msg, sizeof(msg), "The \"defaultMaxListeners\" argument must be of type number. Received %s", rb);
+            modn_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", msg);
+            return v_undef();
+        }
+        double d = v.u.n;
+        if (!isfinite(d) || d < 0) {
+            char msg[220], num[64];
+            if (isnan(d)) snprintf(num, sizeof(num), "NaN");
+            else if (isinf(d)) snprintf(num, sizeof(num), d < 0 ? "-Infinity" : "Infinity");
+            else snprintf(num, sizeof(num), "%.15g", d);
+            snprintf(msg, sizeof(msg), "The value of \"defaultMaxListeners\" is out of range. It must be >= 0. Received %s", num);
+            modn_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", msg);
+            return v_undef();
+        }
+        env_define(vm->global, "\001_mutil_ee_default_max", v_num(d));
+        return v_undef();
+    }
+    if (mode >= 14099 && mode < 14100) { /* lazy EventEmitterAsyncResource getter */
+        Value v = env_get(vm->global, "\001_mutil_ee_async_resource");
+        if (vm_stopped(vm)) { if (vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; } return v_undef(); }
+        return v;
+    }
     return v_undef();
 }
 
@@ -1471,6 +1525,81 @@ static void mutil_augment_util(VM *vm, Obj *u) {
     modn_def(u, "setTraceSigInt", 14089);
 }
 
+static void mutil_fn_meta(Obj *f, const char *name, int len) {
+    if (!f) return;
+    if (name && (!f->name || strcmp(f->name, name))) { free(f->name); f->name = xstrdup(name); }
+    Prop *lp = obj_find_prop(f, "length");
+    if (lp) { lp->val = v_num(len); lp->writable = 0; lp->enumerable = 0; lp->configurable = 1; lp->accessor = 0; }
+    else obj_define_data(f, "length", v_num(len), 0, 0, 1);
+    Prop *np = obj_find_prop(f, "name");
+    if (np) { np->val = v_str(f->name ? f->name : ""); np->writable = 0; np->enumerable = 0; np->configurable = 1; np->accessor = 0; }
+    else obj_define_data(f, "name", v_str(f->name ? f->name : ""), 0, 0, 1);
+}
+static void mutil_reorder_props(Obj *o, const char *const *order) {
+    if (!o) return;
+    Prop *remain = o->props; o->props = NULL; Prop *tail = NULL;
+    for (int i = 0; order && order[i]; i++) {
+        Prop **pp = &remain;
+        while (*pp && strcmp((*pp)->key, order[i])) pp = &(*pp)->next;
+        if (!*pp) continue;
+        Prop *p = *pp; *pp = p->next; p->next = NULL;
+        if (tail) tail->next = p; else o->props = p;
+        tail = p;
+    }
+    if (remain) { if (tail) tail->next = remain; else o->props = remain; }
+}
+static void mutil_make_ev_acc(VM *vm, Obj *ev, const char *key, double gm, double sm, int config) {
+    Value g = modn_new_fn("get", gm), st = modn_new_fn("set", sm);
+    if (g.t == V_OBJ && g.u.o) mutil_fn_meta(g.u.o, "get", 0);
+    if (st.t == V_OBJ && st.u.o) mutil_fn_meta(st.u.o, "set", 1);
+    obj_define_accessor(ev, key, g, st);
+    Prop *p = obj_find_prop(ev, key);
+    if (p) { p->enumerable = 1; p->configurable = config; }
+}
+static void mutil_finalize_events(VM *vm, Obj *ev, Obj *ep) {
+    (void)vm;
+    static const struct { const char *k, *n; int l; } smeta[] = {
+        {"once", "once", 2}, {"on", "on", 2}, {"getEventListeners", "getEventListeners", 2},
+        {"getMaxListeners", "getMaxListeners", 1}, {"setMaxListeners", "", 0},
+        {"addAbortListener", "addAbortListener", 2}, {"init", "", 1}, {"listenerCount", "", 2}, {NULL, NULL, 0}
+    };
+    for (int i = 0; smeta[i].k; i++) {
+        Value v = get_property(vm, v_obj(ev), smeta[i].k);
+        if (vm_stopped(vm)) { if (vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; } break; }
+        if (v.t == V_OBJ && v.u.o) mutil_fn_meta(v.u.o, smeta[i].n, smeta[i].l);
+    }
+    if (ep) {
+        static const struct { const char *k, *n; int l; } pmeta[] = {
+            {"setMaxListeners", "setMaxListeners", 1}, {"getMaxListeners", "getMaxListeners", 0}, {"emit", "emit", 1},
+            {"addListener", "addListener", 2}, {"on", "addListener", 2}, {"prependListener", "prependListener", 2},
+            {"once", "once", 2}, {"prependOnceListener", "prependOnceListener", 2}, {"removeListener", "removeListener", 2},
+            {"off", "removeListener", 2}, {"removeAllListeners", "removeAllListeners", 1}, {"listeners", "listeners", 1},
+            {"rawListeners", "rawListeners", 1}, {"listenerCount", "listenerCount", 2}, {"eventNames", "eventNames", 0},
+            {"hasListeners", "hasListeners", 1}, {NULL, NULL, 0}
+        };
+        for (int i = 0; pmeta[i].k; i++) {
+            Value v = get_property(vm, v_obj(ep), pmeta[i].k);
+            if (vm_stopped(vm)) { if (vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; } break; }
+            if (v.t == V_OBJ && v.u.o) mutil_fn_meta(v.u.o, pmeta[i].n, pmeta[i].l);
+        }
+        obj_define_data(ep, "_events", v_undef(), 1, 1, 1);
+        obj_define_data(ep, "_eventsCount", v_num(0), 1, 1, 1);
+        obj_define_data(ep, "_maxListeners", v_undef(), 1, 1, 1);
+        static const char *const ep_order[] = {"constructor", "_events", "_eventsCount", "_maxListeners", "setMaxListeners",
+            "getMaxListeners", "emit", "addListener", "on", "prependListener", "once", "prependOnceListener", "removeListener",
+            "off", "removeAllListeners", "listeners", "rawListeners", "listenerCount", "eventNames", "hasListeners", NULL};
+        mutil_reorder_props(ep, ep_order);
+    }
+    {
+        Prop *pp = obj_find_prop(ev, "prototype");
+        if (pp) { pp->writable = 1; pp->enumerable = 0; pp->configurable = 0; pp->accessor = 0; }
+    }
+    static const char *const ev_order[] = {"length", "name", "prototype", "addAbortListener", "once", "on",
+        "getEventListeners", "getMaxListeners", "EventEmitter", "usingDomains", "captureRejectionSymbol",
+        "captureRejections", "EventEmitterAsyncResource", "errorMonitor", "defaultMaxListeners",
+        "kMaxEventTargetListeners", "kMaxEventTargetListenersWarned", "setMaxListeners", "init", "listenerCount", NULL};
+    mutil_reorder_props(ev, ev_order);
+}
 static void mutil_augment_events(VM *vm, Obj *ev) {
     modn_def(ev, "once", 14060);
     modn_def(ev, "on", 14061);
@@ -1479,8 +1608,25 @@ static void mutil_augment_events(VM *vm, Obj *ev) {
     modn_def(ev, "getMaxListeners", 14064);
     modn_def(ev, "setMaxListeners", 14065);
     modn_def(ev, "addAbortListener", 14066);
-    modn_def(ev, "init", 14070);
-    obj_set(ev, "usingDomains", v_bool(0));
+    modn_def(ev, "init", 14093);
+    obj_define_data(ev, "usingDomains", v_bool(0), 1, 1, 1);
+    {
+        Value ex = env_get(vm->global, "\001_mutil_ee_default_max");
+        if (!(ex.t == V_NUM)) env_define(vm->global, "\001_mutil_ee_default_max", v_num(10));
+        ex = env_get(vm->global, "\001_mutil_ee_capture");
+        if (!(ex.t == V_BOOL)) env_define(vm->global, "\001_mutil_ee_capture", v_bool(0));
+    }
+    /* errorMonitor must be a described Symbol("events.errorMonitor") */
+    {
+        Value symctor = env_get(vm->global, "Symbol");
+        Value sym = v_undef();
+        if (symctor.t == V_OBJ && value_is_callable_value(symctor)) {
+            Value a1[1] = { v_str("events.errorMonitor") };
+            sym = call_value(vm, symctor, v_undef(), 1, a1);
+            if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); sym = v_undef(); }
+        }
+        if (sym.t != V_UNDEF) obj_set(ev, "errorMonitor", sym);
+    }
     {
         Value symctor = env_get(vm->global, "Symbol");
         Value sym = v_undef();
@@ -1497,15 +1643,21 @@ static void mutil_augment_events(VM *vm, Obj *ev) {
     }
     {
         Value ep = get_property(vm, v_obj(ev), "prototype");
-        if (ep.t == V_OBJ && ep.u.o) env_define(vm->global, "\001_mutil_ee_proto", ep);
-    }
-    /* EventEmitterAsyncResource: subclass-like constructor reusing EventEmitter prototype */
-    {
+        Obj *epo = (ep.t == V_OBJ && ep.u.o) ? ep.u.o : NULL;
+        if (epo) env_define(vm->global, "\001_mutil_ee_proto", ep);
+        mutil_make_ev_acc(vm, ev, "captureRejections", 14095, 14096, 0);
+        mutil_make_ev_acc(vm, ev, "defaultMaxListeners", 14097, 14098, 0);
         Value er = modn_new_fn("EventEmitterAsyncResource", 14070);
         if (er.t == V_OBJ && er.u.o) {
-            Value ep = get_property(vm, v_obj(ev), "prototype");
-            if (ep.t == V_OBJ && ep.u.o) obj_define_data(er.u.o, "prototype", ep, 0, 0, 0);
+            mutil_fn_meta(er.u.o, "EventEmitterAsyncResource", 0);
+            if (epo) obj_define_data(er.u.o, "prototype", v_obj(epo), 0, 0, 0);
         }
-        obj_set(ev, "EventEmitterAsyncResource", er);
+        env_define(vm->global, "\001_mutil_ee_async_resource", er);
+        Value lg = modn_new_fn("lazyEventEmitterAsyncResource", 14099);
+        if (lg.t == V_OBJ && lg.u.o) mutil_fn_meta(lg.u.o, "lazyEventEmitterAsyncResource", 0);
+        obj_define_accessor(ev, "EventEmitterAsyncResource", lg, v_undef());
+        Prop *ap = obj_find_prop(ev, "EventEmitterAsyncResource");
+        if (ap) { ap->enumerable = 1; ap->configurable = 1; }
+        mutil_finalize_events(vm, ev, epo);
     }
 }

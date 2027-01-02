@@ -105,7 +105,7 @@ static int mdmn_proto_has(Obj *o, Obj *target) {
 static int mdmn_error_listener_count(VM *vm, Value thisv) {
     Obj *evs = modn_events_obj(vm, thisv, 0);
     if (!evs) return 0;
-    Value av = get_property(vm, v_obj(evs), "e:error");
+    Value av = get_property(vm, v_obj(evs), "error");
     if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); return 0; }
     if (av.t == V_OBJ && av.u.o && av.u.o->type == OBJ_ARRAY) return av.u.o->len;
     return 0;

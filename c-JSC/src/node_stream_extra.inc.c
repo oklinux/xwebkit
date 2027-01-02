@@ -12,21 +12,22 @@ static void mods_sync_props(VM *vm, Value self, Obj *st);
 static Obj *mods_state_new(VM *vm, Value self, int kind);
 static Value mods_ctor_value(VM *vm, Value thisv, int kind, int argc, Value *argv);
 
-static Obj *msx_legacy_stream_obj = NULL;
-static Obj *msx_legacy_stream_ctor(VM *vm, Obj *duplex_proto) {
-    if (msx_legacy_stream_obj) return msx_legacy_stream_obj;
-    Value fv = modn_new_fn("Stream", 15509);
-    Obj *f = fv.t == V_OBJ ? fv.u.o : NULL;
-    if (!f) return NULL;
-    function_define_meta(f, "Stream", 1);
+static Obj *msx_stream_proto(VM *vm, Obj *stream_fn, Obj *ee_proto) {
+    (void)vm;
     Obj *sp = obj_new(OBJ_OBJECT);
-    sp->proto = duplex_proto;
-    obj_set(sp, "constructor", v_obj(f));
-    obj_set(f, "prototype", v_obj(sp));
-    Prop *pp = obj_find_prop(f, "prototype");
-    if (pp) { pp->enumerable = 0; pp->writable = 0; }
-    msx_legacy_stream_obj = f;
-    return f;
+    sp->proto = ee_proto;
+    obj_define_data(sp, "constructor", v_obj(stream_fn), 1, 0, 1);
+    return sp;
+}
+static void msx_stream_init_ee(VM *vm, Obj *self) {
+    (void)vm;
+    Obj *evs = obj_new(OBJ_OBJECT);
+    evs->proto = NULL;
+    evs->proto_is_null_explicit = 1;
+    obj_define_data(self, "\001events", v_obj(evs), 1, 0, 1);
+    obj_define_data(self, "_events", v_obj(evs), 1, 1, 1);
+    obj_define_data(self, "_eventsCount", v_num(0), 1, 1, 1);
+    obj_define_data(self, "_maxListeners", v_undef(), 1, 1, 1);
 }
 static Value msx_is_readable(VM *vm, Value v) {
     if (v.t != V_OBJ || !v.u.o) return v_bool(0);
@@ -207,7 +208,18 @@ static Value msx_native(VM *vm, Value thisv, int argc, Value *argv, double mode,
         int om = (argc > 0 && argv[0].t == V_BOOL) ? (argv[0].u.b ? 1 : 0) : 0;
         return v_num(om ? msx_hwm_object : msx_hwm_byte);
     }
-    if (mode == 15509) return mods_ctor_value(vm, thisv, MODS_K_DUPLEX, argc, argv);
+    if (mode == 15509) { /* Stream base constructor (EventEmitter init) */
+        if (vm->native_constructing && thisv.t == V_OBJ && thisv.u.o) {
+            msx_stream_init_ee(vm, thisv.u.o);
+            return thisv;
+        }
+        if (thisv.t == V_OBJ && thisv.u.o) {
+            msx_stream_init_ee(vm, thisv.u.o);
+            return v_undef();
+        }
+        vm_throw_type(vm, "Cannot read properties of undefined (reading '_events')");
+        return v_undef();
+    }
     if (mode == 15510) return msx_pair_write(vm, thisv, argc, argv, fn);
     if (mode == 15511) return msx_pair_final(vm, thisv, argc, argv, fn);
     if (mode == 15512) return msx_is_arraybuffer_view(vm, argc, argv);

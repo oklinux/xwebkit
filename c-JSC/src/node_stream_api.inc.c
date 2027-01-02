@@ -684,6 +684,11 @@ static Value msp_native(VM *vm, Value thisv, int argc, Value *argv, double mode,
         return v_undef();
     }
     if (mode == 16877) return v_undef();
+    if (mode == 16882) { /* stream.promises getter */
+        Value pv = env_get(vm->global, "\001msp_promises");
+        if (vm_stopped(vm)) { if (vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; } return v_undef(); }
+        return pv;
+    }
     if (mode == 16880) { /* Stream.prototype.pipe */
         if (argc > 0 && argv[0].t == V_OBJ && argv[0].u.o) {
             Value dest = argv[0];
@@ -742,8 +747,12 @@ static void msp_augment_stream(VM *vm, Obj *mod) {
         sp->proto = ee_proto;
         rp->proto = sp;
         if (wp) wp->proto = sp;
-        if (!obj_find_prop(sp, "pipe")) msp_reexport(vm, sp, "pipe", "", 16880, 1);
-        if (!obj_find_prop(sp, "eventNames")) msp_reexport(vm, sp, "eventNames", "", 16881, 0);
+        if (!obj_find_prop(sp, "pipe")) msp_reexport(vm, sp, "pipe", "", 16880, 2);
+        if (!obj_find_prop(sp, "eventNames")) msp_reexport(vm, sp, "eventNames", "eventNames", 16881, 0);
+        {
+            Prop *cp = obj_find_prop(sp, "constructor");
+            if (cp) { cp->enumerable = 0; cp->writable = 1; cp->configurable = 1; cp->accessor = 0; }
+        }
         static const char *const sp_order[] = {"constructor", "pipe", "eventNames", NULL};
         msp_reorder_props(sp, sp_order);
     }
@@ -868,6 +877,25 @@ static void msp_augment_stream(VM *vm, Obj *mod) {
         if (!vm_stopped(vm) && objs.t == V_OBJ && objs.u.o) {
             Value pv = get_property(vm, objs, "pipeline");
             if (pv.t == V_OBJ && pv.u.o) msp_meta(pv.u.o, "pipeline", 0);
+        }
+        if (vm_stopped(vm) && vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; }
+        v = get_property(vm, v_obj(mod), "_isArrayBufferView");
+        if (!vm_stopped(vm) && v.t == V_OBJ && v.u.o) msp_display_meta(v.u.o, "isView", 1);
+        if (vm_stopped(vm) && vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; }
+        v = get_property(vm, v_obj(mod), "_isUint8Array");
+        if (!vm_stopped(vm) && v.t == V_OBJ && v.u.o) msp_display_meta(v.u.o, "isUint8Array", 1);
+        if (vm_stopped(vm) && vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; }
+    }
+    /* promises is a getter on the Stream module object in Node */
+    {
+        Value promv = get_property(vm, v_obj(mod), "promises");
+        if (!vm_stopped(vm) && promv.t == V_OBJ && promv.u.o) {
+            env_define(vm->global, "\001msp_promises", promv);
+            Value pg = modn_new_fn("get", 16882);
+            if (pg.t == V_OBJ && pg.u.o) msp_display_meta(pg.u.o, "get", 0);
+            obj_define_accessor(mod, "promises", pg, v_undef());
+            Prop *pp = obj_find_prop(mod, "promises");
+            if (pp) { pp->enumerable = 1; pp->configurable = 1; }
         }
         if (vm_stopped(vm) && vm->throwing) { vm->thrown = v_undef(); vm->throwing = 0; }
     }
