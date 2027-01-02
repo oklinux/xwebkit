@@ -5419,3 +5419,12 @@
   - 新增 SQLite 标量函数 `unistr_quote(X)`：普通文本返回单引号 SQL 字面量（`'` 双写），含控制字符（<0x20 或 0x7f）时返回 `unistr('...')` 形式（控制字符 `\uXXXX` 小写十六进制、反斜杠 `\\`、单引号 `''`）；NULL 返回文本 `NULL`，数字转文本。注册到 `g_sq_pragma_fns`（同时补充 `likely` 的反射条目）。
 - 验证：最终 O2 构建 `/tmp/w327_build6.log` RC=0、`error:` 计数 0。探针 `/tmp/w327_near.cjs`（NEAR 默认/距离 0..3/多短语/引号短语/前缀/列限定/三短语；仅 `NEAR(a b, -1)` 与 `NEAR(a b,)` 非法语法在 SQLite 抛错、当前返回空集，其余行集与 bm25 一致）、`/tmp/w327_near2.cjs`（短语跨度/多短语/`NEAR(...) OR`/增量距离）零 diff、`/tmp/w327_bm.cjs`、`/tmp/w327_bm2.cjs`（普通/AND/OR/括号/列限定/列集合/NEAR 的 bm25）零 diff、`/tmp/w327_colset.cjs`（列集合过滤与计分）零 diff、`/tmp/w327_quote.cjs`（unistr_quote/unistr/likely）零 diff。回归 w326_fts、w326_ftsw、w325_jbraw、w323_probe、w321_aggord 全部零 diff。三份基线 sha256 未变。
 - 遗留：FTS5 非法 NEAR 语法（负距离、尾随逗号）仍返回空集而非抛出 `fts5: syntax error near ...`；`NEAR` 嵌套括号、`^` 首词约束、column filter 在复杂混合 OR/NOT 表达式的 bm25 精细作用域仍有差距；PRAGMA pragma_list ORDER BY 语法未支持；既有其他遗留不变。
+
+## w328: node:sqlite fts5vocab 虚拟表模块（row/col/instance 三种视图）
+
+- `src/node_sqlite.inc.c` 12711→12883（+172）：
+  - 新增 `fts5vocab` 虚拟表模块：CREATE VIRTUAL TABLE 解析器支持 `USING fts5vocab(target, mode)` 参数（标识符或字符串参数，校验参数个数与 mode，未知模块报 `no such module: <mod>`）；`SqTable` 新增 `vocab/vocab_target/vocab_mode` 元数据并在 clone/free/load 恢复（`sq_table_restore_fts` 识别 fts5vocab 并解析目标与模式，不再误标为 fts 表）；持久化 SQL 规格化 `CREATE VIRTUAL TABLE` 前缀，重开数据库后元数据/列定义与刷新行为保留。
+  - 三种 vocab 视图按 SQLite FTS5 语义实现：`row(term, doc, cnt)` 每词一行、`doc` 为含该词的文档（行）数、`cnt` 为总出现次数；`col(term, col, doc, cnt)` 每词每列一行、`doc` 为该列含该词文档数；`instance(term, doc, col, offset)` 每次出现一行，`doc` 为 FTS 行 rowid、`offset` 为该列 token 序号。词项按默认 tokenizer 小写归一（ASCII 折叠），排序与 rowid 按 term/doc/col/offset 分配：row 按 term，col 按 term,col，instance 按 term,doc,col,offset。
+  - 动态刷新：`sq_vocab_refresh()` 在单表 SELECT 与 JOIN 扫描前、以及持久化重开后重新从目标 FTS5 表当前行生成 vocab 行（目标不存在/非 FTS5 时抛 `no such fts5 table: main.<target>`，与 SQLite 延迟校验一致）；`INSERT/UPDATE/DELETE` 对 vocab 表抛 `table <name> may not be modified`；`PRAGMA module_list` 加入 `fts5vocab`。
+- 验证：最终 O2 构建 `/tmp/w328_build6.log` RC=0、`error:` 计数 0。探针 `/tmp/w328_vocab.cjs` 与 Node v22.24 零 diff（三模式、term 过滤、rowid、插入/更新/删除后刷新、错误模式/参数个数、延迟目标校验、sqlite_master SQL、文件库重开后再更新）；`/tmp/w328_vocab2.cjs`（目标未建→建表→插入→DML 禁止→DROP）零 diff。回归 w327_quote、w327_bm、w326_fts、w326_ftsw、w325_jbraw 零 diff；三份基线 sha256 未变。
+- 遗留：fts5vocab 使用引擎现有简化 tokenizer（ASCII 大小写折叠，未做 unicode61 变音符剥离/Unicode 类别与 porter/trigram 分词），非 ASCII 词项与 SQLite 默认 unicode61 会有差异；`PRAGMA module_list` 仍只反射本引擎已实现模块（含 json_each/json_tree，与 Node 完整模块列表不同）；模块校验在 CREATE 与查询时的报错路径按 SQLite 延迟目标校验处理；既有其他遗留不变。

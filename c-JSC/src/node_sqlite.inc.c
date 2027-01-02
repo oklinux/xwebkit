@@ -217,6 +217,9 @@ typedef struct {
     int strict;
     int fts;
     unsigned long long fts_unidx;
+    int vocab;
+    char *vocab_target;
+    char *vocab_mode;
 } SqTable;
 typedef struct SqFunc {
     char *name;
@@ -351,7 +354,7 @@ static VM *g_sqvm = NULL;
 static void sq_check_ast_release(void *p);
 static void sq_table_free(SqTable *t) {
     if (!t) return;
-    free(t->name); free(t->sql);
+    free(t->name); free(t->sql); free(t->vocab_target); free(t->vocab_mode);
     for (int i = 0; i < t->ncol; i++) { free(t->cols[i].name); free(t->cols[i].type); free(t->cols[i].coll); free(t->cols[i].gen_expr); sq_check_ast_release(t->cols[i].gen_ast); sqval_free(&t->cols[i].def); }
     free(t->cols);
     for (int i = 0; i < t->ncons; i++) free(t->cons[i].cols);
@@ -373,6 +376,7 @@ static SqTable *sq_table_clone(const SqTable *t) {
     n->name = xstrdup(t->name); n->ncol = t->ncol; n->seq = t->seq;
     n->sql = t->sql ? xstrdup(t->sql) : NULL; n->order = t->order; n->temp = t->temp;
     n->wr = t->wr; n->strict = t->strict; n->fts = t->fts; n->fts_unidx = t->fts_unidx;
+    n->vocab = t->vocab; n->vocab_target = t->vocab_target ? xstrdup(t->vocab_target) : NULL; n->vocab_mode = t->vocab_mode ? xstrdup(t->vocab_mode) : NULL;
     n->cols = (SqCol *)xmalloc(sizeof(SqCol) * (size_t)(n->ncol ? n->ncol : 1));
     memset(n->cols, 0, sizeof(SqCol) * (size_t)(n->ncol ? n->ncol : 1));
     for (int i = 0; i < n->ncol; i++) {
@@ -1745,6 +1749,10 @@ typedef struct SqStmt {
     int create_without_rowid;
     int create_strict;
     int create_fts;
+    int create_vocab;
+    char *vocab_target;
+    char *vocab_mode;
+    int vocab_argc;
     int *cunidx;
     int auto_col;
     int if_not_exists, if_exists;
@@ -2471,6 +2479,7 @@ static void sq_stmt_free(SqStmt *s) {
     for (int i = 0; i < s->nfks; i++) { free(s->fks[i].name); for (int k = 0; k < s->fks[i].nfrom; k++) free(s->fks[i].from[k]); free(s->fks[i].from); free(s->fks[i].ref_table); for (int k = 0; k < s->fks[i].nto; k++) free(s->fks[i].to[k]); free(s->fks[i].to); }
     free(s->fks);
     free(s->cunidx);
+    free(s->vocab_target); free(s->vocab_mode);
     for (int i = 0; i < s->nset; i++) { free(s->set_cols[i]); sq_expr_free(s->set_exprs[i]); }
     free(s->set_cols); free(s->set_exprs);
     for (int i = 0; i < s->nfrom; i++) { free(s->from_tables[i]); free(s->from_aliases[i]); }
@@ -3045,8 +3054,29 @@ static SqStmt *sq_parse_stmt(SqParser *p) {
             if (create_virtual) {
                 if (!sq_expect_kw(p, "USING")) { sq_stmt_free(s); return NULL; }
                 char *mod = sq_take_id(p);
-                if (!mod || strcasecmp(mod, "fts5")) { free(mod); sq_perr(p, "no such module: fts5"); sq_stmt_free(s); return NULL; }
+                if (!mod || (strcasecmp(mod, "fts5") && strcasecmp(mod, "fts5vocab"))) {
+                    char vm[200]; snprintf(vm, sizeof(vm), "no such module: %s", mod ? mod : ""); free(mod);
+                    sq_perr(p, vm); sq_stmt_free(s); return NULL;
+                }
+                int is_vocab_mod = !strcasecmp(mod, "fts5vocab");
                 free(mod);
+                if (is_vocab_mod) {
+                    s->create_vocab = 1;
+                    if (!sq_expect_ch(p, "(")) { sq_stmt_free(s); return NULL; }
+                    while (!p->err && sq_cur(p)->kind != SQ_TK_EOF) {
+                        if (sq_accept_ch(p, ")")) break;
+                        if (sq_cur(p)->kind == SQ_TK_ID || sq_cur(p)->kind == SQ_TK_STR) {
+                            char *av = xstrdup(sq_cur(p)->s ? sq_cur(p)->s : "");
+                            if (s->vocab_argc == 0) s->vocab_target = av;
+                            else if (s->vocab_argc == 1) s->vocab_mode = av;
+                            else free(av);
+                            s->vocab_argc++; sq_next(p);
+                        } else { sq_next(p); }
+                        if (sq_accept_ch(p, ",")) continue;
+                        if (sq_accept_ch(p, ")")) break;
+                    }
+                    return s;
+                }
                 s->create_fts = 1;
                 if (!sq_expect_ch(p, "(")) { sq_stmt_free(s); return NULL; }
                 int segstart = 1;
@@ -6781,6 +6811,106 @@ static int sq_fts_row_tokens(const SqVal *v, char out[][64], int maxw) {
     if (!v || v->t != SQ_TEXT) return 0;
     return sq_fts_split(v->s ? v->s : "", out, maxw);
 }
+/* ---------- fts5vocab virtual table support ---------- */
+typedef struct { char term[64]; char col[64]; long long doc; int cnt; long long off; } SqVocEnt;
+static int g_sq_vocab_sort_mode = 0;
+static int sq_vocab_cmp(const void *pa, const void *pb) {
+    const SqVocEnt *a = (const SqVocEnt *)pa, *b = (const SqVocEnt *)pb;
+    int c = strcmp(a->term, b->term); if (c) return c;
+    if (g_sq_vocab_sort_mode == 1) {
+        c = strcmp(a->col, b->col); if (c) return c;
+        return a->doc < b->doc ? -1 : (a->doc > b->doc ? 1 : 0);
+    }
+    if (g_sq_vocab_sort_mode == 2) {
+        if (a->doc != b->doc) return a->doc < b->doc ? -1 : 1;
+        c = strcmp(a->col, b->col); if (c) return c;
+        return a->off < b->off ? -1 : (a->off > b->off ? 1 : 0);
+    }
+    return a->doc < b->doc ? -1 : (a->doc > b->doc ? 1 : 0);
+}
+static int sq_vocab_scan(const char *str, char out[][64], int *offs, int maxw) {
+    int n = 0, idx = 0; const char *p = str ? str : "";
+    while (*p) {
+        while (*p && !sq_fts_isword((unsigned char)*p)) p++;
+        if (!*p) break;
+        int k = 0; char tok[64];
+        while (*p && sq_fts_isword((unsigned char)*p)) {
+            unsigned char c = (unsigned char)*p++;
+            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
+            if (k < 63) tok[k++] = (char)c;
+        }
+        tok[k] = 0;
+        if (k > 0) {
+            if (n < maxw) { snprintf(out[n], 64, "%s", tok); offs[n] = idx; n++; }
+            idx++;
+        }
+    }
+    return n;
+}
+static int sq_vocab_refresh(SqDb *db, SqTable *t, VM *vm) {
+    if (!db || !t || !t->vocab) return 1;
+    for (int i = 0; i < t->nrow; i++) {
+        SqRow *r = t->rows[i];
+        if (!r) continue;
+        for (int c = 0; c < t->ncol; c++) sqval_free(&r->vals[c]);
+        free(r->vals); free(r->jrowids); free(r);
+    }
+    t->nrow = 0;
+    SqTable *ft = sq_find_table(db, t->vocab_target);
+    if (!ft || !ft->fts) {
+        char em[240]; snprintf(em, sizeof(em), "no such fts5 table: main.%s", t->vocab_target ? t->vocab_target : "");
+        if (vm) sq_throw_sql(vm, em);
+        return 0;
+    }
+    int mode = !strcasecmp(t->vocab_mode, "col") ? 1 : (!strcasecmp(t->vocab_mode, "instance") ? 2 : 0);
+    SqVocEnt *ents = NULL; int ne = 0, ecap = 0;
+    char toks[1024][64]; int offs[1024];
+    for (int ri = 0; ri < ft->nrow; ri++) {
+        SqRow *fr = ft->rows[ri];
+        if (!fr) continue;
+        long long doc = fr->rowid;
+        for (int ci = 0; ci < ft->ncol; ci++) {
+            if (fr->vals[ci].t != SQ_TEXT) continue;
+            int nt = sq_vocab_scan(fr->vals[ci].s ? fr->vals[ci].s : "", toks, offs, 1024);
+            for (int k = 0; k < nt; k++) {
+                if (ne + 1 > ecap) { ecap = ecap ? ecap * 2 : 32; ents = (SqVocEnt *)xrealloc(ents, sizeof(SqVocEnt) * (size_t)ecap); }
+                SqVocEnt *e = &ents[ne++];
+                memset(e, 0, sizeof(*e));
+                snprintf(e->term, sizeof(e->term), "%s", toks[k]);
+                snprintf(e->col, sizeof(e->col), "%s", ft->cols[ci].name ? ft->cols[ci].name : "");
+                e->doc = doc; e->off = offs[k]; e->cnt = 1;
+            }
+        }
+    }
+    g_sq_vocab_sort_mode = mode;
+    if (ne > 1) qsort(ents, (size_t)ne, sizeof(SqVocEnt), sq_vocab_cmp);
+    int outn = 0; long long lastdoc = -1;
+    for (int i = 0; i < ne; i++) {
+        if (mode == 2) { ents[outn++] = ents[i]; continue; }
+        int same = outn > 0 && !strcmp(ents[outn - 1].term, ents[i].term) && (mode == 0 || !strcmp(ents[outn - 1].col, ents[i].col));
+        if (same) {
+            if (ents[i].doc != lastdoc) { ents[outn - 1].doc++; lastdoc = ents[i].doc; }
+            ents[outn - 1].cnt++;
+        } else {
+            ents[outn] = ents[i]; ents[outn].doc = 1; ents[outn].cnt = 1; lastdoc = ents[i].doc; outn++;
+        }
+    }
+    for (int i = 0; i < outn; i++) {
+        SqVocEnt *e = &ents[i];
+        SqRow *r = sq_row_new(t->ncol);
+        r->rowid = (long long)i + 1;
+        if (mode == 0) {
+            sqval_text(&r->vals[0], e->term, -1); sqval_int(&r->vals[1], e->doc); sqval_int(&r->vals[2], e->cnt);
+        } else if (mode == 1) {
+            sqval_text(&r->vals[0], e->term, -1); sqval_text(&r->vals[1], e->col, -1); sqval_int(&r->vals[2], e->doc); sqval_int(&r->vals[3], e->cnt);
+        } else {
+            sqval_text(&r->vals[0], e->term, -1); sqval_int(&r->vals[1], e->doc); sqval_text(&r->vals[2], e->col, -1); sqval_int(&r->vals[3], e->off);
+        }
+        sq_table_append(t, r);
+    }
+    free(ents);
+    return 1;
+}
 typedef struct { char toks[8][64]; int ntok; int prefix; char col[64]; char colset[256]; } SqFtsPhrase;
 static int sq_fts_colset_has(const char *set, const char *name) {
     if (!set || !set[0]) return 1;
@@ -7733,6 +7863,20 @@ static void sq_table_copy_fks(SqTable *t, SqStmt *s) {
 }
 static void sq_table_restore_fts(SqTable *t) {
     if (!t || !t->sql || !strcasestr(t->sql, "VIRTUAL") || !strcasestr(t->sql, "fts5")) return;
+    if (strcasestr(t->sql, "fts5vocab")) {
+        t->fts = 0; t->vocab = 0;
+        SqTokList vt; sq_tokenize(t->sql, &vt); if (vt.err) { sq_tok_free(&vt); return; }
+        SqParser vp; memset(&vp, 0, sizeof(vp)); vp.tl = vt; vp.src = t->sql; vp.pos = 0;
+        SqStmt *va = sq_parse_stmt(&vp);
+        if (va && !vp.err && va->create_vocab) {
+            t->vocab = 1;
+            free(t->vocab_target); free(t->vocab_mode);
+            t->vocab_target = va->vocab_target ? xstrdup(va->vocab_target) : NULL;
+            t->vocab_mode = va->vocab_mode ? xstrdup(va->vocab_mode) : NULL;
+        }
+        sq_stmt_free(va); sq_tok_free(&vt);
+        return;
+    }
     t->fts = 1; t->fts_unidx = 0;
     SqTokList tl; sq_tokenize(t->sql, &tl); if (tl.err) { sq_tok_free(&tl); return; }
     SqParser p; memset(&p, 0, sizeof(p)); p.tl = tl; p.src = t->sql; p.pos = 0;
@@ -8361,6 +8505,7 @@ static void sq_join_meta_free(unsigned char **h, int **ul, int **ur) {
 static int sq_exec_select(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *res) {
     SqTable *tbl = s->table ? sq_find_table(db, s->table) : NULL;
     if (s->table && !tbl) { char m[240]; snprintf(m, sizeof(m), "no such table: %s", s->table); sq_throw_sql(vm, m); return 0; }
+    if (tbl && tbl->vocab && !sq_vocab_refresh(db, tbl, vm)) return 0;
     SqTable *src_tables[16]; const char *src_aliases[16]; int src_offsets[16]; int ns = 0;
     int joined = s->njoins > 0;
     if (joined) {
@@ -8370,6 +8515,7 @@ static int sq_exec_select(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *r
         for (int ji = 0; ji < s->njoins; ji++) {
             SqTable *jt = sq_find_table(db, s->joins[ji].table);
             if (!jt) { char m[240]; snprintf(m, sizeof(m), "no such table: %s", s->joins[ji].table); sq_throw_sql(vm, m); return 0; }
+            if (jt->vocab && !sq_vocab_refresh(db, jt, vm)) return 0;
             if (ns >= 16) { sq_throw_sql(vm, "at most 16 tables in a join"); return 0; }
             src_tables[ns] = jt; src_aliases[ns] = s->joins[ji].alias ? s->joins[ji].alias : jt->name; src_offsets[ns] = off; off += jt->ncol; ns++;
         }
@@ -9866,8 +10012,8 @@ static int sq_exec_pragma(VM *vm, SqDb *db, SqStmt *s, SqResult *res) {
     if (!strcasecmp(name, "module_list")) {
         const char *cn[1] = {"name"};
         sq_result_free(res); sq_res_init_cols(res, cn, 1);
-        const char *mods[3] = {"fts5", "json_each", "json_tree"};
-        for (int i = 0; i < 3; i++) {
+        const char *mods[4] = {"fts5", "fts5vocab", "json_each", "json_tree"};
+        for (int i = 0; i < 4; i++) {
             SqVal *v = (SqVal *)xmalloc(sizeof(SqVal));
             sqval_text(&v[0], mods[i], -1); sq_res_push_row(res, v);
         }
@@ -10838,6 +10984,29 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
             if (!db->tx) sq_db_save(db);
             return 1;
         }
+        if (s->create_vocab) {
+            if (s->vocab_argc != 2 || !s->vocab_target || !s->vocab_mode) { sq_throw_sql(vm, "wrong number of vtable arguments"); return 0; }
+            if (strcasecmp(s->vocab_mode, "row") && strcasecmp(s->vocab_mode, "col") && strcasecmp(s->vocab_mode, "instance")) {
+                char em[220]; snprintf(em, sizeof(em), "fts5vocab: unknown table type: '%s'", s->vocab_mode); sq_throw_sql(vm, em); return 0;
+            }
+            SqTable *t = sq_add_table(db, s->table);
+            if (s->src_sql && !strncasecmp(s->src_sql, "create", 6)) {
+                const char *cp = s->src_sql + 6; while (isspace((unsigned char)*cp)) cp++;
+                if (!strncasecmp(cp, "virtual", 7)) { cp += 7; while (isspace((unsigned char)*cp)) cp++; if (!strncasecmp(cp, "table", 5)) { cp += 5; Buf vb; buf_init(&vb); buf_append(&vb, "CREATE VIRTUAL TABLE"); buf_append(&vb, cp); t->sql = (char *)buf_take(&vb); } }
+            }
+            if (!t->sql) t->sql = s->src_sql ? sq_norm_ddl_sql(s->src_sql) : NULL;
+            t->order = ++db->schema_seq; t->temp = s->create_temp; if (t->temp) db->temp_used = 1;
+            t->vocab = 1; t->vocab_target = xstrdup(s->vocab_target); t->vocab_mode = xstrdup(s->vocab_mode);
+            int is_row = !strcasecmp(s->vocab_mode, "row"), is_col = !strcasecmp(s->vocab_mode, "col");
+            t->ncol = is_row ? 3 : 4;
+            t->cols = (SqCol *)sq_calloc((size_t)t->ncol, sizeof(SqCol));
+            if (is_row) { t->cols[0].name = xstrdup("term"); t->cols[0].type = xstrdup("TEXT"); t->cols[1].name = xstrdup("doc"); t->cols[1].type = xstrdup("INTEGER"); t->cols[2].name = xstrdup("cnt"); t->cols[2].type = xstrdup("INTEGER"); }
+            else if (is_col) { t->cols[0].name = xstrdup("term"); t->cols[0].type = xstrdup("TEXT"); t->cols[1].name = xstrdup("col"); t->cols[1].type = xstrdup("TEXT"); t->cols[2].name = xstrdup("doc"); t->cols[2].type = xstrdup("INTEGER"); t->cols[3].name = xstrdup("cnt"); t->cols[3].type = xstrdup("INTEGER"); }
+            else { t->cols[0].name = xstrdup("term"); t->cols[0].type = xstrdup("TEXT"); t->cols[1].name = xstrdup("doc"); t->cols[1].type = xstrdup("INTEGER"); t->cols[2].name = xstrdup("col"); t->cols[2].type = xstrdup("TEXT"); t->cols[3].name = xstrdup("offset"); t->cols[3].type = xstrdup("INTEGER"); }
+            for (int i = 0; i < t->ncol; i++) sqval_null(&t->cols[i].def);
+            if (!db->tx) sq_db_save(db);
+            return 1;
+        }
         SqTable *t = sq_add_table(db, s->table);
         t->sql = s->src_sql ? sq_norm_ddl_sql(s->src_sql) : NULL; t->order = ++db->schema_seq; t->temp = s->create_temp; if (t->temp) db->temp_used = 1;
         t->wr = s->create_without_rowid; t->strict = s->create_strict;
@@ -11183,6 +11352,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
         if (sq_is_master_name(s->table)) { char m[240]; snprintf(m, sizeof(m), "table %s may not be modified", s->table); sq_throw_sql(vm, m); return 0; }
         SqTable *t = sq_find_table(db, s->table);
         if (!t) { if (sq_find_view(db, s->table)) return sq_exec_view_dml(vm, db, s, bind, res, changes_out, lastid_out); return sq_dml_table_missing(vm, db, s->table); }
+        if (t->vocab) { char vm2[240]; snprintf(vm2, sizeof(vm2), "table %s may not be modified", t->name); sq_throw_sql(vm, vm2); return 0; }
         if (!sq_validate_table_triggers(vm, db, t, 1)) return 0;
         for (int ui = 0; ui < s->nupsert_set; ui++) {
             int uc = sq_table_col(t, s->upsert_set_cols[ui]);
@@ -11559,6 +11729,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
         if (sq_is_master_name(s->table)) { char m[240]; snprintf(m, sizeof(m), "table %s may not be modified", s->table); sq_throw_sql(vm, m); return 0; }
         SqTable *t = sq_find_table(db, s->table);
         if (!t) { if (sq_find_view(db, s->table)) return sq_exec_view_dml(vm, db, s, bind, res, changes_out, lastid_out); return sq_dml_table_missing(vm, db, s->table); }
+        if (t->vocab) { char vm2[240]; snprintf(vm2, sizeof(vm2), "table %s may not be modified", t->name); sq_throw_sql(vm, vm2); return 0; }
         if (!sq_validate_table_triggers(vm, db, t, 2)) return 0;
         int *tcols = (int *)xmalloc(sizeof(int) * (size_t)(s->nset ? s->nset : 1));
         for (int i = 0; i < s->nset; i++) {
@@ -11822,6 +11993,7 @@ static int sq_exec_stmt_inner(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResul
         if (sq_is_master_name(s->table)) { char m[240]; snprintf(m, sizeof(m), "table %s may not be modified", s->table); sq_throw_sql(vm, m); return 0; }
         SqTable *t = sq_find_table(db, s->table);
         if (!t) { if (sq_find_view(db, s->table)) return sq_exec_view_dml(vm, db, s, bind, res, changes_out, lastid_out); return sq_dml_table_missing(vm, db, s->table); }
+        if (t->vocab) { char vm2[240]; snprintf(vm2, sizeof(vm2), "table %s may not be modified", t->name); sq_throw_sql(vm, vm2); return 0; }
         if (!sq_validate_table_triggers(vm, db, t, 3)) return 0;
         ctx.table = t; ctx.alias = s->alias;
         if (s->returning) sq_ret_init(t, s, res);
