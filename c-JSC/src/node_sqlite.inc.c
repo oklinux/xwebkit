@@ -16922,6 +16922,9 @@ static void sq_cs_restore(SqDb *db, SqTable **backup, int nbackup);
 /* Set when the most recent apply trigger raised ROLLBACK; conflict(4)
  * OMIT then surfaces SQL logic error (errcode 1) like SQLite. */
 static int sq_cs_rb_pending = 0;
+/* 1=false, 2=SQL logic error, 3=misuse: continue after trigger ROLLBACK */
+static int sq_cs_rb_cont = 0;
+static int sq_cs_rb_silent = 0;
 static int sq_cs_fire_trig(VM *vm, SqDb *db, SqTable *t, int event, int timing, SqRow *oldr, SqRow *newr,
                            int *ucols, int nucols, int *ign, int *conf4) {
     sq_cs_rb_pending = 0;
@@ -17030,10 +17033,15 @@ static int sq_cs_resolve_conf(VM *vm, Value onconf, int has_onconf, int ctype,
                               int *res_out, int *threw_out, int *misuse_out) {
     int res = 0, rb = sq_cs_rb_pending;
     sq_cs_rb_pending = 0;
-    if (!sq_cs_ask(vm, onconf, has_onconf, ctype, &res, threw_out, misuse_out)) return 0;
-    if (res == 2) { *res_out = 0; return 0; }
+    if (rb && sq_cs_rb_silent) { sq_cs_rb_cont = 1; *res_out = 0; return 0; }
+    if (!sq_cs_ask(vm, onconf, has_onconf, ctype, &res, threw_out, misuse_out)) {
+        if (rb && *misuse_out) sq_cs_rb_cont = 3;
+        return 0;
+    }
+    if (res == 2) { if (rb) sq_cs_rb_cont = 1; *res_out = 0; return 0; }
     if (res == 0) {
         if (rb) {
+            sq_cs_rb_cont = 2;
             sq_throw_code(vm, "Error", "ERR_SQLITE_ERROR", "SQL logic error");
             if (vm->thrown.t == V_OBJ && vm->thrown.u.o) obj_set(vm->thrown.u.o, "errcode", v_num(1));
             *threw_out = 1;
@@ -17041,6 +17049,7 @@ static int sq_cs_resolve_conf(VM *vm, Value onconf, int has_onconf, int ctype,
         }
         return 1;
     }
+    if (rb) sq_cs_rb_cont = 3;
     *misuse_out = 1;
     return 0;
 }
@@ -17593,6 +17602,71 @@ static int sq_cs_apply_record(VM *vm, SqDb *db, SqTable *t, unsigned char op, in
         if (!sq_cs_ask(vm, onconf, has_onconf, ctype, &res, threw_out, misuse_out)) return *threw_out ? 0 : 1;
         if (res == 2) { *res_out = 0; return 0; }
         if (res == 0) return 1;
+        if (ctype == 1 && idx >= 0 && idx < t->nrow) {
+            /* DELETE DATA mismatch resolved with REPLACE: delete the row
+             * actually present (firing its DELETE triggers), then continue. */
+            int tncol = t->ncol;
+            SqTable **snap = NULL; int sn = 0;
+            SqRow *dold = NULL;
+            if (db->ntriggers > 0) {
+                snap = sq_tables_clone(db->tables, db->ntables); sn = db->ntables;
+                dold = sq_cs_row_snapshot(t, t->rows[idx]->vals, t->rows[idx]->rowid);
+                int ign = 0, c4 = 0;
+                if (!sq_cs_fire_trig(vm, db, t, 3, 0, dold, NULL, NULL, 0, &ign, &c4)) {
+                    sq_tables_free(snap, sn); sq_row_free(dold, tncol);
+                    *threw_out = 1; *res_out = 0; return 0;
+                }
+                if (c4 == 3) {
+                    sq_row_free(dold, tncol);
+                    return sq_cs_fail_before(vm, db, onconf, has_onconf, snap, sn, res_out, threw_out, misuse_out);
+                }
+                if (c4) {
+                    sq_cs_restore(db, snap, sn); sq_row_free(dold, tncol);
+                    return sq_cs_resolve_conf(vm, onconf, has_onconf, 4, res_out, threw_out, misuse_out);
+                }
+                if (ign) {
+                    sq_tables_free(snap, sn); sq_row_free(dold, tncol);
+                    return 1;
+                }
+            }
+            if (db->foreign_keys && sq_cs_has_fk_actions(db, t, 0)) {
+                SqTable **fkb = sq_tables_clone(db->tables, db->ntables); int nfkb = db->ntables;
+                int fr = sq_cs_fk_after_delete(vm, db, t, t->rows[idx]->vals, t->rows[idx], 0);
+                if (fr != 1) {
+                    sq_tables_free(fkb, nfkb);
+                    if (snap) { sq_cs_restore(db, snap, sn); sq_row_free(dold, tncol); snap = NULL; dold = NULL; }
+                    if (fr < 0) { *threw_out = 1; *res_out = 0; return 0; }
+                    sq_throw_sql(vm, "constraint failed");
+                    if (vm->thrown.t == V_OBJ && vm->thrown.u.o) {
+                        obj_set(vm->thrown.u.o, "errcode", v_num(19));
+                        obj_set(vm->thrown.u.o, "errstr", v_undef());
+                    }
+                    *threw_out = 1; *res_out = 0; return 0;
+                }
+                sq_tables_free(fkb, nfkb);
+            }
+            sq_row_unlink(t, idx);
+            if (dold) {
+                int ign = 0, c4 = 0;
+                if (!sq_cs_fire_trig(vm, db, t, 3, 1, dold, NULL, NULL, 0, &ign, &c4)) {
+                    sq_cs_restore(db, snap, sn); sq_row_free(dold, tncol);
+                    *threw_out = 1; *res_out = 0; return 0;
+                }
+                if (c4 >= 10) {
+                    int _r = sq_cs_after_fail(vm, db, onconf, has_onconf, c4 - 10, t, 3, dold, NULL, NULL, 0, 1, snap, sn, res_out, threw_out, misuse_out);
+                    sq_row_free(dold, tncol);
+                    return _r;
+                }
+                if (c4) {
+                    sq_cs_restore(db, snap, sn); sn = 0;
+                    sq_row_free(dold, tncol);
+                    return sq_cs_resolve_conf(vm, onconf, has_onconf, 4, res_out, threw_out, misuse_out);
+                }
+                sq_row_free(dold, tncol);
+            }
+            if (snap) sq_tables_free(snap, sn);
+            return 1;
+        }
         *misuse_out = 1;
         return 1;
     }
@@ -17843,10 +17917,25 @@ static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
     *res_out = 1; *malformed_out = 0; *threw_out = 0; *misuse_out = 0; *fkerr_out = 0;
     if (!db || !data || n == 0) return *res_out;
     SqTable **backup = sq_tables_clone(db->tables, db->ntables);
+    SqTable **base = sq_tables_clone(db->tables, db->ntables);
     int nbackup = db->ntables;
+    int deferred = 0;
+    sq_cs_rb_silent = 0;
     int check_fk = db->foreign_keys;
     SqFkList fk_before; memset(&fk_before, 0, sizeof(fk_before));
     if (check_fk) sq_fk_viol_keys(db, &fk_before);
+#define SQ_CS_RECORD(call) do { \
+        sq_cs_rb_cont = 0; \
+        if (!(call)) { \
+            if (sq_cs_rb_cont) { \
+                if (!deferred) { deferred = sq_cs_rb_cont; sq_cs_rb_silent = (deferred == 1 || deferred == 3); } \
+                if (*threw_out) { vm->throwing = 0; vm->failed = 0; vm->thrown = v_undef(); } \
+                *threw_out = 0; *misuse_out = 0; *res_out = 1; \
+                sq_cs_restore(db, sq_tables_clone(base, nbackup), nbackup); \
+                sq_cs_rb_cont = 0; \
+            } else stop = 1; \
+        } \
+    } while (0)
     size_t pos = 0;
     int malformed = 0, stop = 0;
     while (pos < n && !malformed && !stop && !*misuse_out) {
@@ -17896,7 +17985,7 @@ static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
                     for (int i = 0; i < ncol; i++) if (!sqcs_get_val(data, n, &pos, &oldv[i])) { malformed = 1; break; }
                 }
                 if (!malformed && t) {
-                    if (!sq_cs_apply_record(vm, db, t, op, patch, oldv, NULL, ncol, onconf, has_onconf, res_out, threw_out, misuse_out)) stop = 1;
+                    SQ_CS_RECORD(sq_cs_apply_record(vm, db, t, op, patch, oldv, NULL, ncol, onconf, has_onconf, res_out, threw_out, misuse_out));
                 }
                 sqcs_vfree_arr(oldv, ncol);
             } else if (op == 0x12) {
@@ -17904,7 +17993,7 @@ static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
                 for (int i = 0; i < ncol; i++) newv[i].t = -1;
                 for (int i = 0; i < ncol; i++) if (!sqcs_get_val(data, n, &pos, &newv[i])) { malformed = 1; break; }
                 if (!malformed && t) {
-                    if (!sq_cs_apply_record(vm, db, t, op, patch, NULL, newv, ncol, onconf, has_onconf, res_out, threw_out, misuse_out)) stop = 1;
+                    SQ_CS_RECORD(sq_cs_apply_record(vm, db, t, op, patch, NULL, newv, ncol, onconf, has_onconf, res_out, threw_out, misuse_out));
                 }
                 sqcs_vfree_arr(newv, ncol);
             } else {
@@ -17919,7 +18008,7 @@ static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
                     for (int i = 0; i < ncol; i++) if (!sqcs_get_val(data, n, &pos, &newv[i])) { malformed = 1; break; }
                 }
                 if (!malformed && t) {
-                    if (!sq_cs_apply_record(vm, db, t, op, patch, oldv, newv, ncol, onconf, has_onconf, res_out, threw_out, misuse_out)) stop = 1;
+                    SQ_CS_RECORD(sq_cs_apply_record(vm, db, t, op, patch, oldv, newv, ncol, onconf, has_onconf, res_out, threw_out, misuse_out));
                 }
                 if (oldv) sqcs_vfree_arr(oldv, ncol);
                 sqcs_vfree_arr(newv, ncol);
@@ -17927,11 +18016,25 @@ static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
         }
         free(tname); free(flags);
     }
+#undef SQ_CS_RECORD
     if (malformed || stop || *misuse_out) {
+        sq_tables_free(base, nbackup);
         sq_cs_restore(db, backup, nbackup);
         sq_fk_list_free(&fk_before);
         if (malformed) { *malformed_out = 1; *res_out = 0; }
         if (stop && !malformed) *res_out = 0;
+        return 0;
+    }
+    if (deferred) {
+        sq_tables_free(base, nbackup);
+        sq_tables_free(backup, nbackup);
+        sq_fk_list_free(&fk_before);
+        *res_out = 0;
+        if (deferred == 2) {
+            sq_throw_code(vm, "Error", "ERR_SQLITE_ERROR", "SQL logic error");
+            if (vm->thrown.t == V_OBJ && vm->thrown.u.o) obj_set(vm->thrown.u.o, "errcode", v_num(1));
+            *threw_out = 1;
+        } else if (deferred == 3) *misuse_out = 1;
         return 0;
     }
     if (check_fk && fk_before.n >= 0) {
@@ -17948,6 +18051,7 @@ static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
                 Value arg = v_num(5);
                 Value rv = call_value(vm, onconf, v_undef(), 1, &arg);
                 if (vm_stopped(vm)) {
+                    sq_tables_free(base, nbackup);
                     sq_cs_restore(db, backup, nbackup);
                     sq_fk_list_free(&fk_before);
                     *threw_out = 1; *res_out = 0;
@@ -17956,6 +18060,7 @@ static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
                 if (rv.t == V_NUM && !isnan(rv.u.n) && rv.u.n == 0.0) omit = 1;
             }
             if (!omit) {
+                sq_tables_free(base, nbackup);
                 sq_cs_restore(db, backup, nbackup);
                 sq_fk_list_free(&fk_before);
                 *fkerr_out = 1; *res_out = 0;
@@ -17964,6 +18069,7 @@ static int sq_cs_apply(VM *vm, SqDb *db, const unsigned char *data, size_t n,
         }
     }
     sq_fk_list_free(&fk_before);
+    sq_tables_free(base, nbackup);
     sq_tables_free(backup, nbackup);
     if (db->path && db->path[0] && strcmp(db->path, ":memory:") != 0) sq_db_save(db);
     *res_out = 1;

@@ -5824,3 +5824,12 @@
   - 主键冲突前的 BEFORE INSERT 隔离试跑补齐：触发器 `RAISE(ROLLBACK)` 时 onConflict(3) 返回 OMIT/REPLACE 均抛 SQL logic error(1)，仅 ABORT(2) 返回 false；触发器 `RAISE(FAIL)` 且回调 OMIT(0) 时保留单次失败触发器副作用并保留旧行；普通触发器与 ABORT 试跑副作用仍丢弃。
 - 验证：最终 O2 构建 `/tmp/w365_b5.log` RC=0、`error:` 0。新增 `w365_probe`（AFTER FAIL 返回 REPLACE 后多轮回调与后续返回值序列）、`w365_rep`（REPLACE 路径 BEFORE/AFTER DELETE/INSERT × FAIL/ROLLBACK 全矩阵）、`w365_trial`（主键冲突 BEFORE INSERT 触发器类型 × OMIT/REPLACE/ABORT）均与 Node v22.24 零 diff；回归 `w360_b`、`w361_probe2`、`w364_probe`、`w364_probe3`、`w362_a–e`、`w361_a`、`w360_a2`、`w359_a` 零 diff。只读复核 def_native 896/948、obj_set 1185/3043、cases 1222/1701、lost=0、INVENTORY_OK；三份基线 sha256 未变。
 - 遗留（事实）：PK 变更 UPDATE 的 DELETE 记录上 BEFORE/AFTER DELETE 触发器 `RAISE(ROLLBACK)` 时，Node 会同时保留旧行与新行（即使抛 SQL logic error / false / misuse21），引擎仍只保留旧行（`w365_pk` 仅这 10 个用例有差异；其余 BEFORE/AFTER DELETE/INSERT 的 FAIL/ROLLBACK 及重试序列已零 diff）；多记录 changeset 排序、源码触发器间接标记字节、会话 GC、FTS5、page_count 估算、console.log 非 inspect 等遗留不变。
+
+## w366: node:sqlite 触发器 ROLLBACK 后继续应用与 DELETE 数据冲突 REPLACE
+
+- `src/node_sqlite.inc.c` 18486→18592（+106）：
+  - applyChangeset 对触发器 `RAISE(ROLLBACK)` 引起的冲突（OMIT→`ERR_SQLITE_ERROR "SQL logic error"` errcode1、ABORT→false、非法返回值→misuse21）改为记录延迟结果并继续处理后续记录：发生 ROLLBACK 时把数据库恢复到本次 apply 前基线（模拟 SQLite 事务回滚，撤销此前已应用变更和触发器副作用），后续 changeset 记录继续正常应用；遍历结束后保留后续变更并按首次延迟结果返回/抛错/报 misuse。普通非 ROLLBACK 的 stop/回调异常/畸形流仍整库回滚停止。
+  - 延迟结果为 ABORT(2) 或 misuse(21) 时，后续记录再遇到触发器 ROLLBACK 冲突静默丢弃该记录并回滚到基线，不再重复调用 onConflict（对齐 Node 多 INSERT 同触发器 ROLLBACK 时仅一次 `[4]` 回调）；OMIT(0) 延迟为 SQL logic error 时后续冲突仍可回调。
+  - DELETE 记录 DATA 冲突（旧值不匹配，ctype=1）且 onConflict 返回 REPLACE(1)：删除目标表实际存在的行（按目标行触发 BEFORE/AFTER DELETE 触发器与 FK ON DELETE 动作）后继续应用后续记录，替代原 misuse(21)。
+- 验证：最终 O2 构建 `/tmp/w366_b3.log` RC=0、`error:` 0。新增探针 `w366_t`（DELETE/UPDATE/INSERT BEFORE 与 AFTER 触发器 ROLLBACK 多记录 OMIT/ABORT/REPLACE、后续记录与回调次数、DELETE 数据冲突 REPLACE 触发器）、`w366_t2`（INSERT/UPDATE 顺序、WHEN 条件、AFTER 触发器 ROLLBACK 多记录）、`w366_c2`（DELETE 数据冲突 REPLACE 无触发器/带触发器）均与 Node v22.24 零 diff；`w365_pk` 原 10 个 ROLLBACK 差异全部归零，整文件零 diff；回归 `w365_probe`、`w365_rep`、`w365_trial`、`w364_probe`、`w364_probe3`、`w363_probe`、`w362_a–e`、`w361_probe2`、`w360_b`、`w359_a` 均零 diff。只读复核 def_native 896/948、obj_set 1185/3043、cases 1222/1701、lost=0、INVENTORY_OK；三份基线 sha256 未变。
+- 遗留（事实）：DELETE 数据不匹配 REPLACE 路径中目标 BEFORE DELETE 触发器 `RAISE(FAIL/ABORT/ROLLBACK)` 且冲突回调返回 REPLACE(1) 时的重复回调/重试序列（Node 如 `[1,1,1,4]` 后 misuse21）与引擎 `sq_cs_fail_before` 单次回调仍不同；多记录 changeset 排序、源码触发器间接标记字节、会话 GC、FTS5、page_count 估算、console.log 非 inspect 等遗留不变。
