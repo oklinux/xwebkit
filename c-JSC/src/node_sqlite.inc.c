@@ -246,6 +246,7 @@ typedef struct {
     char *vocab_mode;
     char **col_orig_tables;
     char **col_orig_columns;
+    char **col_orig_dbs;
 } SqTable;
 typedef struct SqFunc {
     char *name;
@@ -399,8 +400,8 @@ static void sq_check_ast_release(void *p);
 static void sq_table_free(SqTable *t) {
     if (!t) return;
     free(t->name); free(t->sql); free(t->vocab_target); free(t->vocab_mode); free(t->fts_content); free(t->fts_content_rowid);
-    for (int i = 0; i < t->ncol; i++) { free(t->cols[i].name); free(t->cols[i].type); free(t->cols[i].coll); free(t->cols[i].gen_expr); sq_check_ast_release(t->cols[i].gen_ast); sqval_free(&t->cols[i].def); if (t->col_orig_tables) free(t->col_orig_tables[i]); if (t->col_orig_columns) free(t->col_orig_columns[i]); }
-    free(t->col_orig_tables); free(t->col_orig_columns);
+    for (int i = 0; i < t->ncol; i++) { free(t->cols[i].name); free(t->cols[i].type); free(t->cols[i].coll); free(t->cols[i].gen_expr); sq_check_ast_release(t->cols[i].gen_ast); sqval_free(&t->cols[i].def); if (t->col_orig_tables) free(t->col_orig_tables[i]); if (t->col_orig_columns) free(t->col_orig_columns[i]); if (t->col_orig_dbs) free(t->col_orig_dbs[i]); }
+    free(t->col_orig_tables); free(t->col_orig_columns); free(t->col_orig_dbs);
     free(t->cols);
     for (int i = 0; i < t->ncons; i++) free(t->cons[i].cols);
     free(t->cons);
@@ -426,6 +427,7 @@ static SqTable *sq_table_clone(const SqTable *t) {
     memset(n->cols, 0, sizeof(SqCol) * (size_t)(n->ncol ? n->ncol : 1));
     if (t->col_orig_tables) { n->col_orig_tables = (char **)sq_calloc((size_t)(n->ncol ? n->ncol : 1), sizeof(char *)); for (int i = 0; i < n->ncol; i++) n->col_orig_tables[i] = t->col_orig_tables[i] ? xstrdup(t->col_orig_tables[i]) : NULL; }
     if (t->col_orig_columns) { n->col_orig_columns = (char **)sq_calloc((size_t)(n->ncol ? n->ncol : 1), sizeof(char *)); for (int i = 0; i < n->ncol; i++) n->col_orig_columns[i] = t->col_orig_columns[i] ? xstrdup(t->col_orig_columns[i]) : NULL; }
+    if (t->col_orig_dbs) { n->col_orig_dbs = (char **)sq_calloc((size_t)(n->ncol ? n->ncol : 1), sizeof(char *)); for (int i = 0; i < n->ncol; i++) n->col_orig_dbs[i] = t->col_orig_dbs[i] ? xstrdup(t->col_orig_dbs[i]) : NULL; }
     for (int i = 0; i < n->ncol; i++) {
         n->cols[i].name = xstrdup(t->cols[i].name);
         n->cols[i].type = xstrdup(t->cols[i].type ? t->cols[i].type : "");
@@ -1844,6 +1846,7 @@ typedef struct {
     int blen;
     int param_idx;
     int has_name;
+    char param_prefix;
     int pos;
 } SqTok;
 typedef struct {
@@ -1988,11 +1991,11 @@ static void sq_tokenize(const char *sql, SqTokList *tl) {
         }
         if (*p == ':' || *p == '@' || *p == '$') {
             if (p[1] && (sq_is_id_start(p[1]) || isdigit(p[1]) || p[1] == ':')) {
-                p++;
+                unsigned char pfx = *p; p++;
                 const unsigned char *st = p;
                 while (sq_is_id_char(*p) || *p == ':') p++;
                 int n = (int)(p - st);
-                SqTok tk; memset(&tk, 0, sizeof(tk)); tk.kind = SQ_TK_PARAM; tk.has_name = 1; tk.param_idx = 0;
+                SqTok tk; memset(&tk, 0, sizeof(tk)); tk.kind = SQ_TK_PARAM; tk.has_name = 1; tk.param_idx = 0; tk.param_prefix = (char)pfx;
                 tk.s = (char *)malloc((size_t)n + 1); memcpy(tk.s, st, (size_t)n); tk.s[n] = 0; tk.len = n;
                 sq_tok_add(tl, tk); continue;
             }
@@ -2063,6 +2066,7 @@ struct SqExpr {
     SqVal lit;
     int pidx;
     int has_name;
+    char param_prefix;
     char *name;
     char *table;
     SqExpr *a, *b, *c;
@@ -2669,7 +2673,7 @@ static SqExpr *sq_expr_dup(const SqExpr *s) {
     d->op = s->op; d->neg = s->neg; d->distinct = s->distinct; d->star_merge = s->star_merge;
     d->rowcol = s->rowcol; d->rowcols = s->rowcols; d->subs_shared = s->subs_shared;
     sqval_copy(&d->lit, &s->lit);
-    d->pidx = s->pidx; d->has_name = s->has_name;
+    d->pidx = s->pidx; d->has_name = s->has_name; d->param_prefix = s->param_prefix;
     if (s->name) d->name = xstrdup(s->name);
     if (s->table) d->table = xstrdup(s->table);
     if (s->coll) d->coll = xstrdup(s->coll);
@@ -2791,7 +2795,7 @@ static SqExpr *sq_parse_primary_atom(SqParser *p) {
     if (t->kind == SQ_TK_STR) { SqExpr *e = sq_expr_new(EX_LIT); sqval_text(&e->lit, t->s, t->len); sq_next(p); return e; }
     if (t->kind == SQ_TK_BLOB) { SqExpr *e = sq_expr_new(EX_LIT); sqval_blob(&e->lit, t->blob, t->blen); sq_next(p); return e; }
     if (t->kind == SQ_TK_PARAM) {
-        SqExpr *e = sq_expr_new(EX_PARAM); e->pidx = t->param_idx; e->has_name = t->has_name;
+        SqExpr *e = sq_expr_new(EX_PARAM); e->pidx = t->param_idx; e->has_name = t->has_name; e->param_prefix = t->param_prefix;
         if (t->s) e->name = xstrdup(t->s);
         sq_next(p); return e;
     }
@@ -4505,6 +4509,7 @@ typedef struct {
     int pos;
     int allow_bare;
     int allow_unknown;
+    int read_bigints;
     char *used[128];
     int nused;
 } SqBind;
@@ -4539,14 +4544,18 @@ static int sq_val_to_js(VM *vm, const SqVal *v, int as_bigint, Value *out) {
     }
     *out = v_null(); return 1;
 }
-static int sq_js_to_val(VM *vm, Value v, int pnum, SqVal *out) {
+static int sq_js_to_val(VM *vm, Value v, int pnum, int read_bigints, SqVal *out) {
     sqval_null(out);
-    if (v.t == V_UNDEF || v.t == V_NULL) return 1;
-    if (v.t == V_BOOL) { sqval_int(out, v.u.b ? 1 : 0); return 1; }
+    if (v.t == V_NULL) return 1;
+    if (v.t == V_UNDEF || v.t == V_BOOL) {
+        char m[160]; snprintf(m, sizeof(m), "Provided value cannot be bound to SQLite parameter %d.", pnum > 0 ? pnum : 1);
+        sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", m); return 0;
+    }
     if (v.t == V_NUM) {
         double d = v.u.n;
-        if (isfinite(d) && floor(d) == d && d >= -9007199254740992.0 && d <= 9007199254740992.0 && !(d == 0 && signbit(d))) sqval_int(out, (long long)d);
-        else sqval_real(out, d);
+        /* node:sqlite binds every JavaScript Number as a double (NaN becomes NULL). */
+        if (isnan(d)) return 1;
+        sqval_real(out, d);
         return 1;
     }
     if (v.t == V_STR) {
@@ -4562,8 +4571,12 @@ static int sq_js_to_val(VM *vm, Value v, int pnum, SqVal *out) {
             const char *bs = bv.t == V_STR && bv.u.s ? bv.u.s : "0";
             char *ep = NULL; errno = 0; long long x = strtoll(bs, &ep, 10);
             if (errno == ERANGE) {
-                char m[160]; snprintf(m, sizeof(m), "Provided BigInt cannot be bound to SQLite parameter %d.", pnum > 0 ? pnum : 1);
-                sq_throw_code(vm, "RangeError", "ERR_INVALID_ARG_TYPE", m);
+                sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_VALUE", "BigInt value is too large to bind.");
+                return 0;
+            }
+            if (!read_bigints && (x > 9007199254740991LL || x < -9007199254740991LL)) {
+                char m[192]; snprintf(m, sizeof(m), "Value is too large to be represented as a JavaScript number: %s", bs);
+                sq_throw_code(vm, "RangeError", "ERR_OUT_OF_RANGE", m);
                 return 0;
             }
             sqval_int(out, x); return 1;
@@ -4617,7 +4630,7 @@ static int sq_bind_get(VM *vm, SqBind *b, int pidx, int has_name, const char *na
             Value v;
             if (sq_bind_named_lookup(vm, b, name, mark, &v)) {
                 if (vm_stopped(vm)) return 0;
-                return sq_js_to_val(vm, v, pidx > 0 ? pidx : 1, out);
+                return sq_js_to_val(vm, v, pidx > 0 ? pidx : 1, b ? b->read_bigints : 0, out);
             }
             if (!b->allow_bare) {
                 char k[160]; snprintf(k, sizeof(k), ":%s", name);
@@ -4625,7 +4638,7 @@ static int sq_bind_get(VM *vm, SqBind *b, int pidx, int has_name, const char *na
                     Value v = get_property(vm, v_obj(b->obj), k);
                     if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); return 0; }
                     if (mark) sq_bind_mark(b, k);
-                    return sq_js_to_val(vm, v, pidx > 0 ? pidx : 1, out);
+                    return sq_js_to_val(vm, v, pidx > 0 ? pidx : 1, b ? b->read_bigints : 0, out);
                 }
             }
             return 1; /* missing named parameter binds NULL */
@@ -4635,14 +4648,14 @@ static int sq_bind_get(VM *vm, SqBind *b, int pidx, int has_name, const char *na
             if (idx >= 0 && idx < b->argc) {
                 if (idx == b->pos) b->pos++;
                 Value v = b->argv[idx];
-                return sq_js_to_val(vm, v, idx + 1, out);
+                return sq_js_to_val(vm, v, idx + 1, b ? b->read_bigints : 0, out);
             }
         }
         return 1;
     }
     if (b && b->named && b->obj) {
         if (pidx > 0 && b->pos < b->argc) {
-            Value v = b->argv[b->pos++]; return sq_js_to_val(vm, v, b->pos, out);
+            Value v = b->argv[b->pos++]; return sq_js_to_val(vm, v, b->pos, b ? b->read_bigints : 0, out);
         }
         return 1;
     }
@@ -4651,7 +4664,7 @@ static int sq_bind_get(VM *vm, SqBind *b, int pidx, int has_name, const char *na
         if (idx >= 0 && idx < b->argc) {
             if (idx == b->pos) b->pos++;
             Value v = b->argv[idx];
-            return sq_js_to_val(vm, v, idx + 1, out);
+            return sq_js_to_val(vm, v, idx + 1, b ? b->read_bigints : 0, out);
         }
     }
     return 1;
@@ -7959,7 +7972,7 @@ static int sq_eval_func(SqEval *ctx, SqExpr *e, SqVal *out) {
         Value rv = call_value(vm, uf->fn, v_undef(), nj, jsargs);
         free(jsargs);
         if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); return 0; }
-        ok = sq_js_to_val(vm, rv, 0, out);
+        ok = sq_js_to_val(vm, rv, 0, 0, out);
         return ok;
     }
     if (uf && uf->aggregate && ctx->grows) {
@@ -7996,7 +8009,7 @@ static int sq_eval_func(SqEval *ctx, SqExpr *e, SqVal *out) {
             res = call_value(vm, uf->result, v_undef(), 1, &acc);
             if (vm_stopped(vm)) { vm->throwing = 0; vm->thrown = v_undef(); return 0; }
         }
-        return sq_js_to_val(vm, res, 0, out);
+        return sq_js_to_val(vm, res, 0, 0, out);
     }
     int br = sq_eval_func_builtin(ctx, e, out);
     if (br >= 0) return br;
@@ -9630,13 +9643,14 @@ typedef struct {
     char **tables;
     char **types;
     char **columns;
+    char **databases;
     int nrow;
     SqVal **rows;
 } SqResult;
 static void sq_result_free(SqResult *r) {
     if (!r) return;
-    for (int i = 0; i < r->ncol; i++) { free(r->names ? r->names[i] : NULL); free(r->tables ? r->tables[i] : NULL); free(r->types ? r->types[i] : NULL); free(r->columns ? r->columns[i] : NULL); }
-    free(r->names); free(r->tables); free(r->types); free(r->columns);
+    for (int i = 0; i < r->ncol; i++) { free(r->names ? r->names[i] : NULL); free(r->tables ? r->tables[i] : NULL); free(r->types ? r->types[i] : NULL); free(r->columns ? r->columns[i] : NULL); free(r->databases ? r->databases[i] : NULL); }
+    free(r->names); free(r->tables); free(r->types); free(r->columns); free(r->databases);
     for (int i = 0; i < r->nrow; i++) {
         if (!r->rows[i]) continue;
         for (int j = 0; j < r->ncol; j++) sqval_free(&r->rows[i][j]);
@@ -10259,6 +10273,7 @@ static void sq_row_unlink(SqTable *t, int idx) {
     t->nrow--;
 }
 static char *sq_expr_label(SqExpr *e, const char *alias);
+static char *sq_table_db_dup(SqTable *t, int ci);
 static void sq_stmt_label_append(Buf *b, struct SqStmt *s) {
     if (!s) return;
     if (s->kind == ST_SELECT && s->is_values) {
@@ -10321,7 +10336,10 @@ static char *sq_expr_label(SqExpr *e, const char *alias) {
         for (int i = 0; i < e->nargs; i++) { if (i) buf_putc(&b, ','); char *al = sq_expr_label(e->args[i], NULL); buf_append(&b, al); free(al); }
         buf_putc(&b, ')'); char *r = (char *)buf_take(&b); return r ? r : xstrdup("()");
     }
-    if (e->kind == EX_PARAM) return xstrdup("?");
+    if (e->kind == EX_PARAM) {
+        if (e->has_name && e->name && *e->name) { Buf b; buf_init(&b); if (e->param_prefix) buf_putc(&b, e->param_prefix); buf_append(&b, e->name); char *r = (char *)buf_take(&b); return r ? r : xstrdup("?"); }
+        return xstrdup("?");
+    }
     if (e->kind == EX_LIT) {
         if (e->lit.t == SQ_NULL) return xstrdup("NULL");
         if (e->lit.t == SQ_TEXT) {
@@ -10412,7 +10430,7 @@ static int sq_ret_row(SqEval *ctx, SqTable *t, SqStmt *s, SqResult *res) {
     res->rows[res->nrow++] = row;
     return 1;
 }
-typedef struct { char *name, *table, *type, *column; SqExpr *e; int owned_expr; } SqOutCol;
+typedef struct { char *name, *table, *type, *column, *database; SqExpr *e; int owned_expr; } SqOutCol;
 typedef struct { SqVal *vals; SqVal *okeys; } SqOutRow;
 typedef struct { SqRow **rows; int n, cap; SqVal *keys; } SqGroup;
 typedef struct { SqOutRow **p; int n; } SqSortCtx;
@@ -10532,8 +10550,13 @@ static int sq_exec_select(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *r
                     if (joined) { ne->table = xstrdup(sa); ne->star_merge = 1; }
                     cols[ncol].name = xstrdup(st->cols[ci].name);
                     cols[ncol].table = sq_dup_str(st->col_orig_tables ? st->col_orig_tables[ci] : st->name);
-                    cols[ncol].type = xstrdup(st->cols[ci].type ? st->cols[ci].type : "");
+                    {
+                        int vsyn = !strncmp(st->name ? st->name : "", "__view_", 7);
+                        int vexpr = vsyn && st->col_orig_columns && !st->col_orig_columns[ci];
+                        cols[ncol].type = (vexpr && (!st->cols[ci].type || !st->cols[ci].type[0])) ? NULL : xstrdup(st->cols[ci].type ? st->cols[ci].type : "");
+                    }
                     cols[ncol].column = sq_dup_str(st->col_orig_columns ? st->col_orig_columns[ci] : st->cols[ci].name);
+                    cols[ncol].database = sq_table_db_dup(st, ci);
                     cols[ncol].e = ne; cols[ncol].owned_expr = 1; ncol++;
                 }
             }
@@ -10587,7 +10610,7 @@ static int sq_exec_select(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *r
                 if (amb) snprintf(m, sizeof(m), "ambiguous column name: %s", e->name ? e->name : "");
                 else if (e->table && e->name) snprintf(m, sizeof(m), "no such column: %s.%s", e->table, e->name);
                 else snprintf(m, sizeof(m), "no such column: %s", e->name ? e->name : "");
-                for (int k = 0; k < ncol; k++) { free(cols[k].name); free(cols[k].table); free(cols[k].type); free(cols[k].column); if (cols[k].owned_expr) sq_expr_free(cols[k].e); }
+                for (int k = 0; k < ncol; k++) { free(cols[k].name); free(cols[k].table); free(cols[k].type); free(cols[k].column); free(cols[k].database); if (cols[k].owned_expr) sq_expr_free(cols[k].e); }
                 free(cols); sq_join_meta_free(jm_hidden, jm_uli, jm_uri); sq_throw_sql(vm, m); return 0;
             }
         }
@@ -10599,8 +10622,14 @@ static int sq_exec_select(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *r
                 free(cols[ncol].name); cols[ncol].name = xstrdup(rac >= 0 && rac < st->ncol ? st->cols[rac].name : "rowid");
             }
             cols[ncol].table = sq_dup_str(p_rowid ? st->name : (st->col_orig_tables ? st->col_orig_tables[fci] : st->name));
-            cols[ncol].type = xstrdup(p_rowid ? "INTEGER" : (st->cols[fci].type ? st->cols[fci].type : ""));
+            {
+                int vsyn = !strncmp(st->name ? st->name : "", "__view_", 7);
+                int vexpr = vsyn && st->col_orig_columns && !st->col_orig_columns[fci];
+                cols[ncol].type = xstrdup(p_rowid ? "INTEGER" : ((vexpr && (!st->cols[fci].type || !st->cols[fci].type[0])) ? "" : (st->cols[fci].type ? st->cols[fci].type : "")));
+                if (!p_rowid && vexpr && (!st->cols[fci].type || !st->cols[fci].type[0])) { free(cols[ncol].type); cols[ncol].type = NULL; }
+            }
             cols[ncol].column = sq_dup_str(p_rowid ? (rac >= 0 && rac < st->ncol ? st->cols[rac].name : "rowid") : (st->col_orig_columns ? st->col_orig_columns[fci] : st->cols[fci].name));
+            cols[ncol].database = p_rowid ? sq_table_db_dup(st, -1) : sq_table_db_dup(st, fci);
         } else {
             cols[ncol].name = sq_expr_label(e, s->items[i].alias);
             cols[ncol].table = NULL; cols[ncol].type = NULL; cols[ncol].column = NULL;
@@ -10913,11 +10942,13 @@ static int sq_exec_select(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *r
     res->tables = (char **)sq_calloc((size_t)(ncol ? ncol : 1), sizeof(char *));
     res->types = (char **)sq_calloc((size_t)(ncol ? ncol : 1), sizeof(char *));
     res->columns = (char **)sq_calloc((size_t)(ncol ? ncol : 1), sizeof(char *));
+    res->databases = (char **)sq_calloc((size_t)(ncol ? ncol : 1), sizeof(char *));
     for (int ci = 0; ci < ncol; ci++) {
         res->names[ci] = sq_dup_str(cols[ci].name);
         res->tables[ci] = sq_dup_str(cols[ci].table);
         res->types[ci] = sq_dup_str(cols[ci].type);
         res->columns[ci] = sq_dup_str(cols[ci].column);
+        res->databases[ci] = sq_dup_str(cols[ci].database);
     }
     int start = (int)off, count = 0;
     for (int i = start; i < nor && (lim < 0 || count < (int)lim); i++) count++;
@@ -10943,7 +10974,7 @@ static int sq_exec_select(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult *r
     free(filtered);
     for (int wi = 0; wi < nwin; wi++) { for (int k = 0; k < wincols[wi].n; k++) sqval_free(&wincols[wi].vals[k]); free(wincols[wi].vals); }
     free(wincols);
-    for (int ci = 0; ci < ncol; ci++) { free(cols[ci].name); free(cols[ci].table); free(cols[ci].type); free(cols[ci].column); if (cols[ci].owned_expr) sq_expr_free(cols[ci].e); }
+    for (int ci = 0; ci < ncol; ci++) { free(cols[ci].name); free(cols[ci].table); free(cols[ci].type); free(cols[ci].column); free(cols[ci].database); if (cols[ci].owned_expr) sq_expr_free(cols[ci].e); }
     free(cols);
     free(gexpr);
     sq_join_meta_free(jm_hidden, jm_uli, jm_uri);
@@ -10956,7 +10987,7 @@ fail:
     free(filtered);
     for (int wi = 0; wi < nwin; wi++) { for (int k = 0; k < wincols[wi].n; k++) sqval_free(&wincols[wi].vals[k]); free(wincols[wi].vals); }
     free(wincols);
-    for (int ci = 0; ci < ncol; ci++) { free(cols[ci].name); free(cols[ci].table); free(cols[ci].type); free(cols[ci].column); if (cols[ci].owned_expr) sq_expr_free(cols[ci].e); }
+    for (int ci = 0; ci < ncol; ci++) { free(cols[ci].name); free(cols[ci].table); free(cols[ci].type); free(cols[ci].column); free(cols[ci].database); if (cols[ci].owned_expr) sq_expr_free(cols[ci].e); }
     free(cols);
     free(gexpr);
     sq_join_meta_free(jm_hidden, jm_uli, jm_uri);
@@ -11092,7 +11123,8 @@ static int sq_exec_compound(VM *vm, SqDb *db, SqStmt *s, SqBind *bind, SqResult 
     res->tables = (char **)sq_calloc((size_t)(ncol ? ncol : 1), sizeof(char *));
     res->types = (char **)sq_calloc((size_t)(ncol ? ncol : 1), sizeof(char *));
     res->columns = (char **)sq_calloc((size_t)(ncol ? ncol : 1), sizeof(char *));
-    for (int c = 0; c < ncol; c++) { res->names[c] = sq_dup_str(base.names ? base.names[c] : NULL); res->tables[c] = sq_dup_str(base.tables ? base.tables[c] : NULL); res->types[c] = sq_dup_str(base.types ? base.types[c] : NULL); res->columns[c] = sq_dup_str(base.columns ? base.columns[c] : NULL); }
+    res->databases = (char **)sq_calloc((size_t)(ncol ? ncol : 1), sizeof(char *));
+    for (int c = 0; c < ncol; c++) { res->names[c] = sq_dup_str(base.names ? base.names[c] : NULL); res->tables[c] = sq_dup_str(base.tables ? base.tables[c] : NULL); res->types[c] = sq_dup_str(base.types ? base.types[c] : NULL); res->columns[c] = sq_dup_str(base.columns ? base.columns[c] : NULL); res->databases[c] = sq_dup_str(base.databases ? base.databases[c] : NULL); }
     int start = (int)off, cnt = 0;
     for (int i = start; i < nr && (lim < 0 || cnt < (int)lim); i++) cnt++;
     res->rows = cnt > 0 ? (SqVal **)xmalloc(sizeof(SqVal *) * (size_t)cnt) : NULL;
@@ -11448,9 +11480,11 @@ static int sq_materialize_result_table(VM *vm, SqDb *db, const char *tname, SqRe
     if (!sq_cte_define_table(vm, t, r, NULL)) { sq_db_remove_table(db, tname); return 0; }
     t->col_orig_tables = (char **)sq_calloc((size_t)(t->ncol ? t->ncol : 1), sizeof(char *));
     t->col_orig_columns = (char **)sq_calloc((size_t)(t->ncol ? t->ncol : 1), sizeof(char *));
+    t->col_orig_dbs = (char **)sq_calloc((size_t)(t->ncol ? t->ncol : 1), sizeof(char *));
     for (int c = 0; c < t->ncol; c++) {
         if (r->tables && r->tables[c]) t->col_orig_tables[c] = xstrdup(r->tables[c]);
         if (r->columns && r->columns[c]) t->col_orig_columns[c] = xstrdup(r->columns[c]);
+        if (r->databases && r->databases[c]) t->col_orig_dbs[c] = xstrdup(r->databases[c]);
     }
     for (int c = 0; c < t->ncol; c++) {
         const char *base = t->cols[c].name ? t->cols[c].name : "";
@@ -11538,6 +11572,18 @@ static int sq_view_exec_result(VM *vm, SqDb *db, SqView *v, SqResult *out) {
     db->nview_stack--;
     return ok;
 }
+static char *sq_table_db_dup(SqTable *t, int ci) {
+    if (t && t->col_orig_dbs && ci >= 0 && ci < t->ncol) return t->col_orig_dbs[ci] ? xstrdup(t->col_orig_dbs[ci]) : NULL;
+    if (t && t->temp) return xstrdup("temp");
+    if (t && t->name) {
+        const char *dot = strchr(t->name, '.');
+        if (dot && dot != t->name && strncmp(t->name, "__", 2)) {
+            char b[96]; size_t n = (size_t)(dot - t->name); if (n >= sizeof(b)) n = sizeof(b) - 1;
+            memcpy(b, t->name, n); b[n] = 0; return xstrdup(b);
+        }
+    }
+    return xstrdup("main");
+}
 static int sq_view_materialize(VM *vm, SqDb *db, SqView *v, char out[96], int *seq) {
     SqResult r; memset(&r, 0, sizeof(r));
     if (!sq_view_exec_result(vm, db, v, &r)) { sq_result_free(&r); return 0; }
@@ -11562,6 +11608,14 @@ static int sq_view_materialize(VM *vm, SqDb *db, SqView *v, char out[96], int *s
         t->cols[c].type = xstrdup(ty);
         t->cols[c].pk = 0; t->cols[c].notnull = 0; t->cols[c].unique = 0;
         t->cols[c].has_default = 0; sqval_null(&t->cols[c].def);
+    }
+    t->col_orig_tables = (char **)sq_calloc((size_t)(t->ncol ? t->ncol : 1), sizeof(char *));
+    t->col_orig_columns = (char **)sq_calloc((size_t)(t->ncol ? t->ncol : 1), sizeof(char *));
+    t->col_orig_dbs = (char **)sq_calloc((size_t)(t->ncol ? t->ncol : 1), sizeof(char *));
+    for (int c = 0; c < t->ncol; c++) {
+        if (r.tables && r.tables[c]) t->col_orig_tables[c] = xstrdup(r.tables[c]);
+        if (r.columns && r.columns[c]) t->col_orig_columns[c] = xstrdup(r.columns[c]);
+        if (r.databases && r.databases[c]) t->col_orig_dbs[c] = xstrdup(r.databases[c]);
     }
     for (int rr = 0; rr < r.nrow; rr++) {
         SqRow *row = sq_row_new(t->ncol);
@@ -15229,7 +15283,7 @@ static char *sq_quoted_literal(const SqVal *v) {
     Buf b; buf_init(&b);
     if (v->t == SQ_NULL) buf_append(&b, "NULL");
     else if (v->t == SQ_INT) { char x[64]; snprintf(x, sizeof(x), "%lld.0", v->i); buf_append(&b, x); }
-    else if (v->t == SQ_REAL) { char x[64]; snprintf(x, sizeof(x), "%.17g", v->r); buf_append(&b, x); }
+    else if (v->t == SQ_REAL) { char x[80]; snprintf(x, sizeof(x), "%.17g", v->r); if (!strchr(x, '.') && !strchr(x, 'e') && !strchr(x, 'E') && strcmp(x, "inf") && strcmp(x, "-inf") && strcmp(x, "nan")) strncat(x, ".0", sizeof(x) - strlen(x) - 1); buf_append(&b, x); }
     else if (v->t == SQ_TEXT) { buf_putc(&b, '\''); for (int i = 0; i < v->len; i++) { buf_putc(&b, v->s[i]); if (v->s[i] == '\'') buf_putc(&b, '\''); } buf_putc(&b, '\''); }
     else if (v->t == SQ_BLOB) { buf_append(&b, "X'"); static const char hx[] = "0123456789ABCDEF"; for (int i = 0; i < v->len; i++) { unsigned c = v->b[i]; buf_putc(&b, hx[c >> 4]); buf_putc(&b, hx[c & 15]); } buf_putc(&b, '\''); }
     else buf_append(&b, "NULL");
@@ -15258,7 +15312,7 @@ static char *sq_expand_sql(VM *vm, const char *sql, SqBind *bind) {
             } else {
                 int pn = tmp.pos + 1;
                 if (tmp.named) { sqval_null(&v); }
-                else if (tmp.pos < tmp.argc) { Value av = tmp.argv[tmp.pos++]; if (!sq_js_to_val(vm, av, pn, &v)) { vm->throwing = 0; vm->thrown = v_undef(); sqval_null(&v); } }
+                else if (tmp.pos < tmp.argc) { Value av = tmp.argv[tmp.pos++]; if (!sq_js_to_val(vm, av, pn, tmp.read_bigints, &v)) { vm->throwing = 0; vm->thrown = v_undef(); sqval_null(&v); } }
             }
             char *lit = sq_quoted_literal(&v); buf_append(&b, lit); free(lit); sqval_free(&v); continue;
         }
@@ -15270,8 +15324,8 @@ static char *sq_expand_sql(VM *vm, const char *sql, SqBind *bind) {
                 SqVal v; sqval_null(&v);
                 if (tmp.named && tmp.obj) {
                     Value got;
-                    if (sq_bind_named_lookup(vm, &tmp, name, 0, &got)) { if (!vm_stopped(vm)) sq_js_to_val(vm, got, 1, &v); else { vm->throwing = 0; vm->thrown = v_undef(); } }
-                } else if (tmp.pos < tmp.argc) { Value av = tmp.argv[tmp.pos++]; sq_js_to_val(vm, av, tmp.pos, &v); }
+                    if (sq_bind_named_lookup(vm, &tmp, name, 0, &got)) { if (!vm_stopped(vm)) sq_js_to_val(vm, got, 1, tmp.read_bigints, &v); else { vm->throwing = 0; vm->thrown = v_undef(); } }
+                } else if (tmp.pos < tmp.argc) { Value av = tmp.argv[tmp.pos++]; sq_js_to_val(vm, av, tmp.pos, tmp.read_bigints, &v); }
                 (void)prefix;
                 char *lit = sq_quoted_literal(&v); buf_append(&b, lit); free(lit); sqval_free(&v); continue;
             }
@@ -15466,7 +15520,7 @@ static void sq_savepoint_restore_to(SqDb *db, int idx) {
 
 static int sq_stmt_args_bind(VM *vm, SqStatement *st, int argc, Value *argv, SqBind *b) {
     memset(b, 0, sizeof(*b));
-    b->allow_bare = st->allow_bare; b->allow_unknown = st->allow_unknown;
+    b->allow_bare = st->allow_bare; b->allow_unknown = st->allow_unknown; b->read_bigints = st->read_bigints;
     if (argc <= 0) return 1;
     Obj *o = argv[0].t == V_OBJ ? argv[0].u.o : NULL;
     int plain_obj = o && o->type == OBJ_OBJECT && o->ta_kind == 0 && !o->is_arraybuffer && !o->is_dataview && !obj_has(o, "__bigint");
@@ -15510,7 +15564,7 @@ static Value sq_run_stmt_mode(VM *vm, Value thisv, int argc, Value *argv, int mo
             for (int i = 0; i < res.ncol; i++) {
                 Obj *c = obj_new(OBJ_OBJECT); c->proto = NULL; c->proto_is_null_explicit = 1;
                 obj_set(c, "column", res.columns[i] ? v_str(res.columns[i]) : v_null());
-                obj_set(c, "database", res.columns[i] ? v_str("main") : v_null());
+                obj_set(c, "database", (res.databases && res.databases[i]) ? v_str(res.databases[i]) : (res.columns[i] ? v_str("main") : v_null()));
                 obj_set(c, "name", v_str(res.names[i] ? res.names[i] : ""));
                 obj_set(c, "table", res.tables[i] ? v_str(res.tables[i]) : v_null());
                 obj_set(c, "type", res.types[i] ? v_str(res.types[i]) : v_null());
@@ -15772,7 +15826,7 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
             int id = sq_add_stmt(st);
             Obj *so = obj_new(OBJ_OBJECT); so->proto = sq_stmt_proto_get(vm); so->helper_items = v_num(id);
             obj_set(so, "sourceSQL", v_str(sql));
-            obj_set(so, "expandedSQL", v_str(sql));
+            { SqBind eb; memset(&eb, 0, sizeof(eb)); char *e0 = sq_expand_sql(vm, sql, &eb); obj_set(so, "expandedSQL", v_str(e0)); free(e0); }
             return v_obj(so);
         }
         if (mode == 15104) { /* exec */

@@ -5674,3 +5674,13 @@
   - 视图物化时对直接引用未声明类型的列（`r.columns` 非空且类型为空）填 `BLOB`，与 Node/SQLite 的 `PRAGMA table_info(view)` 一致；表达式列仍为空类型。
 - 验证：最终 O2 构建 `/tmp/w350_b4.log` RC=0、`error:` 0。新探针与 Node v22.24 零 diff：`/tmp/w350_chk.cjs`（构造选项 readBigInts/returnArrays/allowBare/allowUnknown 与 setter 行为）、`/tmp/w350_kw.cjs`（27 种类型声明 `PRAGMA table_info` 文本）、`/tmp/w350_n2.cjs`（表与视图列类型，未声明列视图 BLOB）；回归 w349_b、w348_t2 零 diff。额外探针 `/tmp/w350_ty.cjs`（varChar(10)/int/numeric(5,2) 等）对齐。
 - 遗留：此前视图/触发器内部未限定表名阴影、ALTER TABLE 严格校验、附加 schema 回滚、FTS5、表达式索引等遗留不变；`PRAGMA table_info` 中 `char/varchar/double/float/numeric` 等非关键字类型保留声明原大小写与 Node 一致，多词/参数类型支持已补齐。
+
+## w351: node:sqlite StatementSync 元数据来源与参数绑定语义
+
+- `src/node_sqlite.inc.c` 15959→16013（+54）：
+  - `StatementSync.columns()` 列元数据补全：`SqResult` 新增 `databases`，`SqOutCol` 新增 `database`，`SqTable` 新增 `col_orig_dbs`（复制/克隆/释放同步）；SELECT/compound/view 物化/派生表物化透传来源表、来源列与来源数据库。临时表列报 `database:"temp"`；视图列报底层真实表/列/数据库，视图表达式列 `column/database/table/type` 为 null；附加库表按限定前缀报库名。
+  - `StatementSync.columns()` 未指定别名命名参数标签保留原前缀（`:x`/`$y`/`@z`），未绑定参数列名不再全为 `?`。
+  - `StatementSync.expandedSQL` 在 `prepare()` 时预展开为未绑定占位 `NULL`，执行/取值时仍更新为实际绑定值。
+  - 参数绑定对齐 Node：JavaScript `Number` 统一按 SQLite REAL 绑定，`NaN` 绑定为 NULL；布尔值、`undefined` 绑定抛 `TypeError ERR_INVALID_ARG_TYPE`；BigInt 默认限安全整数，超出抛 `RangeError ERR_OUT_OF_RANGE`（原文数值），超过 int64 抛 `TypeError ERR_INVALID_ARG_VALUE BigInt value is too large to bind.`；`readBigInts=true` 时允许 int64 范围 BigInt；`expandedSQL` 的 REAL 整数值保持 `.0` 形式。
+- 验证：最终 O2 构建 `/tmp/w351_b6.log` RC=0、`error:` 0。新探针 `/tmp/w351_b.cjs` 覆盖 columns/sourceSQL/expandedSQL/视图/临时表/JOIN/UNION/RETURNING/PRAGMA 与 Node v22.24 对齐（仅复杂混合位置/命名参数错误编号、BigInt 绑定失败后的 expandedSQL 边角差异）；`/tmp/w351_c.cjs`（bool/undefined/BigInt/readBigInts 绑定）、`/tmp/w351_d.cjs`（Number storage class 与 NaN/Infinity/readBigInts）与 Node 零 diff；回归 w350_chk、w350_kw、w350_n2、w349_b、w348_t2 零 diff。
+- 遗留：复杂混合位置/命名参数绑定失败时错误中的参数序号与 Node 略有差异；已绑定大 BigInt 失败后 Node 的 expandedSQL 保留原数值而引擎显示 NULL；此前视图/触发器未限定表名阴影、ALTER TABLE 严格校验、附加 schema 回滚、FTS5、表达式索引等遗留不变。
