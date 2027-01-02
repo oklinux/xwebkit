@@ -5694,3 +5694,13 @@
 - `src/interpreter.inc.c` 4385→4390（+5）：`spread_values()` 对结果数组、被展开值及迭代器做 GC 根保护（修复展开迭代器时局部值未入根句柄的隐患）。
 - 验证：最终 O2 构建 `/tmp/w352_b5.log` RC=0、`error:` 0。`/tmp/w352_l.cjs`（setter 返回值/非布尔校验/迭代器品牌检查/展开/解构/return）、`/tmp/w352_j.cjs`（迭代器原型链、Symbol.iterator、Array.from、return/next）与 Node v22.24 中兼容语法下零 diff；`/tmp/w352_m.cjs`（location 未打开/打开后）零 diff；回归 w351_c/d、w350_chk/kw/n2、w349_b、w348_t2 零 diff，w351_b 仍仅既有两处错误边角差异。三份基线 sha256 未变。
 - 遗留：引擎全局 `console.log` 用 ToString 而非 inspect，打印含 null 原型行对象的数组（如 `console.log([...stmt.iterate()])`）抛 `Cannot convert object to primitive value`，普通对象打印 `[object Object]`（全局既有差异，未在本轮改动 console 输出格式）；此前混合参数错误编号、BigInt 失败后 expandedSQL、视图/触发器阴影、ALTER TABLE 严格校验、附加 schema 回滚、FTS5、表达式索引等遗留不变。
+
+## w353: node:sqlite schema_version 分 schema 管理、事务/保存点版本快照、附加库 DDL 回滚与 ANALYZE/REINDEX
+
+- `src/node_sqlite.inc.c` 16032→16244（+212）：
+  - `SqSchemaVer` 新增，`SqDb`/`SqSavepoint` 记录各附加 schema 及 temp schema 的 `schema_version`/`user_version`/`application_id` 快照；`BEGIN`/隐式 `SAVEPOINT`/嵌套保存点捕获，`ROLLBACK`/`ROLLBACK TO`/`RELEASE` 正确恢复或释放，提交清理。
+  - 新增 `sq_schema_version_bump()`：CREATE/DROP TABLE、ALTER TABLE、CREATE/DROP INDEX/VIEW/TRIGGER 按对象所属 schema（main/temp/attached）递增对应 `schema_version`，此前 main `CREATE TABLE` 未递增、temp/attached 递增错记到 main；`ATTACH`/`DETACH` 不再错误递增 main；`PRAGMA [schema.]schema_version` 读写成对应 schema 的计数器，写入非事务时落盘；temp 版本使用独立字段。
+  - `SqTxDdl` 记录对象所属附加 schema（`schema` 字段），回滚回放时由 `sq_ddl_qualify_object()` 在对象名上补回 schema 限定，修复附加库视图/索引/触发器回滚后被静默丢失；`DETACH` 在事务内抛 `database <name> is locked`。
+  - 实现 `ANALYZE`（`ST_ANALYZE`）与 `REINDEX`（`ST_REINDEX`）：`ANALYZE` 校验 schema/表存在，按 schema 自动建立 `sqlite_stat1(tbl,idx,stat)` 并递增对应 schema version；`REINDEX` 校验未知数据库/对象（`unable to identify the object to be reindexed`），支持表、索引、内置 collation 名；无参 ANALYZE 覆盖 main/temp（有表时）/全部附加库。
+- 验证：最终 O2 构建 `/tmp/w353_b4.log` RC=0、`error:` 0。新探针 `/tmp/w353_a.cjs`（schema_version 各 schema 递增/回滚/设值持久化）、`w353_b.cjs`（附加库与 temp DDL/保存点/回滚/DETACH 锁定）、`w353_c.cjs`（事务内 ATTACH/DETACH 重开持久化）、`w353_d.cjs`（附加库视图/索引/触发器 drop 与 rollback 恢复）、`w353_e.cjs`（main/temp DDL 回滚与触发器恢复）、`w353_f.cjs`（user_version/application_id 跨 schema 回滚与重开持久化）、`w353_g.cjs`（ANALYZE/REINDEX 校验与统计表）、`w353_h.cjs`（ANALYZE 范围与 stat1 列）、`w353_i.cjs`（空 main + aux + temp 的 ANALYZE）与 Node v22.24 零 diff（过滤 Node 实验警告）；回归 w352_l、w352_j、w352_m、w351_c/d、w350_chk/kw/n2、w349_b、w348_t2 零 diff。
+- 遗留：ANALYZE 仅建立空的 `sqlite_stat1`，尚未统计生成统计行；REINDEX 仅做对象校验不重建真实 B-tree；此前 FTS5、表达式索引、触发器统计、console.log 非 inspect 等遗留不变。
