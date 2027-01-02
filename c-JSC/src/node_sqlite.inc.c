@@ -3497,10 +3497,450 @@ static SqJVal *sqj_patch_apply(SqJVal *target, const SqJVal *patch) {
     return target;
 }
 
+/* ---------- SQLite date/time functions (date/time/datetime/julianday/unixepoch/strftime/timediff) ---------- */
+#define SQ_DT_DAYMS 86400000LL
+#define SQ_DT_JD_EPOCH_MS 210866760000000LL
+#define SQ_DT_MIN_MS (-SQ_DT_JD_EPOCH_MS)
+#define SQ_DT_MAX_MS 253402300799999LL
+typedef struct { long long y; int m, d, h, mi, s, ms; long long days; } SqDTFields;
+
+static long long sq_dt_floordiv(long long a, long long b) {
+    long long q = a / b, r = a % b;
+    if (r < 0) q--;
+    return q;
+}
+static long long sq_dt_civil_days(long long y, int m, int d) {
+    y -= (m <= 2);
+    long long era = (y >= 0 ? y : y - 399) / 400;
+    long long yoe = y - era * 400;
+    int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    long long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+static void sq_dt_civil_from_days(long long z, long long *yo, int *mo, int *do_) {
+    z += 719468;
+    long long era = (z >= 0 ? z : z - 146096) / 146097;
+    long long doe = z - era * 146097;
+    long long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    long long y = yoe + era * 400;
+    long long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int mp = (int)((5 * doy + 2) / 153);
+    int dd = (int)(doy - (153 * mp + 2) / 5 + 1);
+    int mm = mp + (mp < 10 ? 3 : -9);
+    y += (mm <= 2);
+    *yo = y; *mo = mm; *do_ = dd;
+}
+static void sq_dt_split(long long ms, SqDTFields *f) {
+    long long days = sq_dt_floordiv(ms, SQ_DT_DAYMS);
+    long long rem = ms - days * SQ_DT_DAYMS;
+    sq_dt_civil_from_days(days, &f->y, &f->m, &f->d);
+    f->days = days;
+    f->h = (int)(rem / 3600000LL); rem %= 3600000LL;
+    f->mi = (int)(rem / 60000LL); rem %= 60000LL;
+    f->s = (int)(rem / 1000LL); f->ms = (int)(rem % 1000LL);
+}
+static long long sq_dt_join(long long y, int m, int d, int h, int mi, int s, int ms) {
+    long long days = sq_dt_civil_days(y, m, d);
+    return days * SQ_DT_DAYMS + (long long)h * 3600000LL + (long long)mi * 60000LL + (long long)s * 1000LL + ms;
+}
+static int sq_dt_days_in_month(long long y, int m) {
+    static const int dm[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    if (m < 1) { y--; m += 12; } else if (m > 12) { y += m / 12; m %= 12; if (!m) m = 12; else y--; }
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) return 29;
+    return dm[m - 1];
+}
+static int sq_dt_parse_i(const char **pp, int n, int *out) {
+    const char *p = *pp; int v = 0;
+    for (int i = 0; i < n; i++) { if (p[i] < '0' || p[i] > '9') return 0; v = v * 10 + (p[i] - '0'); }
+    *pp = p + n; *out = v; return 1;
+}
+static int sq_dt_parse_hms(const char *p, int *h, int *mi, int *s, int *ms, const char **rest) {
+    *h = 0; *mi = 0; *s = 0; *ms = 0;
+    if (!sq_dt_parse_i(&p, 2, h)) return 0;
+    if (*p != ':') return 0;
+    p++;
+    if (!sq_dt_parse_i(&p, 2, mi)) return 0;
+    if (*p == ':') {
+        p++;
+        if (!sq_dt_parse_i(&p, 2, s)) return 0;
+        if (*p == '.') {
+            p++; int nd = 0; double fr = 0, base = 0.1;
+            while (*p >= '0' && *p <= '9') { fr += (*p - '0') * base; base *= 0.1; nd++; p++; }
+            if (nd == 0) return 0;
+            *ms = (int)(fr * 1000.0 + 0.5);
+        }
+    }
+    *rest = p; return 1;
+}
+static int sq_dt_parse_text(const char *src, int len, long long now_ms, long long *out_ms) {
+    char *s = (char *)malloc((size_t)len + 1);
+    memcpy(s, src, (size_t)len); s[len] = 0;
+    char *p = s; while (*p == ' ' || *p == '\t') p++;
+    char *e = p + strlen(p); while (e > p && (e[-1] == ' ' || e[-1] == '\t')) e--; *e = 0;
+    if (!strcasecmp(p, "now")) { free(s); *out_ms = now_ms; return 1; }
+    int ok = 0, has_date = 0; long long y = 2000; int mo = 1, d = 1;
+    int h = 0, mi = 0, sec = 0, ms = 0;
+    if (strlen(p) >= 10 && p[4] == '-' && p[7] == '-') {
+        int yy = 0;
+        if (!sq_dt_parse_i((const char **)&p, 4, &yy)) { free(s); return 0; }
+        p++;
+        if (!sq_dt_parse_i((const char **)&p, 2, &mo)) { free(s); return 0; }
+        if (*p++ != '-') { free(s); return 0; }
+        if (!sq_dt_parse_i((const char **)&p, 2, &d)) { free(s); return 0; }
+        y = yy; has_date = 1;
+        if (mo < 1 || mo > 12 || d < 1 || d > 31) { free(s); return 0; }
+    }
+    if (*p == 'T' || *p == 't' || *p == ' ') {
+        p++;
+        const char *rest = NULL;
+        if (!sq_dt_parse_hms(p, &h, &mi, &sec, &ms, &rest)) { free(s); return 0; }
+        p = (char *)rest;
+    } else if (!has_date) {
+        const char *rest = NULL;
+        if (!sq_dt_parse_hms(p, &h, &mi, &sec, &ms, &rest)) { free(s); return 0; }
+        p = (char *)rest;
+    }
+    if (h < 0 || h > 24 || mi < 0 || mi > 59 || sec < 0 || sec > 59 || (h == 24 && (mi || sec || ms))) { free(s); return 0; }
+    long long tzoff = 0;
+    if (*p == 'Z' || *p == 'z') { p++; }
+    else if ((*p == '+' || *p == '-') && strlen(p) >= 6) {
+        int sign = (*p == '+') ? 1 : -1; p++;
+        int th = 0, tm = 0;
+        if (!sq_dt_parse_i((const char **)&p, 2, &th) || *p++ != ':' || !sq_dt_parse_i((const char **)&p, 2, &tm)) { free(s); return 0; }
+        if (th > 14 || tm > 59) { free(s); return 0; }
+        tzoff = sign * ((long long)th * 60 + tm) * 60000LL;
+    }
+    if (*p) { free(s); return 0; }
+    long long days = sq_dt_civil_days(y, mo, 1) + (d - 1);
+    long long r = days * SQ_DT_DAYMS + (long long)h * 3600000LL + (long long)mi * 60000LL + (long long)sec * 1000LL + ms - tzoff;
+    ok = 1; *out_ms = r;
+    free(s); return ok;
+}
+static long long sq_dt_add_months(long long ms, long long months) {
+    SqDTFields f; sq_dt_split(ms, &f);
+    long long tot = f.y * 12 + (f.m - 1) + months;
+    long long ny = sq_dt_floordiv(tot, 12);
+    int nm = (int)(tot - ny * 12) + 1;
+    long long ndays = sq_dt_civil_days(ny, nm, 1) + (f.d - 1);
+    return ndays * SQ_DT_DAYMS + (long long)f.h * 3600000LL + (long long)f.mi * 60000LL + (long long)f.s * 1000LL + f.ms;
+}
+static long long sq_dt_add_years(long long ms, long long years) {
+    SqDTFields f; sq_dt_split(ms, &f);
+    long long ndays = sq_dt_civil_days(f.y + years, f.m, 1) + (f.d - 1);
+    return ndays * SQ_DT_DAYMS + (long long)f.h * 3600000LL + (long long)f.mi * 60000LL + (long long)f.s * 1000LL + f.ms;
+}
+static long long sq_dt_tz_local(long long ms) {
+    long long sec = sq_dt_floordiv(ms, 1000);
+    int rem = (int)(ms - sec * 1000);
+    struct tm lt; time_t tt = (time_t)sec;
+    localtime_r(&tt, &lt);
+    long long lms = sq_dt_civil_days((long long)lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday) * SQ_DT_DAYMS
+        + (long long)lt.tm_hour * 3600000LL + (long long)lt.tm_min * 60000LL + (long long)lt.tm_sec * 1000LL + rem;
+    return lms;
+}
+static long long sq_dt_tz_utc(long long ms) {
+    SqDTFields f; sq_dt_split(ms, &f);
+    struct tm lt; memset(&lt, 0, sizeof(lt));
+    lt.tm_year = (int)(f.y - 1900); lt.tm_mon = f.m - 1; lt.tm_mday = f.d;
+    lt.tm_hour = f.h; lt.tm_min = f.mi; lt.tm_sec = f.s; lt.tm_isdst = -1;
+    time_t tt = mktime(&lt);
+    if (tt == (time_t)-1) return ms;
+    return (long long)tt * 1000LL + f.ms;
+}
+static int sq_dt_apply_mod(long long *pms, int *pfloor, const char *raw) {
+    long long ms = *pms;
+    char buf[128];
+    if (!raw) return 0;
+    size_t rl = strlen(raw);
+    if (rl >= sizeof(buf)) return 0;
+    memcpy(buf, raw, rl + 1);
+    char *s = buf; while (*s == ' ' || *s == '\t') s++;
+    char *e = s + strlen(s); while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' || e[-1] == '\r')) *--e = 0;
+    if (!*s) return 0;
+    if (!strcasecmp(s, "unixepoch") || !strcasecmp(s, "auto") || !strcasecmp(s, "subsec") || !strcasecmp(s, "subsecond") || !strcasecmp(s, "julianday")) return 1;
+    if (!strcasecmp(s, "localtime")) { *pms = sq_dt_tz_local(ms); *pfloor = 0; return 1; }
+    if (!strcasecmp(s, "utc")) { *pms = sq_dt_tz_utc(ms); *pfloor = 0; return 1; }
+    if (!strcasecmp(s, "floor")) { if (*pfloor > 0) *pms = ms - (long long)(*pfloor) * SQ_DT_DAYMS; *pfloor = 0; return 1; }
+    if (!strcasecmp(s, "ceiling")) { *pfloor = 0; return 1; }
+    if (!strncasecmp(s, "end of ", 7)) {
+        const char *u = s + 7; SqDTFields f; sq_dt_split(ms, &f);
+        if (!strcasecmp(u, "day")) { *pms = sq_dt_join(f.y, f.m, f.d, 23, 59, 59, 999); *pfloor = 0; return 1; }
+        if (!strcasecmp(u, "month")) { int nd = sq_dt_days_in_month(f.y, f.m); *pms = sq_dt_join(f.y, f.m, nd, 23, 59, 59, 999); *pfloor = 0; return 1; }
+        if (!strcasecmp(u, "year")) { *pms = sq_dt_join(f.y, 12, 31, 23, 59, 59, 999); *pfloor = 0; return 1; }
+        return 0;
+    }
+    if (!strncasecmp(s, "start of ", 9)) {
+        const char *u = s + 9; SqDTFields f; sq_dt_split(ms, &f);
+        if (!strcasecmp(u, "month")) { f.d = 1; f.h = f.mi = f.s = f.ms = 0; *pms = sq_dt_join(f.y, f.m, 1, 0, 0, 0, 0); *pfloor = 0; return 1; }
+        if (!strcasecmp(u, "year")) { *pms = sq_dt_join(f.y, 1, 1, 0, 0, 0, 0); *pfloor = 0; return 1; }
+        if (!strcasecmp(u, "day")) { *pms = sq_dt_join(f.y, f.m, f.d, 0, 0, 0, 0); *pfloor = 0; return 1; }
+        return 0;
+    }
+    if (!strncasecmp(s, "weekday ", 8)) {
+        const char *u = s + 8; while (*u == ' ' || *u == '\t') u++;
+        char *ep = NULL; long wd = strtol(u, &ep, 10);
+        if (ep == u || *ep || wd < 0 || wd > 6) return 0;
+        long long days = sq_dt_floordiv(ms, SQ_DT_DAYMS);
+        long long cur = (days + 4) % 7; if (cur < 0) cur += 7;
+        long long delta = (wd - cur + 7) % 7;
+        *pms = ms + delta * SQ_DT_DAYMS; *pfloor = 0; return 1;
+    }
+    /* timezone offset modifier [+-]HH:MM */
+    if ((s[0] == '+' || s[0] == '-') && strlen(s) == 6 && s[3] == ':' && isdigit((unsigned char)s[1]) && isdigit((unsigned char)s[2]) && isdigit((unsigned char)s[4]) && isdigit((unsigned char)s[5])) {
+        int sign = s[0] == '-' ? -1 : 1;
+        int hh = (s[1] - '0') * 10 + (s[2] - '0'), mm = (s[4] - '0') * 10 + (s[5] - '0');
+        if (hh > 14 || mm > 59) return 0;
+        *pms = ms + sign * ((long long)hh * 60 + mm) * 60000LL; return 1;
+    }
+    char *ep = NULL;
+    double r = strtod(s, &ep);
+    if (ep == s || isnan(r) || isinf(r)) return 0;
+    while (*ep == ' ' || *ep == '\t') ep++;
+    if (!*ep) return 0;
+    char *u = ep; while (*ep) { *ep = (char)tolower((unsigned char)*ep); ep++; }
+    if (!strcmp(u, "second") || !strcmp(u, "seconds") || !strcmp(u, "sec") || !strcmp(u, "secs")) { *pfloor = 0; *pms = ms + llround(r * 1000.0); return 1; }
+    if (!strcmp(u, "minute") || !strcmp(u, "minutes") || !strcmp(u, "min") || !strcmp(u, "mins")) { *pfloor = 0; *pms = ms + llround(r * 60000.0); return 1; }
+    if (!strcmp(u, "hour") || !strcmp(u, "hours")) { *pfloor = 0; *pms = ms + llround(r * 3600000.0); return 1; }
+    if (!strcmp(u, "day") || !strcmp(u, "days")) { *pfloor = 0; *pms = ms + llround(r * (double)SQ_DT_DAYMS); return 1; }
+    if (!strcmp(u, "month") || !strcmp(u, "months")) {
+        double whole = trunc(r); double frac = r - whole;
+        SqDTFields f; sq_dt_split(ms, &f);
+        long long tot = f.y * 12 + (f.m - 1) + (long long)whole;
+        long long ny = sq_dt_floordiv(tot, 12); int nm = (int)(tot - ny * 12) + 1;
+        int nd = sq_dt_days_in_month(ny, nm);
+        *pfloor = f.d > nd ? f.d - nd : 0;
+        long long t = sq_dt_add_months(ms, (long long)whole);
+        t += llround(frac * 30.0 * (double)SQ_DT_DAYMS);
+        *pms = t; return 1;
+    }
+    if (!strcmp(u, "year") || !strcmp(u, "years")) {
+        double whole = trunc(r); double frac = r - whole;
+        SqDTFields f; sq_dt_split(ms, &f);
+        int nd = sq_dt_days_in_month(f.y + (long long)whole, f.m);
+        *pfloor = f.d > nd ? f.d - nd : 0;
+        long long t = sq_dt_add_years(ms, (long long)whole);
+        t += llround(frac * 365.0 * (double)SQ_DT_DAYMS);
+        *pms = t; return 1;
+    }
+    return 0;
+}
+static void sq_dt_buf_year(Buf *b, long long y) {
+    char z[32];
+    if (y < 0) snprintf(z, sizeof(z), "-%04lld", -y);
+    else snprintf(z, sizeof(z), "%04lld", y);
+    buf_append(b, z);
+}
+static int sq_dt_parse_input(SqEval *ctx, SqExpr *e, SqVal *v, SqVal *mods, int nmods, int has_unix, int has_auto, int has_jd, long long *out_ms) {
+    (void)ctx;
+    if (v->t == SQ_INT || v->t == SQ_REAL) {
+        double d = v->t == SQ_INT ? (double)v->i : v->r;
+        if (isnan(d) || isinf(d)) return 0;
+        if (has_unix) {
+            *out_ms = llround(d * 1000.0); return 1;
+        }
+        if (has_auto && (d < 0.0 || d > 5373484.4999999)) {
+            *out_ms = llround(d * 1000.0); return 1;
+        }
+        if (d < 0.0 || d > 5373484.4999999) return 0;
+        *out_ms = llround(d * (double)SQ_DT_DAYMS) - SQ_DT_JD_EPOCH_MS;
+        (void)e; (void)mods; (void)nmods; (void)has_jd;
+        return 1;
+    }
+    if (v->t == SQ_TEXT) {
+        if (has_jd) {
+            const char *ss = v->s ? v->s : ""; char *ep = NULL; double d = strtod(ss, &ep);
+            if (ep == ss || *ep) return 0;
+            if (d < 0.0 || d > 5373484.4999999) return 0;
+            *out_ms = llround(d * (double)SQ_DT_DAYMS) - SQ_DT_JD_EPOCH_MS;
+            return 1;
+        }
+        long long now_ms = (long long)time(NULL) * 1000LL;
+        return sq_dt_parse_text(v->s ? v->s : "", v->len, now_ms, out_ms);
+    }
+    return 0;
+}
+static void sq_dt_fmt_datetime(Buf *b, const SqDTFields *f, int with_date, int with_time, int subsec) {
+    char z[64];
+    if (with_date) {
+        sq_dt_buf_year(b, f->y);
+        snprintf(z, sizeof(z), "-%02d-%02d", f->m, f->d); buf_append(b, z);
+    }
+    if (with_date && with_time) buf_putc(b, ' ');
+    if (with_time) {
+        snprintf(z, sizeof(z), "%02d:%02d:%02d", f->h, f->mi, f->s); buf_append(b, z);
+        if (subsec) { snprintf(z, sizeof(z), ".%03d", f->ms); buf_append(b, z); }
+    }
+}
+static int sq_eval_datetime_builtin(SqEval *ctx, SqExpr *e, const char *fn, SqVal *out) {
+    VM *vm = ctx->vm;
+    int na = e->nargs;
+    int is_date = !strcasecmp(fn, "date"), is_time = !strcasecmp(fn, "time");
+    int is_dt = !strcasecmp(fn, "datetime"), is_jd = !strcasecmp(fn, "julianday");
+    int is_unix = !strcasecmp(fn, "unixepoch"), is_fmt = !strcasecmp(fn, "strftime");
+    int is_tdiff = !strcasecmp(fn, "timediff");
+    if (!is_date && !is_time && !is_dt && !is_jd && !is_unix && !is_fmt && !is_tdiff) return -1;
+    int minargs = is_fmt ? 1 : (is_tdiff ? 2 : 0);
+    if (na < minargs) {
+        char m[160]; snprintf(m, sizeof(m), "wrong number of arguments to function %s()", fn);
+        return sq_eval_error(vm, m);
+    }
+    if (is_tdiff && na != 2) {
+        char m[160]; snprintf(m, sizeof(m), "wrong number of arguments to function %s()", fn);
+        return sq_eval_error(vm, m);
+    }
+    int first = is_fmt ? 1 : 0;
+    SqVal *av = (SqVal *)sq_calloc((size_t)na + 2, sizeof(SqVal));
+    int ok = 1;
+    for (int i = 0; i < na; i++) {
+        sqval_null(&av[i]);
+        if (!sq_eval(ctx, e->args[i], &av[i])) { ok = 0; break; }
+    }
+    if (!ok) { for (int i = 0; i < na; i++) sqval_free(&av[i]); free(av); return 0; }
+    int has_unix = 0, has_auto = 0, subsec = 0, has_jd = 0, jd_bad_pos = 0;
+    for (int i = first + 1; !is_tdiff && i < na; i++) {
+        if (av[i].t != SQ_TEXT) { ok = 0; break; }
+        const char *m = av[i].s ? av[i].s : "";
+        if (!strcasecmp(m, "unixepoch")) { if (has_jd || has_auto) jd_bad_pos = 0; has_unix = 1; }
+        else if (!strcasecmp(m, "auto")) has_auto = 1;
+        else if (!strcasecmp(m, "julianday")) { if (i != first + 1) jd_bad_pos = 1; else has_jd = 1; }
+        else if (!strcasecmp(m, "subsec") || !strcasecmp(m, "subsecond")) subsec = 1;
+    }
+    if (is_fmt && na == 1) { /* strftime(fmt) uses now */ }
+    int no_time = is_fmt ? (na == 1) : (na == 0);
+    if (ok && !no_time && av[first].t == SQ_NULL) ok = 0;
+    if (ok && jd_bad_pos) ok = 0;
+    long long ms1 = no_time ? (long long)time(NULL) * 1000LL : 0, ms2 = 0;
+    if (ok && !no_time) {
+        if ((is_fmt || is_tdiff) && av[0].t == SQ_NULL) ok = 0;
+        else {
+            const char *jdm = (first + 1 < na && av[first + 1].t == SQ_TEXT) ? av[first + 1].s : NULL;
+            int use_jd = jdm && !strcasecmp(jdm, "julianday");
+            ok = sq_dt_parse_input(ctx, e->args[first], &av[first], av + first + 1, na - first - 1, has_unix, has_auto, use_jd, &ms1);
+        }
+    }
+    if (ok && is_tdiff) {
+        ok = sq_dt_parse_input(ctx, e->args[1], &av[1], NULL, 0, 0, 0, 0, &ms2);
+        if (ok && (ms2 < SQ_DT_MIN_MS || ms2 > SQ_DT_MAX_MS)) ok = 0;
+    } else if (ok) {
+        int floor_pending = 0;
+        for (int i = first + 1; i < na; i++) {
+            if (!sq_dt_apply_mod(&ms1, &floor_pending, av[i].s)) { ok = 0; break; }
+        }
+        if (ok && (ms1 < SQ_DT_MIN_MS || ms1 > SQ_DT_MAX_MS)) ok = 0;
+    }
+    if (!ok) {
+        sqval_null(out);
+        for (int i = 0; i < na; i++) sqval_free(&av[i]);
+        free(av); return 1;
+    }
+    if (is_tdiff) {
+        SqDTFields d1, d2; sq_dt_split(ms1, &d1); sq_dt_split(ms2, &d2);
+        char sign; int Y, M; long long diff = 0;
+        if (ms1 >= ms2) {
+            sign = '+'; SqDTFields a2 = d2; long long t2 = ms2;
+            Y = (int)(d1.y - d2.y);
+            if (Y) { a2.y = d1.y; t2 = sq_dt_join(a2.y, a2.m, a2.d, a2.h, a2.mi, a2.s, a2.ms); }
+            M = d1.m - a2.m;
+            if (M < 0) { Y--; M += 12; }
+            if (M != 0) { a2.m = d1.m; t2 = sq_dt_join(a2.y, a2.m, a2.d, a2.h, a2.mi, a2.s, a2.ms); }
+            while (ms1 < t2) {
+                M--; if (M < 0) { M = 11; Y--; }
+                a2.m--; if (a2.m < 1) { a2.m = 12; a2.y--; }
+                t2 = sq_dt_join(a2.y, a2.m, a2.d, a2.h, a2.mi, a2.s, a2.ms);
+            }
+            diff = ms1 - t2;
+        } else {
+            sign = '-'; SqDTFields a2 = d2; long long t2 = ms2;
+            Y = (int)(d2.y - d1.y);
+            if (Y) { a2.y = d1.y; t2 = sq_dt_join(a2.y, a2.m, a2.d, a2.h, a2.mi, a2.s, a2.ms); }
+            M = a2.m - d1.m;
+            if (M < 0) { Y--; M += 12; }
+            if (M != 0) { a2.m = d1.m; t2 = sq_dt_join(a2.y, a2.m, a2.d, a2.h, a2.mi, a2.s, a2.ms); }
+            while (ms1 > t2) {
+                M--; if (M < 0) { M = 11; Y--; }
+                a2.m++; if (a2.m > 12) { a2.m = 1; a2.y++; }
+                t2 = sq_dt_join(a2.y, a2.m, a2.d, a2.h, a2.mi, a2.s, a2.ms);
+            }
+            diff = t2 - ms1;
+        }
+        long long D = diff / SQ_DT_DAYMS; long long rem = diff - D * SQ_DT_DAYMS;
+        int hh = (int)(rem / 3600000LL); rem %= 3600000LL;
+        int mm = (int)(rem / 60000LL); rem %= 60000LL;
+        double sec = (double)rem / 1000.0;
+        char bufout[160];
+        snprintf(bufout, sizeof(bufout), "%c%04d-%02d-%02lld %02d:%02d:%06.3f", sign, Y, M, D, hh, mm, sec);
+        sqval_text(out, bufout, -1);
+    } else if (is_jd) {
+        double jd = 2440587.5 + (double)ms1 / (double)SQ_DT_DAYMS;
+        sqval_real(out, jd);
+    } else if (is_unix) {
+        if (subsec) sqval_real(out, (double)ms1 / 1000.0);
+        else sqval_int(out, sq_dt_floordiv(ms1, 1000));
+    } else if (is_fmt) {
+        if (av[0].t != SQ_TEXT) { sqval_null(out); }
+        else {
+            const char *fmt = av[0].s ? av[0].s : "";
+            SqDTFields f; sq_dt_split(ms1, &f);
+            Buf ob; buf_init(&ob); int bad = 0;
+            int doy = (int)(f.days - sq_dt_civil_days(f.y, 1, 1));
+            int wday = (int)((f.days + 4) % 7); if (wday < 0) wday += 7;
+            int iso_u = wday == 0 ? 7 : wday;
+            long long thu_days = f.days + (4 - iso_u);
+            long long iso_y; int iso_m, iso_d; sq_dt_civil_from_days(thu_days, &iso_y, &iso_m, &iso_d);
+            long long jan1_iso = sq_dt_civil_days(iso_y, 1, 1);
+            int iso_week = (int)((thu_days - jan1_iso) / 7) + 1;
+            for (const char *q = fmt; *q; q++) {
+                if (*q != '%') { buf_putc(&ob, *q); continue; }
+                q++;
+                if (!*q) { bad = 1; break; }
+                char z[128];
+                switch (*q) {
+                    case '%': buf_putc(&ob, '%'); break;
+                    case 'Y': sq_dt_buf_year(&ob, f.y); break;
+                    case 'm': snprintf(z, sizeof(z), "%02d", f.m); buf_append(&ob, z); break;
+                    case 'd': snprintf(z, sizeof(z), "%02d", f.d); buf_append(&ob, z); break;
+                    case 'H': snprintf(z, sizeof(z), "%02d", f.h); buf_append(&ob, z); break;
+                    case 'M': snprintf(z, sizeof(z), "%02d", f.mi); buf_append(&ob, z); break;
+                    case 'S': snprintf(z, sizeof(z), "%02d", f.s); buf_append(&ob, z); break;
+                    case 'f': snprintf(z, sizeof(z), "%02d.%03d", f.s, f.ms); buf_append(&ob, z); break;
+                    case 'I': { int h12 = f.h % 12; if (!h12) h12 = 12; snprintf(z, sizeof(z), "%02d", h12); buf_append(&ob, z); break; }
+                    case 's': snprintf(z, sizeof(z), "%lld", sq_dt_floordiv(ms1, 1000)); buf_append(&ob, z); break;
+                    case 'j': snprintf(z, sizeof(z), "%03d", doy + 1); buf_append(&ob, z); break;
+                    case 'J': { double jd = 2440587.5 + (double)ms1 / (double)SQ_DT_DAYMS; snprintf(z, sizeof(z), "%.16g", jd); buf_append(&ob, z); break; }
+                    case 'w': snprintf(z, sizeof(z), "%d", wday); buf_append(&ob, z); break;
+                    case 'u': snprintf(z, sizeof(z), "%d", iso_u); buf_append(&ob, z); break;
+                    case 'W': snprintf(z, sizeof(z), "%02d", (doy + 7 - ((wday + 6) % 7)) / 7); buf_append(&ob, z); break;
+                    case 'U': snprintf(z, sizeof(z), "%02d", (doy + 7 - wday) / 7); buf_append(&ob, z); break;
+                    case 'V': snprintf(z, sizeof(z), "%02d", iso_week); buf_append(&ob, z); break;
+                    case 'G': sq_dt_buf_year(&ob, iso_y); break;
+                    case 'g': snprintf(z, sizeof(z), "%02d", (int)(((iso_y % 100) + 100) % 100)); buf_append(&ob, z); break;
+                    default: bad = 1; break;
+                }
+                if (bad) break;
+            }
+            (void)iso_d;
+            if (bad) { sqval_null(out); free(ob.data); }
+            else sqval_text(out, ob.data ? ob.data : "", (int)ob.len);
+            free(ob.data);
+            goto done_fmt;
+        }
+        done_fmt: ;
+    } else {
+        SqDTFields f; sq_dt_split(ms1, &f);
+        Buf ob; buf_init(&ob);
+        sq_dt_fmt_datetime(&ob, &f, is_date || is_dt, is_time || is_dt, subsec);
+        sqval_text(out, ob.data ? ob.data : "", (int)ob.len);
+        free(ob.data);
+    }
+    for (int i = 0; i < na; i++) sqval_free(&av[i]);
+    free(av); return 1;
+}
+
 static int sq_eval_func_builtin(SqEval *ctx, SqExpr *e, SqVal *out) {
     VM *vm = ctx->vm;
     const char *fn = e->name ? e->name : "";
     int na = e->nargs;
+    { int dtr = sq_eval_datetime_builtin(ctx, e, fn, out); if (dtr >= 0) return dtr; }
     if (!strcasecmp(fn, "coalesce") || !strcasecmp(fn, "ifnull")) {
         for (int i = 0; i < na; i++) {
             SqVal v; if (!sq_eval(ctx, e->args[i], &v)) return 0;
