@@ -5725,3 +5725,16 @@
   - 表达式源文本捕获：`SqExpr` 新增 `src_text`，`sq_parse_expr` 记录原始 SQL 片段，`sq_expr_label` 优先用于非裸列表达式；结果列名/`StatementSync.columns()` 的 CASE、LIKE、ISNULL、EXISTS、标量子查询、带限定列二元表达式、NOT 等名称与 Node 一致。
 - 验证：最终 O2 构建 `/tmp/w355_b4.log` RC=0、`error:` 0。新探针 `/tmp/w355_a.cjs`（比较亲和性全矩阵）、`w355_s.cjs`（各类型存储亲和性/CAST）、`w355_b.cjs`（子查询、视图、CHECK、UPDATE/DELETE、GENERATED、CTE、派生表、UPDATE 存储转换）、`w355_t.cjs`（TEXT 真值/布尔）、`w355_lbl.cjs`（结果列名）、`w355_fmt.cjs`/`w355_f2.cjs`（实数文本格式阈值）与 Node v22.24 零 diff（w355_a 仅剩 UNION 行序差异：Node 输出排序序 `10,"10","2","abc"`，引擎保持插入序 `"10","abc","2",10`）。回归 w354_b/c/d/f/g/i/j、w353_a..i、w352_l/j/m、w351_c/d、w350_chk/kw、w349_b、w348_t2 零 diff。三份基线 sha256 未变。
 - 遗留（事实）：行值比较 `(a,b)=(10,10)` 当前未应用逐元素亲和性（与 Node 的混合存储测试结果一致，但未专门对齐新 SQLite 行值亲和性文档）；UNION/复合查询结果行序不同；此前 `PRAGMA analysis_limit` 赋值行数/采样、查询规划器未消费 sqlite_stat1、`console.log` 非 inspect、FTS5、表达式索引等遗留不变。
+
+## w356: node:sqlite backup 完整 schema 备份/进度回调/元数据与 PRAGMA page_count
+
+- `src/node_sqlite.inc.c` 16749→16863（+114）：
+  - `node:sqlite` 的 `backup(sourceDb, destination[, options])` 不再只复制表数据并丢失索引/视图/触发器：
+    - 新增 `sq_backup_main_obj`、`sq_backup_prepare`、`sq_backup_shallow_free`，把源库主库（跳过 temp 与附加库前缀）的完整表结构和索引/视图/触发器 DDL 快照装入临时 `SqDb`，经 `sq_db_save` 写到目标路径，目标文件可覆盖已有文件；自动索引/触发器/视图/行数据及 AUTOINCREMENT 序列在重新打开后均可继续工作。
+    - 参数校验对齐 Node：非 DatabaseSync 的 `sourceDb` 抛 `TypeError ERR_INVALID_ARG_TYPE`（`The "sourceDb" argument must be an instance of DatabaseSync.`）；关闭的源库抛 `Error ERR_INVALID_STATE database is not open`；非字符串 destination 抛 `The "destination" argument must be a string.`；options 必须为对象；`options.rate` 必须为整数（`The "options.rate" argument must be an integer.`），`options.progress` 必须为函数（`The "options.progress" argument must be a function.`）；写目标失败 Promise 拒绝为 `Error ERR_SQLITE_ERROR unable to open database file`。
+    - 实现 `options.progress`：按 `rate` 页间隔同步回调，参数为单对象 `{totalPages, remainingPages}`（剩余页为 0 前停止）；backup Promise 解析值为页数（空库 0，非空按主库 schema/表/显式索引/自动索引/AUTOINCREMENT 内部表估算）。
+    - `backup` 函数改为原生函数对象并设置 `length=2`、`name="backup"` 与 `prototype.constructor`，`Object.getOwnPropertyNames` 与 Node 对齐。
+  - 新增共享 `sq_db_struct_pages()`，`PRAGMA page_count` 改为返回主库结构页（1 个 schema 页 + 主库表/显式索引/自动索引/内部表），空库返回 0；修复此前返回 0 或 `ntables` 的固定值。
+  - 补齐 `PRAGMA cell_size_check`、`PRAGMA checkpoint_fullfsync`、`PRAGMA fullfsync` 读写（SqDb 新增三个字段，默认 0），与 Node 一致。
+- 验证：最终 O2 构建 `/tmp/w356_b3.log` RC=0、`error:` 0。新探针 `/tmp/w356_bk.cjs`（backup length/prototype/返回页数/schema 对象/行数据/覆盖已有目标）、`w356_bk4.cjs`（path/options/关闭源库校验）、`w356_bk5.cjs`（自动增长主键、UNIQUE 自动索引、显式索引、视图、触发器、日志表、rate=1 进度回调、重新打开后继续插入触发触发器）、`w356_bk6.cjs`（temp/附加库不进入备份、无效目录错误文案）、`w356_prag.cjs`（PRAGMA 值矩阵）与 Node v22.24 零 diff；`w356_const.cjs`（constants 与 backup 元数据）、`w356_api.cjs`（标准静态/原型 API 名称）保持零 diff。回归 w355_s/b/t/lbl/f2 零 diff；w355_fmt 仅既有 `typeof(?+0.0)` 绑定差异，w353_d 仅 Node 警告行未纳入比较（探针本体输出一致）。
+- 遗留（事实）：`backup` 解析页数与 `PRAGMA page_count` 为引擎自研存储的结构页估算，不含 SQLite B-tree 数据分裂页，所以大量数据表（`w356_bk3.cjs` 2000 行，Node page_count=49）引擎返回 2，进度回调在该场景不触发；backup 目标写入为同步完成、Promise 立即 settle，而 Node 使用异步工作线程执行，极端的“调用后立即检查进度数组”时序可能不同；`DatabaseSync.prototype.createSession/applyChangeset` 仍为最小 stub（Node Session 原型只有 `changeset/close/constructor/patchset`，引擎当前还暴露 enable/disable/hasChanges）；此前 FTS5、查询规划器未消费 sqlite_stat1、`PRAGMA analysis_limit` 行数、`console.log` 非 inspect 等遗留不变。

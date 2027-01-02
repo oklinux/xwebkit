@@ -526,6 +526,7 @@ typedef struct {
     int cache_size, busy_timeout, synchronous, temp_store, trusted_schema, query_only;
     long long max_page_count;
     int auto_vacuum, journal_size_limit, read_uncommitted, reverse_unordered_selects;
+    int cell_size_check, checkpoint_fullfsync, fullfsync;
     int ignore_check_constraints, legacy_alter_table, writable_schema, full_column_names;
     int short_column_names, count_changes, empty_result_callbacks, wal_autocheckpoint;
     int threads, soft_heap_limit, hard_heap_limit, secure_delete, automatic_index, cache_spill;
@@ -12310,6 +12311,29 @@ static SqIndex *sq_pragma_find_index(SqDb *db, const char *pschema, const char *
     return sq_find_index(db, arg);
 }
 static int sq_pragma_optimize(VM *vm, SqDb *db, const char *arg);
+static double sq_db_struct_pages(SqDb *db) {
+    if (!db) return 0.0;
+    int nt = 0, ni = 0, nai = 0, nv = 0, ntr = 0;
+    for (int i = 0; i < db->ntables; i++) {
+        SqTable *t = db->tables[i];
+        if (!t || !t->name || t->temp || strchr(t->name, '.')) continue;
+        nt++; nai += sq_table_autoindex_count(t);
+    }
+    for (int i = 0; i < db->nindexes; i++) {
+        SqIndex *x = &db->indexes[i];
+        if (x->name && x->sql && !x->temp && !strchr(x->name, '.')) ni++;
+    }
+    for (int i = 0; i < db->nviews; i++) {
+        SqView *v = &db->views[i];
+        if (v->name && v->sql && !v->temp && !strchr(v->name, '.')) nv++;
+    }
+    for (int i = 0; i < db->ntriggers; i++) {
+        SqTrigger *x = &db->triggers[i];
+        if (x->name && x->sql && !x->temp && !strchr(x->name, '.')) ntr++;
+    }
+    if (!nt && !ni && !nv && !ntr) return 0.0;
+    return (double)(1 + nt + ni + nai);
+}
 static int sq_exec_pragma(VM *vm, SqDb *db, SqStmt *s, SqResult *res) {
     const char *name = s->table ? s->table : "";
     const char *arg = s->pragma_has_arg ? s->pragma_arg : NULL;
@@ -12803,7 +12827,9 @@ static int sq_exec_pragma(VM *vm, SqDb *db, SqStmt *s, SqResult *res) {
             {"wal_autocheckpoint", offsetof(SqDb, wal_autocheckpoint), 0}, {"threads", offsetof(SqDb, threads), 0},
             {"soft_heap_limit", offsetof(SqDb, soft_heap_limit), 0}, {"hard_heap_limit", offsetof(SqDb, hard_heap_limit), 0},
             {"secure_delete", offsetof(SqDb, secure_delete), 0}, {"automatic_index", offsetof(SqDb, automatic_index), 0},
-            {"cache_spill", offsetof(SqDb, cache_spill), 0}, {"analysis_limit", offsetof(SqDb, analysis_limit), 0}
+            {"cache_spill", offsetof(SqDb, cache_spill), 0}, {"analysis_limit", offsetof(SqDb, analysis_limit), 0},
+            {"cell_size_check", offsetof(SqDb, cell_size_check), 0}, {"checkpoint_fullfsync", offsetof(SqDb, checkpoint_fullfsync), 0},
+            {"fullfsync", offsetof(SqDb, fullfsync), 0}
         };
         for (size_t pi = 0; pi < sizeof(pm)/sizeof(pm[0]); pi++) {
             if (strcasecmp(name, pm[pi].name)) continue;
@@ -12843,7 +12869,7 @@ static int sq_exec_pragma(VM *vm, SqDb *db, SqStmt *s, SqResult *res) {
         const char *cn[1] = { name };
         sq_result_free(res); sq_res_init_cols(res, cn, 1);
         SqVal *v = (SqVal *)xmalloc(sizeof(SqVal));
-        int val = !strcasecmp(name, "data_version") ? (db->schema_seq ? db->schema_seq : 1) : (!strcasecmp(name, "page_count") && db->ntables > 1 ? db->ntables : 0);
+        long long val = !strcasecmp(name, "data_version") ? (long long)(db->schema_seq ? db->schema_seq : 1) : (!strcasecmp(name, "page_count") ? (long long)sq_db_struct_pages(db) : 0);
         sqval_int(&v[0], val); sq_res_push_row(res, v);
         return 1;
     }
@@ -16434,6 +16460,52 @@ static Value sq_run_stmt_mode(VM *vm, Value thisv, int argc, Value *argv, int mo
 }
 static Obj *sq_db_proto_get(VM *vm);
 static Obj *sq_stmt_proto_get(VM *vm);
+static int sq_backup_main_obj(const char *name, int temp, const char *sql) {
+    return name && sql && !temp && !strchr(name, '.');
+}
+static void sq_backup_shallow_free(SqDb *tmp) {
+    if (tmp->tables) sq_tables_free(tmp->tables, tmp->ntables);
+    for (int i = 0; i < tmp->nviews; i++) { free(tmp->views[i].name); free(tmp->views[i].sql); }
+    free(tmp->views);
+    for (int i = 0; i < tmp->nindexes; i++) { free(tmp->indexes[i].name); free(tmp->indexes[i].sql); }
+    free(tmp->indexes);
+    for (int i = 0; i < tmp->ntriggers; i++) { free(tmp->triggers[i].name); free(tmp->triggers[i].sql); }
+    free(tmp->triggers);
+    memset(tmp, 0, sizeof(*tmp));
+}
+static void sq_backup_prepare(SqDb *tmp, SqDb *src, const char *path) {
+    memset(tmp, 0, sizeof(*tmp));
+    tmp->path = (char *)path; tmp->open = 1;
+    tmp->tables = sq_tables_clone(src->tables, src->ntables); tmp->ntables = src->ntables; tmp->cap = src->ntables;
+    tmp->schema_seq = src->schema_seq; tmp->schema_version = src->schema_version;
+    tmp->user_version = src->user_version; tmp->application_id = src->application_id;
+    snprintf(tmp->journal_mode, sizeof(tmp->journal_mode), "%s", src->journal_mode);
+    int nv = 0, ni = 0, ntr = 0;
+    for (int i = 0; i < src->nviews; i++) if (sq_backup_main_obj(src->views[i].name, src->views[i].temp, src->views[i].sql)) nv++;
+    for (int i = 0; i < src->nindexes; i++) if (sq_backup_main_obj(src->indexes[i].name, src->indexes[i].temp, src->indexes[i].sql)) ni++;
+    for (int i = 0; i < src->ntriggers; i++) if (sq_backup_main_obj(src->triggers[i].name, src->triggers[i].temp, src->triggers[i].sql)) ntr++;
+    tmp->views = nv ? (SqView *)sq_calloc((size_t)nv, sizeof(SqView)) : NULL; tmp->viewcap = nv;
+    for (int i = 0; i < src->nviews; i++) {
+        SqView *v = &src->views[i];
+        if (!sq_backup_main_obj(v->name, v->temp, v->sql)) continue;
+        SqView *d = &tmp->views[tmp->nviews++];
+        d->name = xstrdup(v->name); d->sql = xstrdup(v->sql); d->order = v->order;
+    }
+    tmp->indexes = ni ? (SqIndex *)sq_calloc((size_t)ni, sizeof(SqIndex)) : NULL; tmp->indexcap = ni;
+    for (int i = 0; i < src->nindexes; i++) {
+        SqIndex *x = &src->indexes[i];
+        if (!sq_backup_main_obj(x->name, x->temp, x->sql)) continue;
+        SqIndex *d = &tmp->indexes[tmp->nindexes++];
+        d->name = xstrdup(x->name); d->sql = xstrdup(x->sql); d->order = x->order;
+    }
+    tmp->triggers = ntr ? (SqTrigger *)sq_calloc((size_t)ntr, sizeof(SqTrigger)) : NULL; tmp->triggercap = ntr;
+    for (int i = 0; i < src->ntriggers; i++) {
+        SqTrigger *x = &src->triggers[i];
+        if (!sq_backup_main_obj(x->name, x->temp, x->sql)) continue;
+        SqTrigger *d = &tmp->triggers[tmp->ntriggers++];
+        d->name = xstrdup(x->name); d->sql = xstrdup(x->sql); d->order = x->order;
+    }
+}
 static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode, const char *name, Obj *fn) {
     (void)fn;
     if (mode == 15100) { /* DatabaseSync constructor */
@@ -16664,17 +16736,52 @@ static Value msql_native(VM *vm, Value thisv, int argc, Value *argv, double mode
         return v_obj(res);
     }
     if (mode == 15170) { /* backup */
-        if (argc < 2) { sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"sourceDb\" argument must be an instance of DatabaseSync."); return v_undef(); }
+        if (argc < 1) { sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"sourceDb\" argument must be an instance of DatabaseSync."); return v_undef(); }
         SqDb *src = sq_db_get_this(argv[0]);
-        if (!src || !src->open) { sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"sourceDb\" argument must be an instance of DatabaseSync."); return v_undef(); }
-        if (argv[1].t != V_STR) { sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"path\" argument must be of type string."); return v_undef(); }
+        if (!src) { sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"sourceDb\" argument must be an instance of DatabaseSync."); return v_undef(); }
+        if (!src->open) { sq_throw_code(vm, "Error", "ERR_INVALID_STATE", "database is not open"); return v_undef(); }
+        if (argc < 2 || argv[1].t != V_STR) { sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"destination\" argument must be a string."); return v_undef(); }
         const char *path = argv[1].u.s ? argv[1].u.s : "";
-        SqDb tmp; memset(&tmp, 0, sizeof(tmp)); tmp.path = (char *)path; tmp.open = 1;
-        tmp.tables = sq_tables_clone(src->tables, src->ntables); tmp.ntables = src->ntables; tmp.cap = src->ntables;
+        int rate = 200, has_progress = 0; Value progress = v_undef();
+        if (argc >= 3 && argv[2].t != V_UNDEF) {
+            if (argv[2].t != V_OBJ || !argv[2].u.o) { sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"options\" argument must be an object."); return v_undef(); }
+            Value rv = get_property(vm, argv[2], "rate");
+            if (vm_stopped(vm)) return v_undef();
+            if (rv.t != V_UNDEF) {
+                double rd = rv.t == V_NUM ? rv.u.n : 0.0;
+                if (rv.t != V_NUM || isnan(rd) || isinf(rd) || rd != floor(rd) || rd > 2147483647.0 || rd < -2147483647.0) {
+                    sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"options.rate\" argument must be an integer.");
+                    return v_undef();
+                }
+                rate = (int)rd;
+            }
+            Value pv = get_property(vm, argv[2], "progress");
+            if (vm_stopped(vm)) return v_undef();
+            if (pv.t != V_UNDEF) {
+                if (!value_is_callable_value(pv)) { sq_throw_code(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"options.progress\" argument must be a function."); return v_undef(); }
+                has_progress = 1; progress = pv;
+            }
+        }
+        double pages = sq_db_struct_pages(src);
+        SqDb tmp; sq_backup_prepare(&tmp, src, path);
         int ok = sq_db_save(&tmp);
-        sq_tables_free(tmp.tables, tmp.ntables);
+        sq_backup_shallow_free(&tmp);
         Obj *p = promise_new(vm);
-        if (ok) promise_settle(vm, p, 1, v_num(src->ntables ? (double)(src->ntables + 1) : 0.0)); else promise_settle(vm, p, 2, modx_make_error(vm, "Error", "unable to write database file", "ERR_SQLITE_ERROR"));
+        if (!ok) {
+            promise_settle(vm, p, 2, modx_make_error(vm, "Error", "unable to open database file", "ERR_SQLITE_ERROR"));
+            return v_obj(p);
+        }
+        if (has_progress && rate > 0 && pages > 0) {
+            for (double done = (double)rate; done < pages; done += (double)rate) {
+                Obj *po = obj_new(OBJ_OBJECT); po->proto = vm->object_proto;
+                obj_set(po, "totalPages", v_num(pages));
+                obj_set(po, "remainingPages", v_num(pages - done));
+                Value pa = v_obj(po);
+                call_value(vm, progress, v_undef(), 1, &pa);
+                if (vm_stopped(vm)) { break; }
+            }
+        }
+        promise_settle(vm, p, 1, v_num(pages));
         return v_obj(p);
     }
     if (mode >= 15180 && mode < 15190) {
@@ -16743,7 +16850,14 @@ static Obj *msql_make_module(VM *vm) {
     obj_set(c, "SQLITE_CHANGESET_CONSTRAINT", v_num(4));
     obj_set(c, "SQLITE_CHANGESET_FOREIGN_KEY", v_num(5));
     obj_set(m, "constants", v_obj(c));
-    obj_set(m, "backup", modn_new_fn("backup", 15170));
+    Value bk = modx_fn(vm, "backup", 15170, v_undef());
+    if (bk.t == V_OBJ && bk.u.o) {
+        function_define_meta(bk.u.o, "backup", 2);
+        Obj *bp = obj_new(OBJ_OBJECT);
+        obj_set(bp, "constructor", bk);
+        obj_set(bk.u.o, "prototype", v_obj(bp));
+    }
+    obj_set(m, "backup", bk);
     (void)dp; (void)sp;
     return m;
 }
